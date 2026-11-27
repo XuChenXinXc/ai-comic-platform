@@ -1,18 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { toast } from "sonner";
-import { api, mediaUrl } from "../api/client";
+import { api, queryKeys, resolveMediaUrl } from "../api/client";
 import { PageHeader } from "../components/status";
 import { Modal } from "../components/ui";
+import { useJobPolling } from "../hooks/use-job-polling";
 import { formatError } from "../lib/utils";
-import type { Chapter, MediaVersion } from "../types/api";
-
-interface BGM {
-  id: string;
-  name: string;
-  duration_sec: number | null;
-  mood_tags: string;
-}
 
 interface CompositionConfig {
   resolution: "720p" | "1080p" | "4k";
@@ -25,9 +19,50 @@ interface CompositionConfig {
 
 export default function CompositionPage() {
   const { projectId } = useParams<{ projectId: string }>();
-  const [chapters, setChapters] = useState<Chapter[]>([]);
-  const [bgms, setBgms] = useState<BGM[]>([]);
+  // Query 真源：章节/BGM/合成记录纳入 React Query；合成终态靠 useJobPolling 失效。
+  const queryClient = useQueryClient();
+  useJobPolling(projectId ?? "");
+  const chaptersQuery = useQuery({
+    queryKey: queryKeys.chapters(projectId ?? ""),
+    queryFn: () => api.chapters.list(projectId!),
+    enabled: Boolean(projectId),
+  });
+  const bgmsQuery = useQuery({
+    queryKey: queryKeys.bgms(projectId ?? ""),
+    queryFn: () => api.audio.listBGMs(projectId!),
+    enabled: Boolean(projectId),
+  });
+  const chapters = useMemo(
+    () => chaptersQuery.data ?? [],
+    [chaptersQuery.data],
+  );
+  const bgms = useMemo(() => bgmsQuery.data ?? [], [bgmsQuery.data]);
   const [selectedChapter, setSelectedChapter] = useState<string>("");
+  // 合成记录 Query：无记录时后端返回 null（200）；404 只能是章节缺失。
+  const compositionQuery = useQuery({
+    queryKey: queryKeys.composition(selectedChapter),
+    queryFn: () => api.composition.getChapterComposition(selectedChapter),
+    enabled: Boolean(selectedChapter),
+    // 非终态时 3s 兜底轮询；终态靠 useJobPolling 前缀失效。
+    // processing 虽非标准 Job 状态，仍视为非终态继续跟进。
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return status &&
+        !["completed", "failed", "cancelled", "interrupted"].includes(status)
+        ? 3_000
+        : false;
+    },
+  });
+  const compositionStatus = compositionQuery.data ?? null;
+  // 初始化失败口径：章节/BGM 任一失败即 alert；合成失败单独展示。
+  const loadError = chaptersQuery.error
+    ? formatError(chaptersQuery.error)
+    : bgmsQuery.error
+      ? formatError(bgmsQuery.error)
+      : null;
+  const compositionError = compositionQuery.error
+    ? formatError(compositionQuery.error)
+    : null;
   const [config, setConfig] = useState<CompositionConfig>({
     resolution: "1080p",
     include_audio: true,
@@ -37,89 +72,52 @@ export default function CompositionPage() {
     anime_cadence: false,
   });
   const [composing, setComposing] = useState(false);
-  const [compositionStatus, setCompositionStatus] = useState<{
-    status: string;
-    file_path: string | null;
-    error: string;
-    job_id: string | null;
-  } | null>(null);
   const [uploadingBGM, setUploadingBGM] = useState(false);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  // 合成 Job 轮询已收敛为 compositionQuery 的 refetchInterval 兜底，
+  // 此处不再自建 setInterval，避免与 Query 轮询双轨。
   // BGM 名称内联输入（上传时使用；留空则回退文件名）
   const [bgmName, setBgmName] = useState("");
   // 待确认删除的 BGM ID（删除确认弹窗）
   const [confirmDeleteBgmId, setConfirmDeleteBgmId] = useState<string | null>(null);
   const confirmDeleteBgm = bgms.find(bgm => bgm.id === confirmDeleteBgmId) || null;
 
+  // BGM 音量默认值：沿用项目音频配置（audio-config 真源），失败时记 warn 保留默认。
+  const audioConfigQuery = useQuery({
+    queryKey: queryKeys.audioConfig(projectId ?? ""),
+    queryFn: () => api.audio.getConfig(projectId!),
+    enabled: Boolean(projectId),
+    retry: 1,
+  });
   useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!projectId) return;
-    setLoadError(null);
-    // 项目直达切换（前进后退/URL 跳转）时，旧请求晚到会覆盖新项目数据：
-    // 响应落地前校验 projectId 未变。
-    let cancelled = false;
-    Promise.all([
-      api.chapters.list(projectId),
-      api.audio.listBGMs(projectId),
-      api.audio.getConfig(projectId).catch(() => null),
-    ]).then(([chaptersData, bgmsData, audioConfig]) => {
-      if (cancelled) return;
-      setChapters(chaptersData);
-      setBgms(bgmsData);
-      // 加载已保存的项目音频配置（BGM 音量），避免每次进入都重置为默认值。
-      if (audioConfig && typeof audioConfig.bgm_volume === "number") {
-        setConfig(prev => ({
-          ...prev,
-          bgm_volume: audioConfig.bgm_volume,
-        }));
-      }
-      if (chaptersData.length > 0) {
-        setSelectedChapter(chaptersData[0].id);
-      } else {
-        setSelectedChapter("");
-      }
-    }).catch((error) => {
-      if (cancelled) return;
-      console.error(error);
-      setLoadError(formatError(error));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId]);
-
-  useEffect(() => {
-    if (!selectedChapter) return;
-    setLoadError(null);
-    // 切换章节后，上一个章节的轮询任务必须停止，避免状态互相覆盖。
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
+    const audioConfig = audioConfigQuery.data;
+    if (audioConfig && typeof audioConfig.bgm_volume === "number") {
+      setConfig((prev) =>
+        prev.bgm_volume === audioConfig.bgm_volume
+          ? prev
+          : { ...prev, bgm_volume: audioConfig.bgm_volume },
+      );
     }
-    let cancelled = false;
-    // 查询当前章节的合成状态
-    api.composition.getChapterComposition(selectedChapter).then(comp => {
-      if (cancelled) return;
-      if (comp) {
-        setCompositionStatus(comp);
-      } else {
-        setCompositionStatus(null);
-      }
-    }).catch((error) => {
-      if (cancelled) return;
-      console.error(error);
-      setLoadError(formatError(error));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedChapter]);
+  }, [audioConfigQuery.data]);
+  useEffect(() => {
+    if (audioConfigQuery.error) {
+      console.warn("项目音频配置读取失败，已使用默认 BGM 音量：", audioConfigQuery.error);
+    }
+  }, [audioConfigQuery.error]);
+
+  // 默认选中首章：章节列表就绪且当前选中不在列表中时回落首章。
+  // selectedChapter 经 ref 读取：effect 只随 chapters 变化执行，避免 setState 循环。
+  const selectedChapterRef = useRef(selectedChapter);
+  selectedChapterRef.current = selectedChapter;
+  useEffect(() => {
+    const current = selectedChapterRef.current;
+    if (!chapters.length) {
+      if (current) setSelectedChapter("");
+      return;
+    }
+    if (!chapters.some((chapter) => chapter.id === current)) {
+      setSelectedChapter(chapters[0].id);
+    }
+  }, [chapters]);
 
   const handleCompose = async () => {
     if (!selectedChapter) {
@@ -139,13 +137,13 @@ export default function CompositionPage() {
         anime_cadence: config.anime_cadence,
       });
 
-      setCompositionStatus(result);
+      // 合成后失效 composition 查询，由 Query 真源（含非终态 3s 兜底轮询）跟进终态；
+      // 任务终态再由 useJobPolling 前缀失效刷新。此处不再自建 interval。
+      queryClient.setQueryData(queryKeys.composition(selectedChapter), result);
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.composition(selectedChapter),
+      });
       toast.success("合成任务已创建，请在任务列表查看进度");
-
-      // 轮询任务状态
-      if (result.job_id) {
-        pollJobStatus(result.job_id);
-      }
     } catch (error) {
       console.error(error);
       toast.error(`合成失败：${formatError(error)}`);
@@ -154,37 +152,31 @@ export default function CompositionPage() {
     }
   };
 
-  const pollJobStatus = (jobId: string) => {
-    if (pollRef.current) clearInterval(pollRef.current);
-    // 轮询上限：任务卡死时避免永久轮询；瞬时错误保留轮询不中断。
-    let remainingTicks = 200; // 200 * 3s = 10 分钟
-    pollRef.current = setInterval(async () => {
-      if (remainingTicks <= 0) {
-        if (pollRef.current) clearInterval(pollRef.current);
-        pollRef.current = null;
-        return;
-      }
-      remainingTicks -= 1;
-      try {
-        const job = await api.jobs.get(jobId);
-        setCompositionStatus(prev => prev ? { ...prev, status: job.status, job_id: jobId } : prev);
-        if (
-          ["completed", "failed", "cancelled", "interrupted"].includes(
-            job.status,
-          )
-        ) {
-          if (pollRef.current) clearInterval(pollRef.current);
-          pollRef.current = null;
-          // 刷新合成状态
-          const comp = await api.composition.getChapterComposition(selectedChapter);
-          if (comp) {
-            setCompositionStatus(comp);
-          }
-        }
-      } catch {
-        // 瞬时错误（网络抖动）不停止轮询，下一轮继续。
-      }
-    }, 3000);
+  // SRT 导出：复用 client.exportChapterSRT（blob 下载），失败 toast。
+  const [exportingSRT, setExportingSRT] = useState(false);
+  const handleExportSRT = async () => {
+    if (!selectedChapter) {
+      toast.error("请选择章节");
+      return;
+    }
+    setExportingSRT(true);
+    try {
+      const blob = await api.composition.exportChapterSRT(selectedChapter);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `chapter-${selectedChapter}.srt`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+      toast.success("字幕 SRT 已导出");
+    } catch (error) {
+      console.error(error);
+      toast.error(`字幕导出失败：${formatError(error)}`);
+    } finally {
+      setExportingSRT(false);
+    }
   };
 
   const handleUploadBGM = async () => {
@@ -206,7 +198,11 @@ export default function CompositionPage() {
 
       try {
         const bgm = await api.audio.uploadBGM(projectId, file, name, []);
-        setBgms(prev => [bgm, ...prev]);
+        // 上传后失效 bgms 查询，由 Query 真源刷新列表。
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.bgms(projectId),
+        });
+        void bgm;
         setBgmName("");
         toast.success("BGM 上传成功");
       } catch (error) {
@@ -230,7 +226,10 @@ export default function CompositionPage() {
 
     try {
       await api.audio.deleteBGM(bgmId);
-      setBgms(prev => prev.filter(b => b.id !== bgmId));
+      // 删除后失效 bgms 查询，由 Query 真源刷新列表。
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.bgms(projectId ?? ""),
+      });
       if (config.bgm_id === bgmId) {
         setConfig(prev => ({ ...prev, bgm_id: "" }));
       }
@@ -397,7 +396,7 @@ export default function CompositionPage() {
             )}
           </div>
 
-          <div className="mt-6">
+          <div className="mt-6 flex flex-wrap items-center gap-3">
             <button
               onClick={handleCompose}
               disabled={composing || !selectedChapter}
@@ -405,10 +404,26 @@ export default function CompositionPage() {
             >
               {composing ? "创建中..." : "开始合成"}
             </button>
+            <button
+              onClick={() => void handleExportSRT()}
+              disabled={exportingSRT || !selectedChapter}
+              className="px-6 py-2 rounded-full border border-line bg-paper text-sm hover:bg-black/5 disabled:cursor-not-allowed disabled:text-muted dark:hover:bg-white/10"
+            >
+              {exportingSRT ? "导出中..." : "导出字幕 SRT"}
+            </button>
           </div>
         </div>
       )}
 
+      {/* 合成记录读取失败（章节缺失等）单独展示，不与初始化失败混淆。 */}
+      {compositionError ? (
+        <div
+          role="alert"
+          className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200"
+        >
+          合成记录读取失败：{compositionError}
+        </div>
+      ) : null}
       {/* 合成状态 */}
       {compositionStatus && (
         <div className="bg-paper rounded-card border border-black/[0.06] shadow-card p-5 dark:border-white/10 dark:bg-[#101010]">
@@ -448,11 +463,11 @@ export default function CompositionPage() {
 
             {compositionStatus.file_path && compositionStatus.status === "completed" && (
               <div className="mt-4">
-                {/* 项目内相对路径 → 清洗后的媒体 URL（复用 mediaUrl 的路径清洗，避免手工拼接越界） */}
+                {/* 项目内相对路径 → resolveMediaUrl 统一入口（路径清洗，避免手工拼接越界） */}
                 {(() => {
-                  const compositionMediaUrl = mediaUrl({
-                    file_path: `${projectId}/${compositionStatus.file_path}`,
-                  } as MediaVersion);
+                  const compositionMediaUrl = resolveMediaUrl(
+                    `${projectId}/${compositionStatus.file_path}`,
+                  );
                   return (
                     <>
                       <video

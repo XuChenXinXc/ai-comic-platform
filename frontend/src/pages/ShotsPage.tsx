@@ -23,7 +23,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation } from "react-router";
+import { useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, mediaUrl, queryKeys } from "../api/client";
 import { ImagePreview } from "../components/image-preview";
@@ -207,7 +207,8 @@ function directorPlanSummary(plan: DirectorPlan): string[] {
 
 export function ShotsPage() {
   const queryClient = useQueryClient();
-  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const stage = searchParams.get("stage");
   const { activeProject, activeProjectId } = useProject();
   const { activeChapterId, activeChapter } = useChapter();
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -270,13 +271,15 @@ export function ShotsPage() {
     continuityCheckedRef.current = false;
   }, [query.data]);
 
+  // P0-3：?stage=keyframes|videos 做滚动消费（KeyframesPage/VideosPage 跳转入口）。
+  // stage 仅触发一次滚动定位，不改路由表、不引入分区折叠状态。
   useEffect(() => {
-    const stage = new URLSearchParams(location.search).get("stage");
     if (!shots.length || !["keyframes", "videos"].includes(stage || "")) return;
     document
       .getElementById(`stage-${stage}`)
+      // scroll-mt 兜底 + scrollIntoView 双保险：sticky 顶栏（68px）下锚点不被遮挡。
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [location.search, shots.length]);
+  }, [stage, shots.length]);
 
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: queryKeys.shots(activeChapterId) });

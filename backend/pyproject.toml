@@ -13,10 +13,6 @@ dependencies = [
     "alembic>=1.18,<1.19",
     "edge-tts>=7.2,<7.3",
     "fastapi>=0.140,<0.141",
-    # macOS 的 SecretBackend（app/services/secret_service.py 的 MacOSKeychainBackend）
-    # 在运行时 import keyring；Windows 走 DPAPI 用不到它，但依赖必须声明，
-    # 否则 macOS 上 `pip install -e .` 后填写直接 API Key 会 ModuleNotFoundError。
-    "keyring>=25,<26",
     "pillow>=12,<13",
     "pydantic>=2.13,<2.14",
     "pydantic-settings>=2.14,<2.15",

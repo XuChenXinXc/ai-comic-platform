@@ -4,12 +4,14 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 from sqlalchemy import insert, select
 
 from app.db import Database
 from app.models.tables import chapter, project, screenplay, shot, shot_audio, video_version
 from app.services.audio_service import AudioService
 from app.services.composition_service import CompositionService
+from app.services.errors import ServiceError
 from app.services.file_service import file_service
 from app.services.subtitle_service import SubtitleService
 from app.services.utils import new_id, utc_now
@@ -188,11 +190,27 @@ def test_compose_skips_shots_without_videos(
     monkeypatch.setattr(service, "_finalize_output", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(service, "_get_video_duration", lambda _path: 6.0)
 
+    # 默认语义：缺视频直接阻断，不再静默跳过
+    with pytest.raises(ServiceError) as exc_info:
+        asyncio.run(
+            service.handle_compose(
+                {
+                    "chapter_id": chapter_id,
+                    "input_json": "{}",
+                }
+            )
+        )
+
+    assert "合成已阻断" in exc_info.value.detail
+    assert "镜2" in exc_info.value.detail
+    assert seen_shot_nos == []
+
+    # 显式 allow_partial=true 才允许部分合成
     asyncio.run(
         service.handle_compose(
             {
                 "chapter_id": chapter_id,
-                "input_json": "{}",
+                "input_json": json.dumps({"allow_partial": True}),
             }
         )
     )

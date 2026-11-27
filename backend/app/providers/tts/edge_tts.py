@@ -7,17 +7,24 @@ Edge TTS Provider
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
+from typing import Any
 
 try:
     import edge_tts
     EDGE_TTS_AVAILABLE = True
-except ImportError:
+except ImportError:  # pragma: no cover - 可选依赖缺失时走免费降级
+    edge_tts = None  # type: ignore[assignment]
     EDGE_TTS_AVAILABLE = False
 
 
 async def _generate_tts(text: str, voice: str, output_path: Path) -> None:
     """异步生成 TTS 音频"""
+    if not EDGE_TTS_AVAILABLE or edge_tts is None:
+        from app.providers.base import ProviderError
+
+        raise ProviderError("Edge TTS 未安装，请运行: pip install edge-tts")
     communicate = edge_tts.Communicate(text, voice)
     await communicate.save(str(output_path))
 
@@ -29,7 +36,7 @@ async def list_voices() -> list[dict[str, str]]:
     Returns:
         声音列表，每个元素包含 Name, ShortName, Gender, Locale 等信息
     """
-    if not EDGE_TTS_AVAILABLE:
+    if not EDGE_TTS_AVAILABLE or edge_tts is None:
         return []
 
     voices = await edge_tts.list_voices()
@@ -121,3 +128,43 @@ COMMON_VOICES = [
         "description": "台湾口音，稳重、专业",
     },
 ]
+
+
+class EdgeTTSProvider:
+    """Edge TTS 的 registry 包装：免费、无需 API Key，按预置中文音色合成。
+
+    只做最小 Provider 协议适配（synthesize/supports_voice），实际生成复用
+    模块级 _generate_tts；audio_service 的 edge-tts: 直连路径保持不变。
+    """
+
+    def __init__(self, config: Any, api_key: str = "") -> None:
+        self.config = config
+        self.api_key = api_key
+        self._voices = {voice["name"] for voice in COMMON_VOICES}
+
+    async def synthesize(
+        self,
+        *,
+        text: str,
+        voice_id: str,
+        params: dict[str, Any],
+    ) -> bytes:
+        from app.providers.base import ProviderError
+
+        content = str(text or "").strip()
+        if not content:
+            raise ProviderError("文本内容为空")
+        voice = str(voice_id or "").strip() or "zh-CN-XiaoxiaoNeural"
+        if voice not in self._voices:
+            raise ProviderError(f"不支持的 Edge TTS 音色：{voice}")
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_file:
+            temp_path = Path(temp_file.name)
+        try:
+            await _generate_tts(content, voice, temp_path)
+            return temp_path.read_bytes()
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    def supports_voice(self, voice_id: str) -> bool:
+        """仅支持预置中文音色清单。"""
+        return str(voice_id or "").strip() in self._voices

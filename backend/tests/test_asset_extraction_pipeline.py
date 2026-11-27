@@ -12,6 +12,7 @@ from app.services.asset_service import (
     _ASSET_FACT_ONLY_CONSTRAINT,
     _EXTRACT_EMPTY_RETRIES,
     AssetService,
+    _asset_screenplay_context,
 )
 from app.services.chapter_service import ChapterService
 from app.services.file_service import FileService
@@ -285,7 +286,7 @@ def test_extract_assets_with_minor_screenplay_characters_saves_only_key_roles_on
     assert "本章正文：" in prompt
     assert "已有素材目录（已存在，本章若出现同一对象请勿重复提取）：" in prompt
     assert "【本集剧本事实（权威依据，提取的角色与场景必须覆盖剧本实际出场对象）】" in prompt
-    assert json_dumps(saved_screenplay["content"]) in prompt
+    assert json_dumps(_asset_screenplay_context(saved_screenplay["content"])) in prompt
     assert "1. 剧本中登场的所有角色必须全部提取" in prompt
     assert {item["name"] for item in characters} == {"小明"}
     assert result["count"] == 1
@@ -856,7 +857,7 @@ def test_audit_treats_all_confirmed_screenplay_props_as_core_requirements(
 def test_audit_keeps_key_prop_and_scene_missing(
     asset_extraction_services: tuple[Database, AssetService, dict[str, object], dict[str, object]],
 ) -> None:
-    """非关键物品（如钥匙、纸袋、手机、灶台等）自动过滤不阻断，关键物品与场景缺失保持硬阻断。"""
+    """审计只核对真正的关键道具：核心道具（银色怀表）缺失要报，日常杂物不阻断。"""
     database, service, project, chapter = asset_extraction_services
     service.create(str(project["id"]), {"asset_type": "character", "name": "小明"})
     WritingService(database).update_screenplay(
@@ -873,13 +874,13 @@ def test_audit_keeps_key_prop_and_scene_missing(
         (item["asset_type"], item["suggested_name"])
         for item in audit["missing_assets"]
     }
-    # 关键物品未放宽，仍然报缺失
+    # 关键道具缺失仍然报缺失
     assert ("prop", "银色怀表") in missing
-    # 非关键物品自动过滤，不报缺失阻断
+    # 日常杂物（铜钥匙/手机/灶台）不单独建卡，不应对它们生成缺失阻断
     assert ("prop", "铜钥匙") not in missing
     assert ("prop", "手机") not in missing
     assert ("prop", "灶台") not in missing
-    # 场景缺失继续硬阻断
+    # 场景缺失继续硬阻断，此时缺少核心道具 -> 未通过
     assert ("scene", "法院大厅") in missing
     assert audit["complete"] is False
 
@@ -979,3 +980,52 @@ def test_audit_missing_scene_still_blocks(
     }
     assert ("scene", "法院大厅") in missing
     assert audit["complete"] is False
+
+
+def test_upsert_extracted_registers_reported_name_as_alias(
+    asset_extraction_services: tuple[Database, AssetService, dict[str, object], dict[str, object]],
+) -> None:
+    """只有明确声明同一对象的别名时，补建上报名才并入已有素材。"""
+    _database, service, project, _chapter = asset_extraction_services
+    existing = service.create(
+        str(project["id"]),
+        {"asset_type": "scene", "name": "公司走廊"},
+    )
+    current_project = service._project(str(project["id"]))
+
+    asset_id = service._upsert_extracted(
+        current_project,
+        "scene",
+        {"name": "公司走廊（尽头落地窗）", "aliases": ["公司走廊"]},
+    )
+
+    assert asset_id == existing["id"]
+    scenes = service.list(str(project["id"]), "scene")
+    assert len(scenes) == 1
+    assert "公司走廊（尽头落地窗）" in scenes[0]["profile"]["aliases"]
+
+
+def test_upsert_extracted_dedupes_alias_by_normalized_label(
+    asset_extraction_services: tuple[Database, AssetService, dict[str, object], dict[str, object]],
+) -> None:
+    """别名按归一化标签去重：与已有别名归一相同的上报名不再重复登记。"""
+    _database, service, project, _chapter = asset_extraction_services
+    service.create(
+        str(project["id"]),
+        {
+            "asset_type": "scene",
+            "name": "公司走廊",
+            "profile": {"aliases": ["走廊"]},
+        },
+    )
+    current_project = service._project(str(project["id"]))
+
+    service._upsert_extracted(
+        current_project,
+        "scene",
+        {"name": "走廊", "aliases": []},
+    )
+
+    scenes = service.list(str(project["id"]), "scene")
+    assert len(scenes) == 1
+    assert scenes[0]["profile"]["aliases"] == ["走廊"]

@@ -17,6 +17,7 @@ export const JOB_TYPE_LABELS: Record<string, string> = {
   fix_shot_quality: "分镜质量修复",
   generate_dialogue_audio: "对白配音",
   generate_dynamic_subtitle: "字幕生成",
+  // TODO: dynamic_stage_generate 暂无承接页面，仅任务中心展示该标签；新增承接页前勿删标签，避免任务类型显示为裸 key。
   dynamic_stage_generate: "动态工作流生成",
   compose_chapter: "章节合成",
 };

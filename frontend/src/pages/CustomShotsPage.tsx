@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Film, ImageOff, Plus, Trash2, WandSparkles } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { api, mediaUrl, queryKeys } from "../api/client";
+import { ApiError, api, mediaUrl, queryKeys } from "../api/client";
 import {
   EmptyState,
   ErrorState,
@@ -39,9 +39,47 @@ const RUNNING = new Set([
   "downloading",
 ]);
 
-const FREE_PROJECT_IDS_KEY = "free-create-project-ids";
-const FREE_PROJECT_ID_KEY = "free-create-project-id";
-const FREE_SCENE_DEFAULTED_SHOT_IDS_KEY = "free-create-scene-defaulted-shot-ids";
+// 本地存储键统一收敛到 `ai-comic-platform:free-create:` 前缀，避免与其他页面键串味；
+// 旧键通过 migrateFreeCreateStorageKeys 一次性迁移（新键已有值时不覆盖）。
+const FREE_CREATE_STORAGE_PREFIX = "ai-comic-platform:free-create:";
+export const FREE_PROJECT_IDS_KEY = `${FREE_CREATE_STORAGE_PREFIX}project-ids`;
+export const FREE_PROJECT_ID_KEY = `${FREE_CREATE_STORAGE_PREFIX}project-id`;
+export const FREE_SCENE_DEFAULTED_SHOT_IDS_KEY = `${FREE_CREATE_STORAGE_PREFIX}scene-defaulted-shot-ids`;
+const FREE_IMAGE_PROVIDER_KEY = `${FREE_CREATE_STORAGE_PREFIX}image-provider`;
+const FREE_VIDEO_PROVIDER_KEY = `${FREE_CREATE_STORAGE_PREFIX}video-provider`;
+const FREE_RESOLUTION_KEY = `${FREE_CREATE_STORAGE_PREFIX}resolution`;
+const FREE_ANIME_CADENCE_KEY = `${FREE_CREATE_STORAGE_PREFIX}anime-cadence`;
+
+export const LEGACY_STORAGE_KEY_MAP: Record<string, string> = {
+  "free-create-project-ids": FREE_PROJECT_IDS_KEY,
+  "free-create-project-id": FREE_PROJECT_ID_KEY,
+  "free-create-scene-defaulted-shot-ids": FREE_SCENE_DEFAULTED_SHOT_IDS_KEY,
+  "manual-image-provider": FREE_IMAGE_PROVIDER_KEY,
+  "manual-video-provider": FREE_VIDEO_PROVIDER_KEY,
+  "manual-resolution": FREE_RESOLUTION_KEY,
+  "manual-anime-cadence": FREE_ANIME_CADENCE_KEY,
+};
+
+/** 旧存储键 → 新前缀键一次性迁移；迁移后删除旧键。行为保持不变，只换键名。 */
+export function migrateFreeCreateStorageKeys(): void {
+  try {
+    for (const [legacyKey, nextKey] of Object.entries(
+      LEGACY_STORAGE_KEY_MAP,
+    )) {
+      const legacyValue = localStorage.getItem(legacyKey);
+      if (legacyValue === null) continue;
+      if (localStorage.getItem(nextKey) === null) {
+        localStorage.setItem(nextKey, legacyValue);
+      }
+      localStorage.removeItem(legacyKey);
+    }
+  } catch (error) {
+    console.warn("自由制作本地存储键迁移失败：", error);
+  }
+}
+
+// FREE_PROJECT_IDS 是旧版多项目记录键，现仅作兼容读取（旧项目打标转换用）；
+// 当前活跃项目以 FREE_PROJECT_ID 为唯一真源，不再双轨写入。
 const legacyFreeNames = new Set(["手动分镜", "手动"]);
 
 const assetLabels: Record<AssetType, string> = {
@@ -53,6 +91,7 @@ const assetLabels: Record<AssetType, string> = {
 const assetTypes = Object.keys(assetLabels) as AssetType[];
 
 function readFreeProjectIds(): string[] {
+  migrateFreeCreateStorageKeys();
   try {
     const value = JSON.parse(
       localStorage.getItem(FREE_PROJECT_IDS_KEY) ?? "[]",
@@ -66,6 +105,7 @@ function readFreeProjectIds(): string[] {
 }
 
 function readFreeSceneDefaultedShotIds(): Set<string> {
+  migrateFreeCreateStorageKeys();
   try {
     const value = JSON.parse(
       localStorage.getItem(FREE_SCENE_DEFAULTED_SHOT_IDS_KEY) ?? "[]",
@@ -142,6 +182,7 @@ type FreeProjectBootstrap = {
 };
 
 async function bootstrapFreeProjects(): Promise<FreeProjectBootstrap> {
+  migrateFreeCreateStorageKeys();
   // 兼容旧数据：早期自由制作项目只靠名称或本地存储识别。
   // 这里一次性把尚未打标的旧项目转成自由制作项目，之后统一按标记区分。
   const savedIds = readFreeProjectIds();
@@ -274,6 +315,120 @@ export function customShotPayload({
 
 export const FREE_SHOT_SLOT_COUNT = 8;
 
+export function missingFreeShotNumbers(shots: Shot[]): number[] {
+  const existing = new Set(
+    shots
+      .filter((shot) => shot.source_ref === "manual")
+      .map((shot) => shot.shot_no),
+  );
+  const missing: number[] = [];
+  for (let no = 1; no <= FREE_SHOT_SLOT_COUNT; no += 1) {
+    if (!existing.has(no)) missing.push(no);
+  }
+  return missing;
+}
+
+export function freeShotSlotPayload(
+  no: number,
+): ReturnType<typeof customShotPayload> {
+  return customShotPayload({
+    sceneAssetId: "",
+    characterIds: [],
+    propIds: [],
+    duration: 6,
+    imagePrompt: "",
+    videoPrompt: "",
+    assetContext: "",
+    transitionFromPrev: no === 1 ? "scene_change" : "continuous",
+  });
+}
+
+// 章节级 8 槽补齐单飞：同章节并发挂载复用同一次执行；
+// 409（分镜编号已存在，含「分镜编号已存在」中文文案）视为已有，不报错。
+const freeSlotEnsureInFlight = new Map<string, Promise<void>>();
+
+export function ensureFreeShotSlots(
+  chapterId: string,
+  queryClient?: {
+    invalidateQueries: (
+      filters: Record<string, unknown>,
+    ) => Promise<unknown> | unknown;
+  },
+): Promise<void> {
+  const existing = freeSlotEnsureInFlight.get(chapterId);
+  if (existing) return existing;
+  // holder 先初始化再启动异步体：并发挂载在同步段内复用同一 promise，
+  // 保证 8 槽补齐单飞；finally 用 holder.current 比对，避免自引用 TDZ。
+  const holder: { current: Promise<void> | null } = { current: null };
+  holder.current = (async () => {
+    try {
+      const list = await api.shots.list(chapterId);
+      const missing = missingFreeShotNumbers(list);
+      for (const no of missing) {
+        try {
+          await api.shots.create(chapterId, freeShotSlotPayload(no));
+        } catch (error) {
+          // 补齐窗口内已有同号分镜：视为已有，继续补下一个，不中断 8 槽语义。
+          if (error instanceof ApiError && error.status === 409) continue;
+          if (
+            error instanceof Error &&
+            error.message.includes("分镜编号已存在")
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      if (queryClient) {
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.shots(chapterId),
+        });
+      }
+    } finally {
+      if (freeSlotEnsureInFlight.get(chapterId) === holder.current) {
+        freeSlotEnsureInFlight.delete(chapterId);
+      }
+    }
+  })();
+  freeSlotEnsureInFlight.set(chapterId, holder.current);
+  return holder.current;
+}
+
+/** 8 槽草稿水合：创建后重取一次，按 shot_no 对齐草稿并应用场景默认值。 */
+export async function hydrateFreeSlotDrafts(
+  chapterId: string,
+  projectId: string,
+  setDrafts: (drafts: FreeShotSlotDraft[]) => void,
+): Promise<void> {
+  const list = await api.shots.list(chapterId);
+  const assetList = await api.assets.list(projectId);
+  const defaultSceneAssetId = firstSceneAssetId(assetList);
+  const defaultedShotIds = readFreeSceneDefaultedShotIds();
+  let defaultsApplied = false;
+  setDrafts(
+    Array.from({ length: FREE_SHOT_SLOT_COUNT }, (_, index) => {
+      const shot = list.find(
+        (item) => item.source_ref === "manual" && item.shot_no === index + 1,
+      );
+      if (!shot) return emptyFreeShotDraft();
+      const draft = draftFromFreeShot(shot, assetList);
+      const nextDraft = applyFreeSceneDefault(
+        draft,
+        defaultSceneAssetId,
+        defaultedShotIds.has(shot.id),
+      );
+      if (nextDraft !== draft) {
+        defaultedShotIds.add(shot.id);
+        defaultsApplied = true;
+      }
+      return nextDraft;
+    }),
+  );
+  if (defaultsApplied) {
+    writeFreeSceneDefaultedShotIds(defaultedShotIds);
+  }
+}
+
 export type FreeShotSlotDraft = {
   sceneAssetId: string;
   characterIds: string[];
@@ -369,24 +524,28 @@ function CustomShotsInner() {
   const [generatingAssetIds, setGeneratingAssetIds] = useState<Set<string>>(
     new Set(),
   );
-  const [imageProviderId, setImageProviderId] = useState(
-    () => localStorage.getItem("manual-image-provider") ?? "",
-  );
-  const [videoProviderId, setVideoProviderId] = useState(
-    () => localStorage.getItem("manual-video-provider") ?? "",
-  );
+  const [imageProviderId, setImageProviderId] = useState(() => {
+    migrateFreeCreateStorageKeys();
+    return localStorage.getItem(FREE_IMAGE_PROVIDER_KEY) ?? "";
+  });
+  const [videoProviderId, setVideoProviderId] = useState(() => {
+    migrateFreeCreateStorageKeys();
+    return localStorage.getItem(FREE_VIDEO_PROVIDER_KEY) ?? "";
+  });
   const [resolution, setResolution] = useState<"720p" | "1080p" | "4k">(
     () => {
-      const stored = localStorage.getItem("manual-resolution");
+      migrateFreeCreateStorageKeys();
+      const stored = localStorage.getItem(FREE_RESOLUTION_KEY);
       return stored === "720p" || stored === "1080p" || stored === "4k"
         ? stored
         : "1080p";
     },
   );
   // 动画节奏化：成片抽帧到 12fps（一拍二手绘张数感）+ 轻微颗粒，降低视频 AI 味
-  const [animeCadence, setAnimeCadence] = useState(
-    () => localStorage.getItem("manual-anime-cadence") === "1",
-  );
+  const [animeCadence, setAnimeCadence] = useState(() => {
+    migrateFreeCreateStorageKeys();
+    return localStorage.getItem(FREE_ANIME_CADENCE_KEY) === "1";
+  });
   const [composing, setComposing] = useState(false);
   const [composition, setComposition] = useState<{
     status: string;
@@ -436,72 +595,27 @@ function CustomShotsInner() {
   const manualShots = shots.filter((shot) => shot.source_ref === "manual");
 
   // 进入页面固定预置 8 个分镜位；空位只作为草稿，不填内容就不参与生成与合成。
+  // P1-2 幂等：创建前重取一次，补齐缺失槽位；409（分镜编号已存在）视为已有，不报错；
+  // 模块级单飞保证同章节并发挂载只执行一次，避免重复创建。
   useEffect(() => {
     if (!manualChapterId) return;
     let cancelled = false;
     setSlotInitError("");
-    (async () => {
-      try {
-        let list = await api.shots.list(manualChapterId);
-        const manual = list.filter((shot) => shot.source_ref === "manual");
-        for (let no = 1; no <= FREE_SHOT_SLOT_COUNT; no += 1) {
-          // 卸载或章节切换后立即停止后续创建，避免向已离开的章节继续写入
-          if (cancelled) return;
-          if (manual.some((shot) => shot.shot_no === no)) continue;
-          await api.shots.create(
-            manualChapterId,
-            customShotPayload({
-              sceneAssetId: "",
-              characterIds: [],
-              propIds: [],
-              duration: 6,
-              imagePrompt: "",
-              videoPrompt: "",
-              assetContext: "",
-              transitionFromPrev: no === 1 ? "scene_change" : "continuous",
-            }),
-          );
-        }
-        list = await api.shots.list(manualChapterId);
-        if (cancelled) return;
-        const assetList = await api.assets.list(manualProjectId);
-        if (cancelled) return;
-        const defaultSceneAssetId = firstSceneAssetId(assetList);
-        const defaultedShotIds = readFreeSceneDefaultedShotIds();
-        let defaultsApplied = false;
-        setSlotDrafts(
-          Array.from({ length: FREE_SHOT_SLOT_COUNT }, (_, index) => {
-            const shot = list.find(
-              (item) => item.source_ref === "manual" && item.shot_no === index + 1,
-            );
-            if (!shot) return emptyFreeShotDraft();
-            const draft = draftFromFreeShot(shot, assetList);
-            const nextDraft = applyFreeSceneDefault(
-              draft,
-              defaultSceneAssetId,
-              defaultedShotIds.has(shot.id),
-            );
-            if (nextDraft !== draft) {
-              defaultedShotIds.add(shot.id);
-              defaultsApplied = true;
-            }
-            return nextDraft;
-          }),
-        );
-        if (defaultsApplied) {
-          writeFreeSceneDefaultedShotIds(defaultedShotIds);
-        }
-        await queryClient.invalidateQueries({
-          queryKey: queryKeys.shots(manualChapterId),
-        });
-      } catch (error) {
-        // 不再静默吞错：明确提示初始化失败及原因，草稿保留，用户可重试
-        if (cancelled) return;
-        setSlotInitError(
-          error instanceof Error ? error.message : "未知错误",
-        );
-      }
-    })();
+    const run = ensureFreeShotSlots(manualChapterId, queryClient).then(() => {
+      if (cancelled) return;
+      return hydrateFreeSlotDrafts(
+        manualChapterId,
+        manualProjectId,
+        setSlotDrafts,
+      );
+    });
+    run.catch((error) => {
+      // 不再静默吞错：明确提示初始化失败及原因，草稿保留，用户可重试
+      if (cancelled) return;
+      setSlotInitError(
+        error instanceof Error ? error.message : "未知错误",
+      );
+    });
     return () => {
       cancelled = true;
     };
@@ -516,19 +630,18 @@ function CustomShotsInner() {
   const currentAssets = assets.filter(
     (asset) => asset.asset_type === assetType,
   );
+  // 数据源收敛（不拆页结构）：Provider 列表走共享 providers 查询键，
+  // 与其他页面同源，避免自由制作页自建 ["providers", kind] 私有键导致缓存分裂。
   const imageProvidersQuery = useQuery({
-    queryKey: ["providers", "image"],
-    queryFn: () => api.providers.list("image"),
+    queryKey: queryKeys.providers,
+    queryFn: () => api.providers.list(),
   });
-  const videoProvidersQuery = useQuery({
-    queryKey: ["providers", "video"],
-    queryFn: () => api.providers.list("video"),
-  });
+  const videoProvidersQuery = imageProvidersQuery;
   const imageProviders = (imageProvidersQuery.data ?? []).filter(
-    (provider) => provider.enabled,
+    (provider) => provider.enabled && provider.kind === "image",
   );
   const videoProviders = (videoProvidersQuery.data ?? []).filter(
-    (provider) => provider.enabled,
+    (provider) => provider.enabled && provider.kind === "video",
   );
   const manualProject = projects.find(
     (project) => project.id === manualProjectId,
@@ -550,7 +663,7 @@ function CustomShotsInner() {
       !imageProviders.some((provider) => provider.id === imageProviderId)
     ) {
       setImageProviderId("");
-      localStorage.removeItem("manual-image-provider");
+      localStorage.removeItem(FREE_IMAGE_PROVIDER_KEY);
     }
   }, [imageProviders, imageProviderId]);
 
@@ -578,28 +691,28 @@ function CustomShotsInner() {
       !videoProviders.some((provider) => provider.id === videoProviderId)
     ) {
       setVideoProviderId("");
-      localStorage.removeItem("manual-video-provider");
+      localStorage.removeItem(FREE_VIDEO_PROVIDER_KEY);
     }
   }, [videoProviders, videoProviderId]);
 
   const changeImageProvider = (value: string) => {
     setImageProviderId(value);
-    localStorage.setItem("manual-image-provider", value);
+    localStorage.setItem(FREE_IMAGE_PROVIDER_KEY, value);
   };
 
   const changeVideoProvider = (value: string) => {
     setVideoProviderId(value);
-    localStorage.setItem("manual-video-provider", value);
+    localStorage.setItem(FREE_VIDEO_PROVIDER_KEY, value);
   };
 
   const changeResolution = (value: "720p" | "1080p" | "4k") => {
     setResolution(value);
-    localStorage.setItem("manual-resolution", value);
+    localStorage.setItem(FREE_RESOLUTION_KEY, value);
   };
 
   const changeAnimeCadence = (value: boolean) => {
     setAnimeCadence(value);
-    localStorage.setItem("manual-anime-cadence", value ? "1" : "0");
+    localStorage.setItem(FREE_ANIME_CADENCE_KEY, value ? "1" : "0");
   };
 
   const invalidateShots = async () => {
@@ -666,6 +779,8 @@ function CustomShotsInner() {
     stopTimers();
     setAssetName("");
     setAssetPrompt("");
+    // 切换项目时清空工作区瞬时状态（复用素材库/分镜页的选中清空模式）：
+    // 草稿已在切换前落库，此处只清表单与合成快照，不清 localStorage UI 偏好。
     setSlotDrafts(
       Array.from({ length: FREE_SHOT_SLOT_COUNT }, emptyFreeShotDraft),
     );
@@ -717,6 +832,7 @@ function CustomShotsInner() {
 
   const startAssetPolling = () => {
     if (assetPollRef.current) return;
+    let failures = 0;
     assetPollRef.current = setInterval(async () => {
       try {
         await invalidateAssets();
@@ -735,11 +851,17 @@ function CustomShotsInner() {
           setGeneratingAssetIds(new Set());
           await invalidateAssets();
         }
-      } catch {
+        failures = 0;
+      } catch (error) {
+        // P2-2：轮询失败不再静默吞错；连续失败才停轮询并 toast，避免单次抖动打断生成。
+        failures += 1;
+        console.warn(`素材图任务轮询失败（${failures} 次）：`, error);
+        if (failures < POLL_FAILURE_LIMIT) return;
         if (assetPollRef.current) clearInterval(assetPollRef.current);
         assetPollRef.current = null;
         assetJobsRef.current = new Set();
         setGeneratingAssetIds(new Set());
+        toast.warning(`素材图任务状态连续 ${failures} 次获取失败，已停止轮询`);
       }
     }, 3000);
   };
@@ -808,10 +930,7 @@ function CustomShotsInner() {
   const deleteProjectMutation = useMutation({
     mutationFn: () => api.projects.remove(manualProjectId),
     onSuccess: () => {
-      const savedIds = readFreeProjectIds().filter(
-        (id) => id !== manualProjectId,
-      );
-      localStorage.setItem(FREE_PROJECT_IDS_KEY, JSON.stringify(savedIds));
+      // FREE_PROJECT_IDS 仅作兼容读取，不再双轨维护；删除后清理当前活跃键即可。
       localStorage.removeItem(FREE_PROJECT_ID_KEY);
       toast.success("自由制作项目已删除");
       window.location.reload();
@@ -1131,7 +1250,9 @@ function CustomShotsInner() {
               );
               if (record) setComposition(record);
             }
-          } catch {
+          } catch (error) {
+            // P2-2：合成状态轮询失败记 warn 后停轮询，不静默吞错。
+            console.warn("合成任务状态轮询失败：", error);
             if (composePollRef.current) clearInterval(composePollRef.current);
             composePollRef.current = null;
           }

@@ -6,6 +6,7 @@ import pytest
 
 from app.providers.text import OpenAICompatibleTextProvider
 from app.schemas import (
+    AssetExtractionOutput,
     AssetPromptOutput,
     BatchRefinedPromptsOutput,
     NovelAnalysisOutput,
@@ -185,3 +186,166 @@ def test_openai_compatible_extracts_string_segments_from_content_parts() -> None
     )
 
     assert result == json.dumps(payload, ensure_ascii=False)
+
+
+def test_openai_compatible_parses_json_with_unescaped_control_characters() -> None:
+    raw_with_control_chars = (
+        '{\n'
+        '  "summary": "室内设计师苏棠因频繁改\n稿对严苛的甲方顾工心生怨念。",\n'
+        '  "genre": "都市职场 / 甜宠轻喜",\n'
+        '  "time_period": "现代",\n'
+        '  "locations": ["苏棠家", "公寓走廊"],\n'
+        '  "worldview": "现代都市快节奏职场与紧密邻里环境。",\n'
+        '  "main_characters": ["苏棠", "顾珩"],\n'
+        '  "character_relations": [],\n'
+        '  "core_conflict": "甲乙方职场矛盾与邻里身份的碰撞。",\n'
+        '  "plot_structure": {"beginning": "改稿崩溃"},\n'
+        '  "emotion_curve": [],\n'
+        '  "foreshadowing": [],\n'
+        '  "visualizable_content": ["深夜走廊"],\n'
+        '  "hard_to_visualize": [],\n'
+        '  "production_risks": []\n'
+        '}'
+    )
+    parsed = OpenAICompatibleTextProvider._parse_json(raw_with_control_chars)
+    assert parsed["summary"] == "室内设计师苏棠因频繁改\n稿对严苛的甲方顾工心生怨念。"
+    assert parsed["genre"] == "都市职场 / 甜宠轻喜"
+
+
+def test_openai_compatible_normalizes_keys_with_spaces_or_extra_whitespace() -> None:
+    raw_payload = {
+        "summary": "苏棠与顾珩的故事",
+        "genre ": "都市言情 / 职场轻喜",
+        "time_period": "现代都市 ",
+        "locations": ["苏棠家", "公寓走廊"],
+        " worldview": "当代高压职场环境",
+        "main_characters": ["苏棠", "顾珩"],
+        "character_ relations": [{"characters": ["苏棠", "顾珩"], "relation": "甲乙方"}],
+        "key_props": [],
+        "core_conflict": "职场矛盾",
+        "plot_structure": {},
+        "emotion_curve": [],
+        "foreshadowing ": ["顾珩初次登门送外卖"],
+        "visualizable_content": [],
+        "hard_to_visualize": [],
+        "production_risks": [],
+    }
+
+    normalized = OpenAICompatibleTextProvider._normalize_value(raw_payload, NovelAnalysisOutput)
+    result = NovelAnalysisOutput.model_validate(normalized)
+
+    assert result.genre == "都市言情 / 职场轻喜"
+    assert result.worldview == "当代高压职场环境"
+    assert result.foreshadowing == ["顾珩初次登门送外卖"]
+    assert result.character_relations == [{"characters": ["苏棠", "顾珩"], "relation": "甲乙方"}]
+
+
+def test_解析JSON_拒绝用半截字符串补成剧本() -> None:
+    # 模拟模型输出在半截被截断（字符串未闭合、数组与大括号未闭合）
+    truncated = (
+        '{\n'
+        '  "title": "隔壁邻居是甲方",\n'
+        '  "logline": "职场拉锯故事",\n'
+        '  "scenes": [\n'
+        '    {\n'
+        '      "scene_no": 1,\n'
+        '      "scene_name": "苏棠家公寓客厅",\n'
+        '      "action": "昏暗的客厅里，苏棠胸口剧烈起伏，双'
+    )
+    with pytest.raises(json.JSONDecodeError, match="Unterminated string"):
+        OpenAICompatibleTextProvider._parse_json(truncated)
+
+
+def test_openai_compatible_defaults_max_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider()
+    captured_payload = {}
+
+    async def fake_request_json(method, path, **kwargs):
+        nonlocal captured_payload
+        captured_payload = kwargs.get("json", {})
+        return _response(_analysis_payload())
+
+    monkeypatch.setattr(provider, "_request_json", fake_request_json)
+    asyncio.run(
+        provider.generate_json(
+            system_prompt="测试",
+            user_prompt="测试",
+            schema=NovelAnalysisOutput,
+            params={},
+        )
+    )
+    assert captured_payload.get("max_tokens") == 8192
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_key", "expected_val"),
+    [
+        (
+            '```json {"name": "苏棠", "desc": "温婉清秀',
+            "desc",
+            "温婉清秀",
+        ),
+        (
+            '{"name": "苏棠", "desc": "温婉清秀\\',
+            "desc",
+            "温婉清秀",
+        ),
+        (
+            '{"name": "苏棠", "incomplete_key',
+            "name",
+            "苏棠",
+        ),
+        (
+            '{"name": "苏棠", "appearance":',
+            "appearance",
+            "",
+        ),
+        (
+            '{"name": "苏棠", }',
+            "name",
+            "苏棠",
+        ),
+        (
+            '{"characters": [{"name": "苏棠"},',
+            "characters",
+            [{"name": "苏棠"}],
+        ),
+        (
+            '```json {"name": "苏棠"}```',
+            "name",
+            "苏棠",
+        ),
+    ],
+)
+def test_解析JSON_仅兼容完整包裹与尾逗号而拒绝截断(
+    raw: str, expected_key: str, expected_val: Any
+) -> None:
+    if raw not in ('{"name": "苏棠", }', '```json {"name": "苏棠"}```'):
+        with pytest.raises(json.JSONDecodeError):
+            OpenAICompatibleTextProvider._parse_json(raw)
+    else:
+        parsed = OpenAICompatibleTextProvider._parse_json(raw)
+        assert parsed[expected_key] == expected_val
+
+
+def test_openai_compatible_normalize_value_strips_strings_and_defaults_missing_lists() -> None:
+    raw = {
+        "characters": [
+            {
+                "prompt": "主角设定",
+                "negative_prompt": "低画质",
+                "consistency_keywords": ["黑发"],
+                "composition": "居中",
+                "name": "苏棠",
+                "appearance": "清秀纤细",
+                "importance": "\ncore\n",
+            }
+        ],
+        # scenes and props omitted
+    }
+    normalized = OpenAICompatibleTextProvider._normalize_value(raw, AssetExtractionOutput)
+    output = AssetExtractionOutput.model_validate(normalized)
+    assert output.characters[0].name == "苏棠"
+    assert output.characters[0].importance == "core"
+    assert output.scenes == []
+    assert output.props == []

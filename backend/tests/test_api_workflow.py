@@ -1,4 +1,5 @@
 import base64
+import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -9,6 +10,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from sqlalchemy import update
+from test_extraction_integrity import _scene
+from test_writing_concurrency import _analysis_content
 
 from app.api import assets, chapters, jobs, media, projects, providers, shots, writing
 from app.db import Database
@@ -25,6 +28,8 @@ from app.dependencies import (
 from app.jobs.repository import JobRepository
 from app.jobs.runner import JobRunner
 from app.models.tables import api_provider
+from app.prompts import load_prompt
+from app.schemas import NovelAnalysisOutput, StoryReviewOutput
 from app.services.asset_service import AssetService
 from app.services.chapter_service import ChapterService
 from app.services.errors import ServiceError
@@ -187,6 +192,92 @@ def _confirm_screenplay(client: TestClient, chapter_id: str) -> None:
     assert response.json()["status"] == "confirmed"
 
 
+def test_剧本确认接口_拒绝旧修订号且保留当前内容(api_client: TestClient) -> None:
+    project_id = _create_project(api_client)["id"]
+    chapter_id = _create_chapter(api_client, project_id)["id"]
+    response = api_client.post(f"/api/chapters/{chapter_id}/screenplay/generate", json={})
+    assert response.status_code == 202
+    assert _wait_job(api_client, response.json()["id"])["status"] == "completed"
+    response = api_client.get(f"/api/chapters/{chapter_id}/screenplay")
+    assert response.status_code == 200
+    current = response.json()
+    assert current["requires_source_review"] is False
+    response = api_client.put(f"/api/chapters/{chapter_id}/screenplay", json={
+        "content": current["content"], "status": "confirmed",
+        "expected_revision": current["revision"] - 1,
+    })
+    assert response.status_code == 409
+    assert "未覆盖较新版本" in response.json()["detail"]
+    response = api_client.get(f"/api/chapters/{chapter_id}/screenplay")
+    assert response.status_code == 200
+    assert response.json()["revision"] == current["revision"]
+    response = api_client.put(f"/api/chapters/{chapter_id}/screenplay", json={
+        "content": current["content"], "status": "confirmed",
+        "expected_revision": current["revision"],
+    })
+    assert response.status_code == 200
+    assert response.json()["status"] == "confirmed"
+    assert response.json()["repair_rounds"] == 0
+
+
+def test_剧本提取到确认接口_缺失道具自动修正后保存(
+    api_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repairs = []
+
+    class Provider:
+        async def generate_json(self, **values: Any) -> Any:
+            schema = values["schema"]
+            if schema is NovelAnalysisOutput:
+                return schema.model_validate({
+                    **_analysis_content("小明销毁密信"), "key_props": ["密信"],
+                })
+            if schema is StoryReviewOutput:
+                payload = json.loads(values["user_prompt"])
+                return schema(checked_refs=[item["ref"] for item in payload["items"]], issues=[])
+            extracting = values["system_prompt"] == load_prompt("screenplay")
+            if not extracting:
+                repairs.append(values["user_prompt"])
+            return schema.model_validate({
+                "title": "密信", "logline": "销毁密信",
+                "scenes": [_scene(props=[] if extracting else ["密信"])],
+            })
+
+    monkeypatch.setattr(WritingService, "_provider", lambda _self, _id: (
+        Provider(), {"id": "mock-text", "adapter": "mock", "params": {}},
+    ))
+    project_id = _create_project(api_client)["id"]
+    chapter_id = _create_chapter(
+        api_client, project_id, source_text="小明取出密信，随后烧毁密信。",
+    )["id"]
+    response = api_client.post(f"/api/chapters/{chapter_id}/screenplay/generate", json={})
+    assert response.status_code == 202
+    task = _wait_job(api_client, response.json()["id"])
+    assert task["status"] == "completed", task["error"]
+    assert task["result_json"]["repair_rounds"] == 1
+    response = api_client.get(f"/api/chapters/{chapter_id}/screenplay")
+    assert response.status_code == 200
+    current = response.json()
+    assert current["status"] == "ready"
+    assert current["content"]["scenes"][0]["props"] == ["密信"]
+
+    current["content"]["scenes"][0]["props"] = []
+    response = api_client.put(f"/api/chapters/{chapter_id}/screenplay", json={
+        "content": current["content"], "status": "confirmed",
+        "expected_revision": current["revision"],
+    })
+    assert response.status_code == 200, response.text
+    confirmed = response.json()
+    assert confirmed["status"] == "confirmed"
+    assert confirmed["repair_rounds"] == 1
+    assert confirmed["content"]["scenes"][0]["props"] == ["密信"]
+    response = api_client.get(f"/api/chapters/{chapter_id}/screenplay")
+    assert response.status_code == 200
+    assert response.json()["content"] == confirmed["content"]
+    assert response.json()["requires_source_review"] is False
+    assert len(repairs) == 2
+
+
 def _create_text_provider(client: TestClient, name: str) -> dict[str, Any]:
     response = client.post(
         "/api/providers",
@@ -275,12 +366,12 @@ def test_mock_provider_full_workflow_returns_current_media_and_zip(
             storage_folders[current_asset["asset_type"]]
         )
 
-    shot_job = api_client.post(
-        f"/api/chapters/{chapter_id}/shots/extract",
-        json={"source_type": "screenplay", "scope": "all"},
-    )
-    assert shot_job.status_code == 202
-    assert _wait_job(api_client, shot_job.json()["id"])["status"] == "completed"
+        shot_job = api_client.post(
+            f"/api/chapters/{chapter_id}/shots/extract",
+            json={"source_type": "screenplay", "scope": "all"},
+        )
+        assert shot_job.status_code == 202
+        assert _wait_job(api_client, shot_job.json()["id"])["status"] == "completed"
     current_shots = api_client.get(f"/api/chapters/{chapter_id}/shots").json()
     assert len(current_shots) == 1
     shot_id = current_shots[0]["id"]

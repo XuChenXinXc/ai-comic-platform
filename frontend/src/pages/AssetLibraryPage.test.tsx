@@ -167,3 +167,29 @@ test("test_asset_images_route_redirects_to_asset_library", async () => {
 
   expect(await screen.findByText("素材库目标页")).toBeInTheDocument();
 });
+
+test("test_asset_library_tabs_show_counts_for_all_asset_types_without_switching", async () => {
+  const user = userEvent.setup();
+  vi.mocked(api.assets.list).mockResolvedValue([
+    { ...asset, id: "asset-char-1", asset_type: "character", name: "角色1" },
+    { ...asset, id: "asset-char-2", asset_type: "character", name: "角色2" },
+    { ...asset, id: "asset-scene-1", asset_type: "scene", name: "场景1" },
+    { ...asset, id: "asset-prop-1", asset_type: "prop", name: "物品1" },
+  ]);
+
+  renderPage(<AssetsPage />);
+
+  const charTab = await screen.findByRole("tab", { name: /角色.*2/ });
+  const sceneTab = screen.getByRole("tab", { name: /场景.*1/ });
+  const propTab = screen.getByRole("tab", { name: /物品.*1/ });
+  expect(charTab).toBeInTheDocument();
+  expect(sceneTab).toBeInTheDocument();
+  expect(propTab).toBeInTheDocument();
+
+  await user.click(sceneTab);
+  expect(screen.getByRole("tab", { name: /角色.*2/ })).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: /场景.*1/ })).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: /物品.*1/ })).toBeInTheDocument();
+  expect(await screen.findByText("场景1")).toBeInTheDocument();
+});
+

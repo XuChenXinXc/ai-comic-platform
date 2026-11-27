@@ -10,6 +10,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -230,6 +231,137 @@ class ScreenplayOutput(OutputModel):
         return self
 
 
+class StoryReviewFinding(OutputModel):
+    issue: NonEmptyText
+    ref: NonEmptyText
+    scene_no: int | None = Field(default=None, ge=1)
+    kind: Literal[
+        "missing", "contradiction", "speaker", "continuity", "identity", "prop",
+        "spatial", "style", "uncertain",
+    ]
+    severity: Literal["error", "warning"]
+    source_quote: NonEmptyText
+    screenplay_quote: str = ""
+
+
+class StoryReviewOutput(OutputModel):
+    """独立剧情复核必须覆盖全部输入条目；issues 只报告事实错误。"""
+
+    checked_refs: list[NonEmptyText] = Field(min_length=1)
+    issues: list[NonEmptyText]
+    findings: list[StoryReviewFinding] = Field(default_factory=list)
+    dialogue_checked_refs: list[NonEmptyText] | None = None
+
+    @model_validator(mode="after")
+    def validate_screenplay_evidence(self, info: ValidationInfo) -> StoryReviewOutput:
+        shot_payload = (info.context or {}).get("shot_review")
+        if shot_payload is not None:
+            expected_refs = {item["ref"] for item in shot_payload["items"]}
+            if not expected_refs.issubset(set(self.checked_refs)):
+                raise ValueError("分镜剧情复核未覆盖全部镜头，补齐 checked_refs 后返回完整复核结果")
+            if sorted(self.issues) != sorted(item.issue for item in self.findings):
+                raise ValueError("分镜复核每条 issues 都必须有对应的 findings 证据")
+            shots_by_ref = {item["ref"]: item["shot"] for item in shot_payload["items"]}
+            screenplay = shot_payload["screenplay"]
+            scenes = screenplay.get("scenes", [screenplay])
+            scenes_by_number = {scene["scene_no"]: scene for scene in scenes}
+
+            def normalize_quote(value: str) -> str:
+                return re.sub(r"[\s\[\]{}\"'“”‘’「」『』,，:：]+", "", value)
+
+            def quote_in_fields(quote: str, fields: dict[str, Any]) -> bool:
+                """允许引用任一真实字段值，也允许“字段名：值”的写法。"""
+                normalized_quote = normalize_quote(quote)
+                if not normalized_quote:
+                    return False
+                for key, value in fields.items():
+                    text = _readable_text(value)
+                    if not text:
+                        continue
+                    if normalized_quote in normalize_quote(text):
+                        return True
+                    if normalized_quote in normalize_quote(f"{key}：{text}"):
+                        return True
+                return False
+
+            for finding in self.findings:
+                shot = shots_by_ref.get(finding.ref)
+                if shot is None:
+                    raise ValueError("分镜问题必须定位到本批真实镜头")
+                scene_no = int(shot.get("scene_no") or 0)
+                if finding.scene_no != scene_no:
+                    raise ValueError("分镜问题的 scene_no 必须与对应镜头一致")
+                scene = scenes_by_number.get(scene_no)
+                if scene is None:
+                    raise ValueError("分镜问题引用了不存在的剧本场次")
+                if not quote_in_fields(finding.source_quote, scene):
+                    raise ValueError(
+                        f"分镜问题的 source_quote 必须逐字引用对应剧本场次"
+                        f"（{finding.ref}）：{finding.source_quote[:120]}"
+                    )
+                if finding.kind == "missing":
+                    if finding.screenplay_quote.strip():
+                        raise ValueError("遗漏问题不能伪造分镜引句")
+                elif not finding.screenplay_quote.strip() or not quote_in_fields(
+                    finding.screenplay_quote, shot
+                ):
+                    raise ValueError(
+                        f"分镜问题的 screenplay_quote 必须逐字引用对应镜头"
+                        f"（{finding.ref}）：{finding.screenplay_quote[:120]}"
+                    )
+                if finding.kind in {"style", "uncertain"} and finding.severity != "warning":
+                    raise ValueError("分镜文风建议和不确定判断只能标记为 warning")
+                if finding.severity == "warning" and finding.kind not in {"style", "uncertain"}:
+                    raise ValueError("只有文风建议或不确定判断可以作为分镜 warning")
+        # 原文复核在 Provider 边界携带真源上下文；分镜复核沿用原有契约。
+        payload = (info.context or {}).get("screenplay_review")
+        if payload is None:
+            return self
+        dialogue_targets = set(payload.get("dialogue_target_refs") or [])
+        dialogue_checked = set(self.dialogue_checked_refs or [])
+        if not dialogue_targets.issubset(dialogue_checked):
+            raise ValueError("对白专项核对必须逐段完成并填写 dialogue_checked_refs")
+        if sorted(self.issues) != sorted(item.issue for item in self.findings):
+            raise ValueError("每条 issues 必须有一条对应 findings，不能用无证据的判断修改剧本")
+        items = {item["ref"]: item["text"] for item in payload["items"]}
+        targets = set(payload["target_refs"])
+        scenes = payload.get("scenes", payload.get("screenplay", {}).get("scenes", []))
+        by_number = {scene["scene_no"]: scene for scene in scenes}
+
+        def normalize(value: str) -> str:
+            return re.sub(r"\s+", "", value)
+
+        for finding in self.findings:
+            if finding.ref not in targets or finding.ref not in items:
+                raise ValueError("复核问题必须定位到本批 target_refs 中的真实段落")
+            if normalize(finding.source_quote) not in normalize(items[finding.ref]):
+                raise ValueError("复核问题的 source_quote 必须逐字引用对应原文，不能虚构证据")
+            if finding.kind in {"style", "uncertain"} and finding.severity != "warning":
+                raise ValueError("文风建议和不确定判断只能标记为 warning，不能阻止确认")
+            if finding.scene_no is not None and finding.scene_no not in by_number:
+                raise ValueError("复核问题引用了不存在的场次")
+            if finding.kind != "missing":
+                if finding.scene_no is None or not finding.screenplay_quote.strip():
+                    raise ValueError("非遗漏问题必须提供 scene_no 和逐字 screenplay_quote")
+            if finding.screenplay_quote:
+                candidate_scenes = (
+                    [by_number[finding.scene_no]] if finding.scene_no is not None else scenes
+                )
+                if not any(
+                    normalize(finding.screenplay_quote) in normalize(_readable_text({
+                        key: scene.get(key) for key in (
+                            "action", "dialogue", "narration", "time_weather",
+                            "props", "characters", "transition_to_next",
+                        )
+                    }))
+                    for scene in candidate_scenes
+                ):
+                    raise ValueError(
+                        "screenplay_quote 必须来自剧本实际内容，不能引用概括或虚构文本"
+                    )
+        return self
+
+
 class AssetVisualPromptFields(OutputModel):
     prompt: NonEmptyText
     negative_prompt: NonEmptyText
@@ -418,7 +550,7 @@ class SceneAssetOutput(AssetVisualPromptFields):
 class PropAssetOutput(AssetVisualPromptFields):
     name: NonEmptyText
     aliases: list[str] = Field(default_factory=list)
-    description: str
+    description: str = ""
     concept: str = ""
     worldview: str = ""
     category: str = ""
@@ -647,17 +779,18 @@ class ShotOutput(OutputModel):
     # 允许为空：剧情发生地无法对应素材库中任何场景时留空，并通过
     # missing_assets 报告缺失，由后端补素材后重新绑定，禁止强行绑定近似素材。
     scene_asset_id: str = ""
-    character_names: list[NonEmptyText]
-    character_asset_ids: list[NonEmptyText]
-    prop_names: list[NonEmptyText]
-    prop_asset_ids: list[NonEmptyText]
+    character_names: list[NonEmptyText] = Field(default_factory=list)
+    character_asset_ids: list[NonEmptyText] = Field(default_factory=list)
+    prop_names: list[NonEmptyText] = Field(default_factory=list)
+    prop_asset_ids: list[NonEmptyText] = Field(default_factory=list)
     # 素材库中不存在的角色/场景/道具：不得静默错误绑定，必须列出供补素材流程使用。
     missing_assets: list[MissingAsset] = Field(default_factory=list)
-    positions: list[ShotPosition]
+    positions: list[ShotPosition] = Field(default_factory=list)
     start_state: NonEmptyText
     action: NonEmptyText
-    expressions: list[ShotExpression]
-    dialogue: list[ScreenplayDialogue]
+    expressions: list[ShotExpression] = Field(default_factory=list)
+    dialogue: list[ScreenplayDialogue] = Field(default_factory=list)
+    dialogue_refs: list[NonEmptyText] = Field(default_factory=list, max_length=1)
     narration: str = ""
     shot_type: NonEmptyText
     camera_angle: NonEmptyText
@@ -666,13 +799,27 @@ class ShotOutput(OutputModel):
     duration_sec: int = Field(ge=MIN_SHOT_DURATION_SEC, le=MAX_SHOT_DURATION_SEC)
     end_state: str = ""
     next_hook: str = ""
-    frame_description: NonEmptyText
-    image_prompt: NonEmptyText
-    video_prompt: NonEmptyText
-    negative_prompt: NonEmptyText
+    frame_description: str = ""
+    image_prompt: str = ""
+    video_prompt: str = ""
+    negative_prompt: str = ""
     # 与上一镜的衔接类型：由剧情动作是否连续决定，不能用场景素材是否相同来推断。
     # 只有 continuous 才允许把上一镜末帧作为参考图下发。
     transition_from_prev: ShotTransitionFromPrev = "scene_change"
+
+    @field_validator(
+        "frame_description",
+        "image_prompt",
+        "video_prompt",
+        "negative_prompt",
+        mode="before",
+    )
+    @classmethod
+    def normalize_compiler_generated_fields(cls, value: Any) -> Any:
+        """提取阶段允许留空；后置编译器会根据结构化镜头字段生成最终提示词。"""
+        if value is None:
+            return ""
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("character_asset_ids", "prop_asset_ids")
     @classmethod
@@ -856,6 +1003,8 @@ class ShotOutput(OutputModel):
 
     def timeline_contract_warning(self) -> str:
         """校验视频提示词只有一套从 0 秒连续覆盖到镜头时长的时间轴。"""
+        if not (self.video_prompt or "").strip():
+            return ""
         matches = list(self._TIMELINE_PATTERN.finditer(self.video_prompt or ""))
         if not matches:
             return "video_prompt 缺少从 0 秒开始的连续时间轴"

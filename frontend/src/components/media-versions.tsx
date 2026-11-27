@@ -40,9 +40,13 @@ export function MediaVersions({
     .filter((version) => version.status === "failed")
     .sort((a, b) => b.version_no - a.version_no);
   const current =
-    visibleVersions.find((version) => version.is_current) ||
-    visibleVersions.find((version) => version.status === "completed") ||
-    null;
+    visibleVersions.find((version) => version.is_current) ?? null;
+  // P2-3：无 is_current 时不再自动挑首个 completed 回退为「当前」，
+  // 显式提示数据异常，避免用户把非当前版本误当成片依据。
+  const missingCurrent =
+    visibleVersions.length > 0 &&
+    visibleVersions.some((version) => version.status === "completed") &&
+    !current;
   // 关键帧视觉质检结果（后端写入 provenance_json.keyframe_qa）
   const qa = current
     ? parseJson<{
@@ -104,6 +108,17 @@ export function MediaVersions({
   return (
     <div className="space-y-3">
       {failureNotice}
+      {missingCurrent ? (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300"
+        >
+          <p className="text-xs font-bold">未找到当前版本</p>
+          <p className="mt-0.5 text-xs leading-5">
+            已有已完成的版本，但没有标记为当前版本的数据。请在下方版本列表中手动选择一个版本设为当前。
+          </p>
+        </div>
+      ) : null}
       <div className="relative overflow-hidden rounded-2xl border border-black/[0.06] bg-[#0b0b0d] dark:border-white/10">
         {current && mediaUrl(current) ? (
           mediaKind === "image" ? (

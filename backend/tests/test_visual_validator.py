@@ -4,8 +4,10 @@ from app.dynamic_pipeline.visual_anchor import build_visual_style_spec
 from app.dynamic_pipeline.visual_validator import (
     ANIMATION_CADENCE_LOCK_TEXT_2D_CINEMATIC,
     ANIMATION_CADENCE_LOCK_TEXT_3D,
+    ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN,
     MOTION_STYLE_LOCK_TEXT,
     MOTION_STYLE_LOCK_TEXT_PHOTOREAL,
+    MOTION_STYLE_LOCK_TEXT_UNKNOWN,
     animation_cadence_lock_for,
     dynamic_negative_rules_for,
     motion_style_lock_for,
@@ -112,9 +114,14 @@ def test_未知媒介不注入运动与节奏锁() -> None:
     spec = build_visual_style_spec(style_prompt="三渲二卡通渲染")
 
     assert style_medium_of(spec) == "unknown"
-    assert motion_style_lock_for(spec) == ""
-    assert animation_cadence_lock_for(spec) == ""
-    assert dynamic_negative_rules_for(spec) == ()
+    motion_lock = motion_style_lock_for(spec)
+    assert motion_lock == MOTION_STYLE_LOCK_TEXT_UNKNOWN
+    assert "保持原始关键帧" in motion_lock
+    assert "重解释" in motion_lock
+    cadence_lock = animation_cadence_lock_for(spec)
+    assert cadence_lock == ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN
+    assert "保持关键帧画法" in cadence_lock
+    assert dynamic_negative_rules_for(spec) == ("写实化动态", "真实物理模拟", "流体模拟")
 
 
 def test_半写实电影感负向剔除摄影级景深并使用电影感节奏锁() -> None:

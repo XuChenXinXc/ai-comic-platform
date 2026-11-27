@@ -109,6 +109,26 @@ describe("媒体版本组件", () => {
     expect(onDelete).toHaveBeenCalledWith(versions[1]);
   });
 
+  test("test_media_versions_without_current_shows_explicit_warning", () => {
+    const noCurrent: MediaVersion[] = versions.map((version) => ({
+      ...version,
+      is_current: false,
+    }));
+    render(
+      <MediaVersions
+        versions={noCurrent}
+        mediaKind="image"
+        alt="关键帧"
+        onSelect={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    // P2-3：无 is_current 时显式告警，不再自动把首个 completed 标为「当前」。
+    expect(screen.getByText("未找到当前版本")).toBeInTheDocument();
+    expect(screen.queryByText(/当前 · V/)).not.toBeInTheDocument();
+  });
+
   test("test_failed_image_versions_display_each_failure_and_delete_calls_handler", async () => {
     const user = userEvent.setup();
     const onDelete = vi.fn();

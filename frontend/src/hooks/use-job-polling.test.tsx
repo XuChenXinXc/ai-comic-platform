@@ -111,14 +111,38 @@ describe("任务轮询", () => {
     expect(predicate({ queryKey: ["chapters", "project-2"] })).toBe(false);
     expect(predicate({ queryKey: ["projects", "project-2"] })).toBe(false);
     expect(predicate({ queryKey: ["shot-quality", "project-2"] })).toBe(false);
-    // 章节/分镜维度无法映射项目，保持前缀失效。
+    // 章节/分镜维度无法映射项目：裸 key（无观察者方法）按当前上下文保守失效；
+    // 有观察者方法的真实 Query 才按活跃观察者过滤，避免切项目误伤残留缓存。
     expect(predicate({ queryKey: ["shots", "chapter-1"] })).toBe(true);
     expect(predicate({ queryKey: ["keyframes", "shot-1"] })).toBe(true);
     expect(predicate({ queryKey: ["videos", "shot-1"] })).toBe(true);
     expect(predicate({ queryKey: ["analysis", "chapter-1"] })).toBe(true);
     expect(predicate({ queryKey: ["screenplay", "chapter-1"] })).toBe(true);
+    // 配音/合成前缀同样纳入终态失效域（批量配音后刷新 audios/dialogues）。
+    expect(predicate({ queryKey: ["audios", "chapter-1"] })).toBe(true);
+    expect(predicate({ queryKey: ["dialogues", "chapter-1"] })).toBe(true);
+    expect(predicate({ queryKey: ["composition", "chapter-1"] })).toBe(true);
+    // 真实 Query：无活跃观察者（已切走的页面残留）不失效，有观察者才失效。
+    const staleQuery = {
+      queryKey: ["shots", "chapter-old"],
+      getObserversCount: () => 0,
+    };
+    const activeQuery = {
+      queryKey: ["shots", "chapter-1"],
+      getObserversCount: () => 1,
+    };
+    expect(predicate(staleQuery)).toBe(false);
+    expect(predicate(activeQuery)).toBe(true);
     // 无关前缀不失效。
     expect(predicate({ queryKey: ["jobs", "project-1"] })).toBe(false);
     expect(predicate({ queryKey: ["providers"] })).toBe(false);
+  });
+
+  test("test_generating_status_is_treated_as_active", async () => {
+    // 自建轮询的 generating 终态与主轮询一致按活跃处理：终态签名只收敛非活跃任务。
+    const { isJobActive } = await import("./use-job-polling");
+    expect(isJobActive("generating")).toBe(true);
+    expect(isJobActive("completed")).toBe(false);
+    expect(isJobActive("failed")).toBe(false);
   });
 });

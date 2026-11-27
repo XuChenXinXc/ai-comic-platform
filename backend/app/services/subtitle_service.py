@@ -12,7 +12,7 @@ from sqlalchemy import delete, insert, select
 from app.db import Database, db
 from app.models.tables import shot, shot_audio, shot_subtitle
 from app.services.errors import bad_request, not_found
-from app.services.utils import new_id, row_dict, utc_now
+from app.services.utils import json_dumps, new_id, row_dict, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -57,14 +57,24 @@ class SubtitleService:
     def __init__(self, database: Database | None = None) -> None:
         self.database = database or db
 
-    def generate_subtitle_from_audio(self, shot_id: str) -> list[dict[str, Any]]:
-        """根据配音自动生成字幕时间轴"""
+    def generate_subtitle_from_audio(
+        self, shot_id: str, *, dialogue_line_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """根据配音自动生成字幕时间轴（按行槽查询配音）。
+
+        【已废弃】legacy 单句入口：仅保留兼容旧调用方，新代码请使用
+        行级配音 + save_subtitles 按行保存。一镜多对白时逐行调用本方法，
+        不要共用一条字幕覆盖整镜。
+        """
         with self.database.engine.connect() as connection:
-            # 获取分镜配音
+            # 获取分镜配音（按行槽查：行级传行 ID，legacy 查 NULL 槽）
+            conditions = [shot_audio.c.shot_id == shot_id, shot_audio.c.is_current == 1]
+            if dialogue_line_id is None:
+                conditions.append(shot_audio.c.dialogue_line_id.is_(None))
+            else:
+                conditions.append(shot_audio.c.dialogue_line_id == dialogue_line_id)
             audio_record = connection.execute(
-                select(shot_audio).where(
-                    shot_audio.c.shot_id == shot_id, shot_audio.c.is_current == 1
-                )
+                select(shot_audio).where(*conditions)
             ).first()
 
             if audio_record is None:
@@ -92,8 +102,20 @@ class SubtitleService:
 
         return subtitle_data
 
-    def save_subtitles(self, shot_id: str, subtitles: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """保存分镜字幕"""
+    def save_subtitles(
+        self,
+        shot_id: str,
+        subtitles: list[dict[str, Any]],
+        dialogue_line_id: str | None = None,
+        audio_id: str | None = None,
+        provenance: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """保存分镜字幕（兼容两参调用；按行 upsert）。
+
+        无行 ID 时保持旧行为：删除整镜旧字幕后全量写入。
+        有行 ID（顶层参数或单条目内 dialogue_line_id）时只删除该行旧字幕，
+        并写入 dialogue_line_id + audio_id + provenance_json，不触碰其他行。
+        """
         with self.database.engine.begin() as connection:
             # 检查分镜是否存在
             shot_record = connection.execute(
@@ -102,23 +124,70 @@ class SubtitleService:
             if shot_record is None:
                 raise not_found(f"分镜不存在：{shot_id}")
 
-            # 删除旧字幕
-            connection.execute(delete(shot_subtitle).where(shot_subtitle.c.shot_id == shot_id))
+            line_scoped = dialogue_line_id is not None or any(
+                isinstance(item, dict) and item.get("dialogue_line_id")
+                for item in subtitles
+            )
+            if not line_scoped:
+                # 旧行为：删除旧字幕
+                connection.execute(delete(shot_subtitle).where(shot_subtitle.c.shot_id == shot_id))
+            else:
+                # 按行删除：只删本次涉及的行槽旧字幕
+                line_ids: list[str] = []
+                if dialogue_line_id is not None:
+                    line_ids.append(dialogue_line_id)
+                for item in subtitles:
+                    if isinstance(item, dict):
+                        lid = item.get("dialogue_line_id")
+                        if lid and lid not in line_ids:
+                            line_ids.append(str(lid))
+                for lid in line_ids:
+                    connection.execute(
+                        delete(shot_subtitle).where(
+                            shot_subtitle.c.shot_id == shot_id,
+                            shot_subtitle.c.dialogue_line_id == lid,
+                        )
+                    )
 
             # 插入新字幕
             now = utc_now()
             for subtitle_item in subtitles:
                 subtitle_id = new_id("subtitle")
+                item_line_id = (
+                    subtitle_item.get("dialogue_line_id")
+                    if isinstance(subtitle_item, dict)
+                    else None
+                ) or dialogue_line_id
+                item_audio_id = (
+                    subtitle_item.get("audio_id")
+                    if isinstance(subtitle_item, dict)
+                    else None
+                ) or audio_id
+                item_provenance = (
+                    subtitle_item.get("provenance")
+                    if isinstance(subtitle_item, dict)
+                    and subtitle_item.get("provenance") is not None
+                    else subtitle_item.get("provenance_json")
+                    if isinstance(subtitle_item, dict)
+                    else None
+                )
+                if item_provenance is None:
+                    item_provenance = provenance
+                values: dict[str, Any] = {
+                    "id": subtitle_id,
+                    "shot_id": shot_id,
+                    "text": subtitle_item["text"],
+                    "start_time": subtitle_item["start_time"],
+                    "end_time": subtitle_item["end_time"],
+                    "style_preset": subtitle_item.get("style_preset", "default"),
+                    "created_at": now,
+                }
+                if line_scoped:
+                    values["dialogue_line_id"] = item_line_id
+                    values["audio_id"] = item_audio_id
+                    values["provenance_json"] = json_dumps(item_provenance or {})
                 connection.execute(
-                    insert(shot_subtitle).values(
-                        id=subtitle_id,
-                        shot_id=shot_id,
-                        text=subtitle_item["text"],
-                        start_time=subtitle_item["start_time"],
-                        end_time=subtitle_item["end_time"],
-                        style_preset=subtitle_item.get("style_preset", "default"),
-                        created_at=now,
-                    )
+                    insert(shot_subtitle).values(**values)
                 )
 
             # 返回保存后的字幕

@@ -22,12 +22,8 @@ V1.1 起扩展：章节级配音 / 字幕 / BGM / 最终视频合成（dynamic_p
 | 平台 | 状态 | 说明 |
 |------|------|------|
 | Windows 10/11 | ✅ 完全支持 | 推荐平台，所有功能可用 |
-| macOS | ✅ 支持 | API Key 使用系统 Keychain 加密保存，详见 [macOS 兼容性指南](MACOS_COMPATIBILITY.md) |
-| Linux | ⚠️ 未测试 | 理论上可用（与 macOS 类似限制） |
 
 ## 运行前提
-
-### Windows
 
 - Windows PowerShell 5.1 或 PowerShell 7
 - Python 3.11
@@ -35,25 +31,6 @@ V1.1 起扩展：章节级配音 / 字幕 / BGM / 最终视频合成（dynamic_p
   - 验证版本：`node --version`（应显示 v20.x.x 或 v22.x.x）
   - 下载地址：https://nodejs.org/
 - FFmpeg 与 ffprobe 已加入 `PATH`（Mock 视频生成与可播放性校验需要）
-
-### macOS
-
-- macOS 10.15 (Catalina) 或更高版本
-- Python 3.11（通过 Homebrew 安装）
-- **Node.js 20.x LTS（推荐）或 22.x**
-- FFmpeg 与 ffprobe（通过 Homebrew 安装）
-
-**安装依赖:**
-
-```bash
-# macOS
-brew install python@3.11 node ffmpeg
-
-# 验证安装
-python3.11 --version
-node --version
-ffmpeg -version
-```
 
 ## 快速开始
 
@@ -80,42 +57,7 @@ cd D:\LyProject\Other\ai-comic-platform
 .\stop.ps1
 ```
 
-### macOS 启动
-
-```bash
-cd ~/Projects/ai-comic-platform
-
-# 首次运行：安装依赖
-cd backend
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -e .
-cd ..
-
-cd frontend
-npm install
-cd ..
-
-# 配置环境变量（重要！）
-cp .env.example .env
-nano .env  # 添加 TEXT_API_KEY 等配置
-
-# 启动平台
-chmod +x start-mac.sh
-./start-mac.sh
-
-# 停止平台
-./stop-mac.sh
-```
-
-**macOS 提示:**
-
-macOS 支持在 Web UI 直接填写 API Key，密钥使用系统 Keychain 加密保存，重启后仍可用；
-不需要手动维护环境变量。详细说明请参考 [MACOS_COMPATIBILITY.md](MACOS_COMPATIBILITY.md)
-
 ## 开发运行
-
-### Windows
 
 ```powershell
 cd D:\LyProject\Other\ai-comic-platform
@@ -124,24 +66,7 @@ cd D:\LyProject\Other\ai-comic-platform
 
 浏览器访问 `http://127.0.0.1:3000`，运行 `.\stop.ps1` 同时停止前后端。
 
-### macOS
-
-```bash
-# 终端 1: 启动后端
-cd ~/Projects/ai-comic-platform/backend
-source .venv/bin/activate
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8012
-
-# 终端 2: 启动前端
-cd ~/Projects/ai-comic-platform/frontend
-npm run dev
-```
-
-访问 `http://127.0.0.1:3000`
-
 ## 验证
-
-### Windows
 
 ```powershell
 cd D:\LyProject\Other\ai-comic-platform
@@ -149,22 +74,6 @@ cd D:\LyProject\Other\ai-comic-platform
 
 cd .\frontend
 npm.cmd run test:e2e
-```
-
-### macOS
-
-```bash
-cd ~/Projects/ai-comic-platform
-
-# 后端测试
-cd backend
-source .venv/bin/activate
-pytest
-
-# 前端测试
-cd ../frontend
-npm run test
-npm run test:e2e
 ```
 
 ## 安全说明
@@ -190,22 +99,8 @@ npm run test:e2e
 - 结构化数据：`workspace/platform.db`
 - 项目媒体根目录：在”平台设置”页选择，默认 `workspace/projects/`
 - 新建项目：`<项目媒体根目录>/<项目名>/`，同名时自动追加 ` (2)`、` (3)`
-
-### Windows
-
 - API Key 推荐在”接口配置”页直接填写，平台使用 Windows DPAPI 加密保存，重启后仍可用
 - 数据库只保存 API Key 密文，不保存明文；接口列表和详情不会返回明文
-
-### macOS
-
-- API Key 推荐在”接口配置”页直接填写，平台使用 macOS Keychain 加密保存，重启后仍可用
-- 数据库只保存 Keychain 引用，不保存明文；接口列表和详情不会返回明文
-
-### Linux
-
-- 直接填写 API Key 暂不支持，需通过环境变量配置（`.env` 文件）
-- 在 Web UI 创建 Provider 时，”API Key 环境变量” 字段填写变量名
-- 修改 API Key 需要重启平台
 
 ### 兼容旧配置
 
@@ -235,7 +130,6 @@ workspace/projects/项目1/
 
 ## 文档
 
-- [macOS 兼容性指南](MACOS_COMPATIBILITY.md) - macOS 使用说明与跨平台适配方案
 - [代码审查报告](CODE_REVIEW_REPORT.md) - 代码质量分析
 - [修复报告](FIX_REPORT.md) - 问题修复记录
 - [功能追踪](FEATURE_TRACKING.md) - 待实现功能
@@ -243,7 +137,7 @@ workspace/projects/项目1/
 
 ## 故障排查
 
-### Windows 端口占用
+### 端口占用
 
 如果启动失败，检查端口占用：
 
@@ -256,29 +150,11 @@ netstat -ano | findstr :3000
 taskkill /PID <PID> /F
 ```
 
-### macOS 端口占用
-
-```bash
-# 查看占用端口的进程
-lsof -ti:8012
-lsof -ti:3000
-
-# 结束进程
-kill $(lsof -ti:8012)
-kill $(lsof -ti:3000)
-```
-
 ### FFmpeg 未找到
 
-**Windows:**
 1. 下载 FFmpeg: https://ffmpeg.org/download.html
 2. 解压到 `C:\ffmpeg`
 3. 添加 `C:\ffmpeg\bin` 到系统 PATH
-
-**macOS:**
-```bash
-brew install ffmpeg
-```
 
 ### 数据库迁移失败
 

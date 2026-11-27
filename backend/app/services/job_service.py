@@ -47,6 +47,24 @@ _MEDIA_TARGET_TABLES = {
 logger = logging.getLogger(__name__)
 
 
+def build_idempotency_key(
+    *,
+    job_type: str,
+    target_type: str = "",
+    target_id: str | None = None,
+    input_signature: str | None = None,
+) -> str | None:
+    """按 job_type + target_type + target_id + input_signature 构造幂等键。
+
+    只有 target_id 与 input_signature 同时存在时才产出键：媒体入队每次新建
+    版本行（target_id 全新），天然唯一；重试同一版本时凭此键复用已有 Job，
+    避免重复提交 Provider。无签名的旧批量调用不产出键，保持原有行为不变。
+    """
+    if not target_id or not input_signature:
+        return None
+    return f"{job_type}:{target_type or ''}:{target_id}:{input_signature}"
+
+
 def _hide_sensitive_result(value: Any) -> Any:
     if isinstance(value, dict):
         return {
@@ -83,6 +101,9 @@ class JobService:
     def _public_record(record: dict[str, Any]) -> dict[str, Any]:
         result = dict(record)
         result_data = result.pop("result_data", {})
+        if isinstance(result_data, dict):
+            result_data = {key: value for key, value in result_data.items()
+                           if key != "_scene_checkpoints"}
         result.pop("input_data", None)
         result.pop("input_json", None)
         result["result_json"] = _hide_sensitive_result(result_data)
@@ -108,6 +129,13 @@ class JobService:
         input_signature: str | None = None,
         depends_on: list[str] | None = None,
     ) -> dict[str, Any]:
+        if idempotency_key is None:
+            idempotency_key = build_idempotency_key(
+                job_type=job_type,
+                target_type=target_type,
+                target_id=target_id,
+                input_signature=input_signature,
+            )
         record = self.repository.create_job(
             JobCreate(
                 project_id=project_id,

@@ -148,6 +148,29 @@ DYNAMIC_REALISM_NEGATIVE_RULES = (
     "摄影级景深",
 )
 
+# 未知画风保守锁：画风无法识别时仍保持关键帧画法稳定、禁跨媒介重解释。
+# 与二维版同口径但弱化媒介断言——不预设二维/三维/写实，只锁定「不漂移」。
+MOTION_STYLE_LOCK_TEXT_UNKNOWN = (
+    "运动风格锁：视频仅对现有画面进行运动延展，全程保持原始关键帧的画法与材质属性；"
+    "不得将人物、建筑、服装、器物、水体、雨水或光影重解释为其他媒介的摄影、三维渲染或 PBR 材质；"
+    "运动过程中线条粗细、上色方式与笔触质感保持稳定；"
+    "人物面部不得因转头、眨眼或嘴部运动而提高写实程度；"
+    "画面中若出现雨、水、烟、火、光等动态元素，延续关键帧已有的表达方式，不做真实物理模拟。"
+)
+
+ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN = (
+    "动画节奏锁：动作遵循快出、慢收、短暂停住的节奏，关键姿势之间快速过渡；"
+    "人物面部与身体保持关键帧画法；"
+    "头发与衣摆等附属物在主体停住后短暂过冲再回稳；"
+    "除叙事必需元素外，背景与无戏元素保持沉静稳定。"
+)
+
+_UNKNOWN_CONSERVATIVE_NEGATIVE_RULES = (
+    "写实化动态",
+    "真实物理模拟",
+    "流体模拟",
+)
+
 # 三维CG项目的运动风格锁：与二维版同构，但锁定对象是三维渲染属性，
 # 防止模型把三维渲染帧漂移回二维手绘。
 MOTION_STYLE_LOCK_TEXT_3D = (
@@ -243,19 +266,19 @@ def _cinematic_two_d(spec: Any) -> bool:
 
 
 def motion_style_lock_for(spec: Any) -> str:
-    """按画风媒介选择运动风格锁文本；unknown 不注入。"""
+    """按画风媒介选择运动风格锁文本；unknown 用通用保守锁兜底。"""
     medium = style_medium_of(spec)
     if medium == "3d":
         return MOTION_STYLE_LOCK_TEXT_3D
     if medium == "photoreal":
         return MOTION_STYLE_LOCK_TEXT_PHOTOREAL
     if medium == "unknown":
-        return ""
+        return MOTION_STYLE_LOCK_TEXT_UNKNOWN
     return MOTION_STYLE_LOCK_TEXT
 
 
 def animation_cadence_lock_for(spec: Any) -> str:
-    """按画风媒介选择动画节奏锁文本；unknown 不注入。
+    """按画风媒介选择动画节奏锁文本；unknown 用通用保守锁兜底。
 
     三维CG 使用自然连续版节奏锁（关键姿势 + 快出慢收 + 自然连续，不强制
     一拍二持帧/涂抹帧），避免写实题材细微动作被逐帧顿挫；
@@ -267,20 +290,23 @@ def animation_cadence_lock_for(spec: Any) -> str:
     if medium == "photoreal":
         return ANIMATION_CADENCE_LOCK_TEXT_PHOTOREAL
     if medium == "unknown":
-        return ""
+        return ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN
     if _cinematic_two_d(spec):
         return ANIMATION_CADENCE_LOCK_TEXT_2D_CINEMATIC
     return ANIMATION_CADENCE_LOCK_TEXT
 
 
 def dynamic_negative_rules_for(spec: Any) -> tuple[str, ...]:
-    """反动态写实化负向条款只注入二维绘画项目。
+    """反动态写实化负向条款：二维绘画项目全量，未知画风用保守子集兜底。
 
     三维CG/真人写实项目中 PBR、真实反射、摄影级景深是正向要求，
     注入该组条款会与正向画风指纹直接冲突。
     半写实电影感变体正向启用景深时，剔除「摄影级景深」避免同镜正负互斥。
     """
-    if style_medium_of(spec) != "2d":
+    medium = style_medium_of(spec)
+    if medium == "unknown":
+        return _UNKNOWN_CONSERVATIVE_NEGATIVE_RULES
+    if medium != "2d":
         return ()
     rules = list(DYNAMIC_REALISM_NEGATIVE_RULES)
     if getattr(getattr(spec, "depth_of_field", None), "enabled", None) is True:
@@ -661,12 +687,14 @@ __all__ = [
     "ANIMATION_CADENCE_LOCK_TEXT",
     "ANIMATION_CADENCE_LOCK_TEXT_3D",
     "ANIMATION_CADENCE_LOCK_TEXT_PHOTOREAL",
+    "ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN",
     "DYNAMIC_REALISM_NEGATIVE_RULES",
     "FORBIDDEN_CJK_TERMS",
     "FORBIDDEN_LATIN_TERMS",
     "MOTION_STYLE_LOCK_TEXT",
     "MOTION_STYLE_LOCK_TEXT_3D",
     "MOTION_STYLE_LOCK_TEXT_PHOTOREAL",
+    "MOTION_STYLE_LOCK_TEXT_UNKNOWN",
     "animation_cadence_lock_for",
     "dynamic_negative_rules_for",
     "is_visual_validator_code",

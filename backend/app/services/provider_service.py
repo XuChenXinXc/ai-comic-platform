@@ -26,6 +26,7 @@ from app.providers.base import (
     request_with_redirect_guard,
     resolve_provider_url,
     set_provider_allow_private_hosts_override,
+    set_provider_private_allowlist_override,
     validate_api_key_env,
     validate_custom_headers,
     validate_provider_base_url,
@@ -219,12 +220,18 @@ class ProviderService:
         每次解析、保存、测试前读一次（单行查询），避免 Provider 构造时再查库；
         未设置时回退环境变量语义（override=None），.env 的
         APP_PROVIDER_ALLOW_PRIVATE_HOSTS=1 仍然生效。
+        白名单同样同步：数据库显式值（含空串清空）优先，否则回退环境变量。
         """
-        from app.services.setting_service import get_provider_allow_private_hosts
+        from app.services.setting_service import (
+            get_provider_allow_private_hosts,
+            get_provider_private_allowlist,
+        )
 
         set_provider_allow_private_hosts_override(
             get_provider_allow_private_hosts(self.database)
         )
+        stored_allowlist = get_provider_private_allowlist(self.database)
+        set_provider_private_allowlist_override(stored_allowlist)
 
     @staticmethod
     def _reset_other_defaults(

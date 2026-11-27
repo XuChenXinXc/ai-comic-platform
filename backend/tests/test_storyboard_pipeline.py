@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -9,7 +10,8 @@ from sqlalchemy import update
 
 from app.db import Database
 from app.models.tables import screenplay, shot
-from app.schemas import MAX_SHOT_DURATION_SEC
+from app.schemas import MAX_SHOT_DURATION_SEC, StoryReviewOutput
+from app.services.asset_matching import scene_bracket_equivalent
 from app.services.asset_service import AssetService
 from app.services.chapter_service import ChapterService
 from app.services.errors import ServiceError
@@ -35,6 +37,14 @@ class ExtractionOutput:
 
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
         return {"shots": self.shots}
+
+
+def _successful_review(values: dict[str, Any]) -> StoryReviewOutput:
+    """仅为本文件的正向提取场景提供独立复核响应；失败复核另有回归用例。"""
+    return StoryReviewOutput.model_validate({
+        "checked_refs": [item["ref"] for item in json.loads(values["user_prompt"])["items"]],
+        "issues": [],
+    })
 
 
 def _screenplay_content() -> dict[str, Any]:
@@ -75,7 +85,7 @@ def _extracted_shot(scene_asset_id: str) -> dict[str, Any]:
         "prop_asset_ids": [],
         "positions": [],
         "start_state": "少年站在山巅边缘。",
-        "action": "少年转身。",
+        "action": "少年在山巅远望后转身。",
         "expressions": [],
         "dialogue": [],
         "narration": "",
@@ -153,6 +163,22 @@ def test_extract_queue_without_scene_assets_returns_conflict(
     assert "缺少 scene「青云山巅」" in exc_info.value.detail
 
 
+def test_save_empty_extraction_rejects_without_creating_completed_state(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    _database, service, _jobs, chapter = storyboard_services
+
+    with pytest.raises(ServiceError, match="提取结果为空"):
+        service._save_extracted(
+            chapter,
+            "screenplay",
+            {"scope": "all"},
+            [],
+        )
+
+    assert service.list(chapter["id"]) == []
+
+
 def test_extract_queue_allows_cross_scene_reference_after_core_prop_is_bound(
     storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
 ) -> None:
@@ -221,6 +247,8 @@ def test_extract_shots_with_catalog_asset_id_binds_scene(
 
     class CatalogProvider:
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             captured.update(values)
             return ExtractionOutput([_extracted_shot(scene["id"])])
 
@@ -257,6 +285,63 @@ def test_extract_shots_with_catalog_asset_id_binds_scene(
     assert shots[0]["duration_sec"] == 5
 
 
+def test_extract_cancelled_after_provider_response_does_not_save(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database, service, _jobs, chapter = storyboard_services
+    scene = AssetService(database).create(
+        chapter["project_id"],
+        {"asset_type": "scene", "name": "青云山巅"},
+    )
+    AssetService(database).create(
+        chapter["project_id"],
+        {"asset_type": "character", "name": "少年"},
+    )
+    cancelled = False
+
+    class CancellingProvider:
+        async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
+            nonlocal cancelled
+            cancelled = True
+            return ExtractionOutput([_extracted_shot(scene["id"])])
+
+    monkeypatch.setattr(
+        service.providers,
+        "resolve",
+        lambda **_kwargs: (
+            CancellingProvider(),
+            {"id": "mock-text", "params": {}},
+        ),
+    )
+    monkeypatch.setattr(service, "_job_cancelled", lambda _job_id: cancelled)
+    job = {
+        "id": "job-cancelled-after-provider",
+        "project_id": chapter["project_id"],
+        "chapter_id": chapter["id"],
+        "provider_id": "mock-text",
+        "input_json": json_dumps(
+            {
+                "source_type": "screenplay",
+                "expected_source_signature": WritingService(database).get_screenplay(
+                    chapter["id"]
+                )["own_signature"],
+                "scope": "all",
+                "scene_no": None,
+                "params": {},
+            }
+        ),
+    }
+
+    result = asyncio.run(service.handle_extract(job))
+
+    assert result["status"] == "cancelled"
+    assert result["count"] == 0
+    assert service.list(chapter["id"]) == []
+
+
 def test_extract_shots_batches_multi_scene_chapter_per_scene(
     storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
@@ -284,16 +369,27 @@ def test_extract_shots_batches_multi_scene_chapter_per_scene(
     ]
     WritingService(database).update_screenplay(chapter["id"], {"content": content})
     captured: list[str] = []
+    active_calls = 0
+    max_active_calls = 0
 
     class PerSceneProvider:
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
+            nonlocal active_calls, max_active_calls
             prompt = str(values["user_prompt"])
             captured.append(prompt)
-            scene_no = 1 if "目标场次：1" in prompt else 2
-            shot = _extracted_shot(scene["id"])
-            shot["scene_no"] = scene_no
-            shot["scene_name"] = "青云山巅"
-            return ExtractionOutput([shot])
+            active_calls += 1
+            max_active_calls = max(max_active_calls, active_calls)
+            try:
+                await asyncio.sleep(0)
+                scene_no = 1 if "目标场次：1" in prompt else 2
+                shot = _extracted_shot(scene["id"])
+                shot["scene_no"] = scene_no
+                shot["scene_name"] = "青云山巅"
+                return ExtractionOutput([shot])
+            finally:
+                active_calls -= 1
 
     monkeypatch.setattr(
         service.providers,
@@ -330,23 +426,20 @@ def test_extract_shots_batches_multi_scene_chapter_per_scene(
     assert "来源内容" in captured[0]
     # 第二场起携带上一场衔接信息，保证跨场镜头连续
     assert "上一场衔接信息" in captured[1]
-    # 每次请求都必须携带本场分镜数量预算表（镜头密度治理的预测闸门）
-    assert all("每场分镜数量预算表" in item for item in captured)
+    assert "上一镜实际生成状态" in captured[1]
+    # 每次请求都必须携带本场分镜数量目标表
+    assert all("每场分镜数量目标表" in item for item in captured)
+    assert max_active_calls == 1
     assert len(shots) == 2
     assert {item["scene_no"] for item in shots} == {1, 2}
     assert result["count"] == 2
 
 
-def test_extract_retries_with_merge_instruction_when_scene_density_rejected(
+def test_extract_preserves_overbudget_scene_with_warning_without_retry(
     storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """场次镜头密度超限时：把合并指令回注进下一轮生成并重试，而不是直接失败。
-
-    回归 2026-09 缺陷：模型整章输出过密（如场次 1 返回 6 镜、超 45 秒预算），
-    自动合并兜底也压不回上限，任务直接失败。修复后应带着「同场相邻的连续动作
-    与对话回合合并进同一镜头」的修正指令重新生成一次。
-    """
+    """密度目标不能以丢剧情或反复付费重生为代价；超出时保留并警告。"""
     database, service, _jobs, chapter = storyboard_services
     scene = AssetService(database).create(
         chapter["project_id"],
@@ -356,23 +449,19 @@ def test_extract_retries_with_merge_instruction_when_scene_density_rejected(
             "profile": {"concept": "云海环绕的山巅平台"},
         },
     )
-    captured: list[str] = []
     call_count = {"n": 0}
 
-    class DensityFlakyProvider:
+    class DenseProvider:
         async def generate_json(self, **values: Any) -> ExtractionOutput:
-            captured.append(str(values["user_prompt"]))
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             call_count["n"] += 1
-            # 场次 1 无时长字段：预算按文本量兜底为 15 秒 → 硬上限 3 镜。
-            # 第一轮返回 5 镜触发密度拒绝，第二轮返回 3 镜保存成功。
-            count = 5 if call_count["n"] == 1 else 3
             shots = []
-            for index in range(count):
+            for index in range(5):
                 item = _extracted_shot(scene["id"])
                 item["shot_no"] = index + 1
                 item["scene_no"] = 1
-                # 全部用转场/省略边界，确保自动合并兜底无法压回上限，
-                # 覆盖「只有重新生成才能修正」的路径。
+                # 省略边界不能为了压缩数量被合并。
                 item["transition_from_prev"] = "elliptical" if index else "scene_change"
                 shots.append(item)
             return ExtractionOutput(shots)
@@ -381,7 +470,7 @@ def test_extract_retries_with_merge_instruction_when_scene_density_rejected(
         service.providers,
         "resolve",
         lambda **_kwargs: (
-            DensityFlakyProvider(),
+            DenseProvider(),
             {"id": "mock-text", "params": {}},
         ),
     )
@@ -401,12 +490,10 @@ def test_extract_retries_with_merge_instruction_when_scene_density_rejected(
 
     result = asyncio.run(service.handle_extract(job))
 
-    assert call_count["n"] == 2
-    assert "分镜密度修正指令" in captured[1]
-    assert "合并进同一镜头" in captured[1]
-    assert "只保留独立结果与转场" in captured[1]
-    assert result["count"] == 3
-    assert len(service.list(chapter["id"])) == 3
+    assert call_count["n"] == 1
+    assert result["count"] == 5
+    assert len(service.list(chapter["id"])) == 5
+    assert any("已保留全部分镜" in item["message"] for item in result["warnings"])
 
 
 def test_extract_saves_dialogue_heavy_scene_with_relaxed_density_limit(
@@ -438,6 +525,8 @@ def test_extract_saves_dialogue_heavy_scene_with_relaxed_density_limit(
 
     class DialogueDenseProvider:
         async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
             shots = []
             for index, line in enumerate(screenplay_scene["dialogue"], start=1):
                 item = _extracted_shot(scene_asset["id"])
@@ -450,7 +539,12 @@ def test_extract_saves_dialogue_heavy_scene_with_relaxed_density_limit(
                         "transition_from_prev": (
                             "scene_change" if index == 1 else "same_scene_cut"
                         ),
-                        "action": f"{line['speaker']}开口回应",
+                        "action": (
+                            screenplay_scene["action"] if index == 1
+                            else f"{line['speaker']}开口回应"
+                        ),
+                        "start_state": f"{line['speaker']}坐在桌旁。",
+                        "end_state": f"{line['speaker']}坐在桌旁。",
                         "dialogue": [line],
                     }
                 )
@@ -497,8 +591,8 @@ def test_extract_saves_dialogue_heavy_scene_with_relaxed_density_limit(
     )
 
 
-def test_scene_density_correction_note_includes_dialogue_grouping() -> None:
-    """修正指令必须给出可直接执行的对白分组，而不是只喊合并口号。"""
+def test_scene_density_warning_includes_dialogue_grouping() -> None:
+    """超出密度目标时保留镜头，并给出可执行的对白分组建议。"""
     scene = {
         "scene_no": 1,
         "target_duration_sec": 42,
@@ -512,18 +606,17 @@ def test_scene_density_correction_note_includes_dialogue_grouping() -> None:
             {"speaker": "颜青", "text": "收拾东西，回家。"},
         ],
     }
-    detail = "场次 1 返回 7 个分镜，超过本场 42 秒预算允许的 5 个"
+    warnings = ShotService._validate_scene_shot_density(
+        [scene],
+        [{"scene_no": 1} for _ in range(7)],
+    )
 
-    note = ShotService._scene_density_correction_note(detail, [scene])
-
-    assert "分镜密度修正指令" in note
-    assert "纯对白镜头按 2.5 字/秒" in note
-    assert "第1-3条（25字" in note
-    assert "第4-5条（32字" in note
-    assert "第6-7条（30字" in note
-    assert "不得超过 5 个" in note
-    # 转场标注规则：同场镜头不能标 scene_change，否则自动合并无从下手
-    assert "不得标 scene_change" in note
+    message = warnings[0]["message"]
+    assert "已保留全部分镜" in message
+    assert "第1-3条（25字" in message
+    assert "第4-5条（32字" in message
+    assert "第6-7条（30字" in message
+    assert "不得超过 5 个" in message
 
 
 def test_dialogue_grouping_splits_overlong_line_and_counts_effective_shots() -> None:
@@ -661,28 +754,31 @@ def test_scene_density_relaxes_limit_to_dialogue_capacity() -> None:
         plain, [{"scene_no": 1} for _ in range(4)]
     ) == []
 
-    # 真正失控（超过对白容量下限）的分镜仍要拒绝保存
-    with pytest.raises(ServiceError, match="超过本场 65 秒预算允许的 10 个"):
-        ShotService._validate_scene_shot_density(
-            [scene], [{"scene_no": 7} for _ in range(11)]
-        )
+    # 超过对白容量下限仍保留剧情，但必须明确警告复核
+    overflow_warnings = ShotService._validate_scene_shot_density(
+        [scene], [{"scene_no": 7} for _ in range(11)]
+    )
+    assert "已保留全部分镜" in overflow_warnings[0]["message"]
 
 
 def test_shot_budget_table_notes_relaxed_limit_for_dialogue_heavy_scene() -> None:
     """预算表必须把放宽后的上限交给模型，否则模型仍会为凑 7 镜压缩台词。"""
     table = ShotService._build_shot_budget_table([_dialogue_heavy_scene()])
 
-    assert "- 场次 7：本场预估约 65 秒 → 分镜数量不得超过 10 个" in table
+    assert "- 场次 7：本场预估约 65 秒 → 分镜数量建议不超过 10 个" in table
     assert "容量优先于预算，上限已按对白容量放宽" in table
 
 
-def test_scene_density_rejects_excessive_shots_before_save() -> None:
-    # 30 秒场次：下限 ceil(30/15)=2 镜，硬上限 2+2=4 镜
+def test_scene_density_warns_excessive_shots_without_discarding() -> None:
+    # 30 秒场次：下限 ceil(30/15)=2 镜，目标上限 2+2=4 镜
     scenes = [{"scene_no": 1, "duration_sec": 30}]
     shots = [{"scene_no": 1} for _ in range(5)]
 
-    with pytest.raises(ServiceError, match="超过本场 30 秒预算允许的 4 个"):
-        ShotService._validate_scene_shot_density(scenes, shots)
+    warnings = ShotService._validate_scene_shot_density(scenes, shots)
+
+    assert len(warnings) == 1
+    assert "超过本场 30 秒预算建议的 4 个" in warnings[0]["message"]
+    assert "已保留全部分镜" in warnings[0]["message"]
 
 
 def test_scene_density_allows_valid_complex_scene() -> None:
@@ -728,10 +824,10 @@ def test_scene_density_allows_ceil_based_shot_count_for_seventy_second_scene() -
             scenes, [{"scene_no": 2} for _ in range(count)]
         )
 
-    with pytest.raises(ServiceError, match="超过本场 70 秒预算允许的 7 个"):
-        ShotService._validate_scene_shot_density(
-            scenes, [{"scene_no": 2} for _ in range(8)]
-        )
+    warnings = ShotService._validate_scene_shot_density(
+        scenes, [{"scene_no": 2} for _ in range(8)]
+    )
+    assert "已保留全部分镜" in warnings[0]["message"]
 
 
 def test_scene_density_uses_estimated_budget_when_script_lacks_duration() -> None:
@@ -748,8 +844,9 @@ def test_scene_density_uses_estimated_budget_when_script_lacks_duration() -> Non
     assert upper <= 4
     shots = [{"scene_no": 1} for _ in range(upper + 1)]
 
-    with pytest.raises(ServiceError, match="预算"):
-        ShotService._validate_scene_shot_density([scene], shots)
+    warnings = ShotService._validate_scene_shot_density([scene], shots)
+
+    assert "已保留全部分镜" in warnings[0]["message"]
 
 
 def test_auto_merge_combines_adjacent_continuous_shots() -> None:
@@ -911,11 +1008,19 @@ def test_auto_merge_stops_when_scene_within_budget() -> None:
 
 
 def test_auto_merge_keeps_transition_boundaries_with_budget() -> None:
-    # scene_change 与 elliptical 是转场/省略边界，即使场次超限也不合并
+    # scene_change 与 elliptical 是转场/省略边界；即使有对白且场次超限也不合并
     scenes = [{"scene_no": 1, "duration_sec": 15}]
     shots = [
-        _dense_shot(1, transition="scene_change"),
-        _dense_shot(2, transition="elliptical"),
+        _dense_shot(
+            1,
+            transition="scene_change",
+            dialogue=[{"speaker": "甲", "text": "前半句"}],
+        ),
+        _dense_shot(
+            2,
+            transition="elliptical",
+            dialogue=[{"speaker": "乙", "text": "一小时后再回答"}],
+        ),
         _dense_shot(3, transition="elliptical"),
         _dense_shot(4, transition="elliptical"),
     ]
@@ -982,29 +1087,22 @@ def test_auto_merge_does_not_merge_dialogue_cut_with_body_action() -> None:
     assert all(5 <= item["duration_sec"] <= 15 for item in merged)
 
 
-def test_auto_merge_normalizes_same_scene_scene_change_and_merges() -> None:
-    # 同场相邻镜头误标 scene_change 会阻止自动合并；提供预算表时应先降级为
-    # same_scene_cut 再作为对话回合候选参与合并，真实转场只发生在场次切换处。
+def test_auto_merge_does_not_rewrite_same_scene_scene_change() -> None:
+    # 同一地点也可能发生时间或叙事视角切换，不能为了压缩数量改写 scene_change。
     scenes = [{"scene_no": 1, "duration_sec": 30}]
     shots = [
         _dense_shot(1, transition="scene_change"),
         _dense_shot(2, transition="scene_change"),
         _dense_shot(3, transition="scene_change"),
-        _dense_shot(4, transition="same_scene_cut"),
-        _dense_shot(5, transition="same_scene_cut"),
+        _dense_shot(4, transition="scene_change"),
+        _dense_shot(5, transition="scene_change"),
     ]
 
     merged, notes = ShotService._auto_merge_dense_shots(shots, scenes=scenes)
 
-    # 5 镜压回上限 4 镜：首镜 scene_change 保留，其余同场 scene_change 全部降级
-    assert len(merged) == 4
-    assert merged[0]["transition_from_prev"] == "scene_change"
-    assert all(
-        item["transition_from_prev"] != "scene_change" for item in merged[1:]
-    )
-    downgrade_notes = [note for note in notes if "scene_change" in note["message"]]
-    assert len(downgrade_notes) == 2
-    assert len(notes) >= 3  # 2 条降级提示 + 至少 1 条合并提示
+    assert len(merged) == 5
+    assert all(item["transition_from_prev"] == "scene_change" for item in merged)
+    assert notes == []
 
 
 def test_extracted_continuity_rejects_scene_interleaving() -> None:
@@ -1031,8 +1129,8 @@ def test_extracted_continuity_downgrades_first_shot_continuous() -> None:
     assert "continuous" in warnings[0]
 
 
-def test_extracted_continuity_downgrades_continuous_missing_state() -> None:
-    """continuous 缺少前镜 end_state 或本镜 start_state 时降级为 scene_change。"""
+def test_extracted_continuity_rejects_continuous_missing_state() -> None:
+    """连续镜头缺少衔接状态必须阻断，不能改转场标签后放行。"""
     shots = [
         {
             "scene_no": 1,
@@ -1048,10 +1146,11 @@ def test_extracted_continuity_downgrades_continuous_missing_state() -> None:
         },
     ]
 
-    warnings = ShotService._validate_extracted_continuity(shots)
+    with pytest.raises(ServiceError, match="缺少前镜 end_state 或本镜 start_state"):
+        ShotService._validate_extracted_continuity(shots)
 
-    assert shots[1]["transition_from_prev"] == "scene_change"
-    assert len(warnings) == 1
+    assert shots[1]["transition_from_prev"] == "continuous"
+    assert shots[1]["start_state"] == ""
 
 
 def test_extracted_continuity_keeps_valid_continuous() -> None:
@@ -1124,6 +1223,8 @@ def test_extract_shots_preserves_screenplay_dialogue_verbatim_and_in_order(
 
     class DialogueProvider:
         async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
             return ExtractionOutput([first, second, third])
 
     monkeypatch.setattr(
@@ -1250,12 +1351,14 @@ def test_extract_shots_splits_overlong_dialogue_without_losing_text(
 ) -> None:
     shot = _extracted_shot("scene-1")
     shot["duration_sec"] = 10
-    shot["action"] = "少年走入房间。"
+    shot["action"] = "少年讲述经过。"
+    shot["end_state"] = shot["start_state"]
+    shot["video_prompt"] = "0-10秒：少年讲述经过，姿态保持不变。"
     shot["dialogue"] = [{"speaker": "少年", "text": "台" * 111}]
 
     parts = ShotService._split_dialogue_shot(shot)
 
-    assert len(parts) == 5
+    assert len(parts) == 3
     assert all(5 <= part["duration_sec"] <= 15 for part in parts)
     assert all(not ShotService._shot_quality_warnings(part) for part in parts)
     assert "".join(item["text"] for part in parts for item in part["dialogue"]) == "台" * 111
@@ -1273,14 +1376,18 @@ def test_extract_shots_saves_split_dialogue_as_multiple_shots(
     content = _screenplay_content()
     source_text = "台" * 111
     content["scenes"][0]["dialogue"] = [{"speaker": "少年", "text": source_text}]
+    content["scenes"][0]["action"] = "少年讲述经过。"
     WritingService(database).update_screenplay(chapter["id"], {"content": content})
     extracted = _extracted_shot(scene["id"])
     extracted["duration_sec"] = 10
-    extracted["action"] = "少年走入房间。"
+    extracted["action"] = "少年讲述经过。"
+    extracted["end_state"] = extracted["start_state"]
     extracted["dialogue"] = [{"speaker": "少年", "text": source_text}]
 
     class OverlongDialogueProvider:
         async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
             return ExtractionOutput([extracted])
 
     monkeypatch.setattr(
@@ -1291,6 +1398,10 @@ def test_extract_shots_saves_split_dialogue_as_multiple_shots(
             {"id": "mock-text", "params": {}},
         ),
     )
+    writing = WritingService(database)
+    confirmed = writing.update_screenplay(chapter["id"], {
+        "content": content, "status": "confirmed",
+    })
     job = {
         "id": "job-extract-overlong-dialogue",
         "project_id": chapter["project_id"],
@@ -1299,6 +1410,7 @@ def test_extract_shots_saves_split_dialogue_as_multiple_shots(
         "input_json": json_dumps(
             {
                 "source_type": "screenplay",
+                "expected_source_signature": confirmed["own_signature"],
                 "scope": "all",
                 "scene_no": None,
                 "params": {},
@@ -1309,7 +1421,7 @@ def test_extract_shots_saves_split_dialogue_as_multiple_shots(
     asyncio.run(service.handle_extract(job))
 
     saved = service.list(chapter["id"])
-    assert len(saved) == 5
+    assert len(saved) == 3
     assert all(5 <= item["duration_sec"] <= 15 for item in saved)
     assert "".join(item["text"] for shot in saved for item in shot["dialogue"]) == source_text
 
@@ -1356,11 +1468,11 @@ def test_quality_fix_splits_existing_overlong_dialogue(
         "shot_no": 6,
         "revision": 1,
         "duration_sec": 10,
-        "action": "少年走入房间。",
+        "action": "少年讲述经过。",
         "start_state": "少年站在门外。",
-        "end_state": "少年进入房间。",
+        "end_state": "少年站在门外。",
         "next_hook": "",
-        "video_prompt": "0-10秒：少年走入房间。",
+        "video_prompt": "0-10秒：少年讲述经过。",
         "video_prompt_override": "",
         "dialogue": [{"speaker": "少年", "text": "台" * 111}],
     }
@@ -1385,7 +1497,7 @@ def test_quality_fix_splits_existing_overlong_dialogue(
 
     assert result["fixed"] == 1
     assert len(calls) == 1
-    assert len(calls[0][1]) == 5
+    assert len(calls[0][1]) == 3
     assert result["changes"][0]["created_shot_ids"] == [
         "shot-overlong",
         "shot-overlong-2",
@@ -1405,7 +1517,9 @@ def test_quality_fix_persists_split_shots_for_existing_overlong_dialogue(
         chapter["id"],
         {
             "scene_asset_id": scene["id"],
-            "action": "少年走入房间。",
+            "action": "少年讲述经过。",
+            "start_state": "少年站在门外。",
+            "end_state": "少年站在门外。",
             "duration_sec": 10,
         },
     )
@@ -1429,7 +1543,7 @@ def test_quality_fix_persists_split_shots_for_existing_overlong_dialogue(
 
     saved = service.list(chapter["id"])
     assert result["fixed"] == 1
-    assert len(saved) == 5
+    assert len(saved) == 3
     assert all(5 <= item["duration_sec"] <= 15 for item in saved)
     assert "".join(
         line["text"] for shot_item in saved for line in shot_item["dialogue"]
@@ -1461,6 +1575,8 @@ def test_extract_shots_legacy_screenplay_restores_structured_dialogue(
 
     class LegacyProvider:
         async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
             return ExtractionOutput([extracted])
 
     monkeypatch.setattr(
@@ -1949,7 +2065,7 @@ def test_resolve_asset_ids_with_duplicate_ids_returns_unique_ids(
     )
     lookup = service._asset_lookup(chapter["project_id"])["character"]
 
-    resolved, unmatched_names, unresolved_ids = service._resolve_asset_ids(
+    resolved, unmatched_names, ambiguous_names, unresolved_ids = service._resolve_asset_ids(
         lookup,
         provided_ids=[character["id"], character["id"]],
         names=["少年"],
@@ -1957,6 +2073,7 @@ def test_resolve_asset_ids_with_duplicate_ids_returns_unique_ids(
 
     assert resolved == [character["id"]]
     assert unmatched_names == []
+    assert ambiguous_names == []
     assert unresolved_ids == []
 
 
@@ -1991,6 +2108,7 @@ def test_extract_shots_auto_extends_dialogue_duration_on_save(
     content = _screenplay_content()
     source_text = "台" * 13
     content["scenes"][0]["dialogue"] = [{"speaker": "少年", "text": source_text}]
+    content["scenes"][0]["action"] = "少年走入房间。"
     WritingService(database).update_screenplay(chapter["id"], {"content": content})
     extracted = _extracted_shot(scene["id"])
     extracted["duration_sec"] = 7
@@ -2000,6 +2118,8 @@ def test_extract_shots_auto_extends_dialogue_duration_on_save(
 
     class ShortDialogueProvider:
         async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
             return ExtractionOutput([extracted])
 
     monkeypatch.setattr(
@@ -2010,6 +2130,10 @@ def test_extract_shots_auto_extends_dialogue_duration_on_save(
             {"id": "mock-text", "params": {}},
         ),
     )
+    writing = WritingService(database)
+    confirmed = writing.update_screenplay(chapter["id"], {
+        "content": content, "status": "confirmed",
+    })
     job = {
         "id": "job-extract-short-dialogue",
         "project_id": chapter["project_id"],
@@ -2018,6 +2142,7 @@ def test_extract_shots_auto_extends_dialogue_duration_on_save(
         "input_json": json_dumps(
             {
                 "source_type": "screenplay",
+                "expected_source_signature": confirmed["own_signature"],
                 "scope": "all",
                 "scene_no": None,
                 "params": {},
@@ -2053,6 +2178,8 @@ def test_extract_shots_unmatched_scene_names_report_missing_instead_of_blocking(
 
     class UnexpectedProvider:
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             captured.update(values)
             return ExtractionOutput([_extracted_shot("")])
 
@@ -2108,6 +2235,8 @@ def test_extract_shots_single_scene_scope_only_checks_target_scene(
 
     class TargetSceneProvider:
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             captured.update(values)
             shot = _extracted_shot("")
             shot["scene_no"] = 2
@@ -2171,6 +2300,8 @@ def test_extract_shots_missing_scene_triggers_refill_then_saves(
             self.round = 0
 
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             calls.append(values)
             self.round += 1
             if self.round == 1:
@@ -2195,7 +2326,9 @@ def test_extract_shots_missing_scene_triggers_refill_then_saves(
         lambda **_kwargs: (provider, {"id": "mock-text", "params": {}}),
     )
 
-    async def fake_complete_missing(self, _chapter_id, missing_assets, *, provider_id=None):  # type: ignore[no-untyped-def]
+    async def fake_complete_missing(
+        self, _chapter_id, missing_assets, *, provider_id=None, expected_screenplay_signature="",
+    ):
         # 真实补建场景素材（名称取自缺失清单），供第二轮目录绑定
         created = AssetService(database).create(
             chapter["project_id"],
@@ -2224,9 +2357,9 @@ def test_extract_shots_missing_scene_triggers_refill_then_saves(
 
     result = asyncio.run(service.handle_extract(job))
 
-    # 第二轮 user_prompt 的素材目录必须包含补建场景「坐错桌」（ID 优先绑定）
-    assert len(calls) == 2
-    assert "坐错桌" in calls[1]["user_prompt"]
+    # 已通过复核的镜头只需按补建目录重新绑定，不再为同名场景重发生成请求。
+    assert len(calls) == 1
+    assert "坐错桌" in calls[0]["user_prompt"]
     saved = service.list(chapter["id"])
     assert len(saved) == 1
     assert saved[0]["scene_asset_id"] == refilled["asset_ids"][0]
@@ -2262,6 +2395,8 @@ def test_extract_shots_last_round_refill_verified_before_failing(
             self.round = 0
 
         async def generate_json(self, **values: Any) -> ExtractionOutput:
+            if values["schema"] is StoryReviewOutput:
+                return _successful_review(values)
             calls.append(values)
             self.round += 1
             if self.round <= 2:
@@ -2287,7 +2422,9 @@ def test_extract_shots_last_round_refill_verified_before_failing(
         lambda **_kwargs: (provider, {"id": "mock-text", "params": {}}),
     )
 
-    async def fake_complete_missing(self, _chapter_id, missing_assets, *, provider_id=None):  # type: ignore[no-untyped-def]
+    async def fake_complete_missing(
+        self, _chapter_id, missing_assets, *, provider_id=None, expected_screenplay_signature="",
+    ):
         created = AssetService(database).create(
             chapter["project_id"],
             {
@@ -2344,4 +2481,216 @@ def test_shot_split_request_validation() -> None:
         ]
     )
     assert len(req_custom.parts) == 2
+
+
+def test_collect_missing_assets_skips_resolvable_near_name(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    """已能解析的括号近似名不算缺失，不触发补建；真正无关联的名称仍保留。"""
+    database, service, _jobs, chapter = storyboard_services
+    AssetService(database).create(
+        chapter["project_id"],
+        {"asset_type": "scene", "name": "公司走廊",
+         "profile": {"aliases": ["公司走廊（尽头落地窗）"]}},
+    )
+    shots = [
+        {
+            "missing_assets": [
+                {"asset_type": "scene", "suggested_name": "公司走廊（尽头落地窗）"}
+            ]
+        }
+    ]
+
+    assert (
+        service._collect_missing_assets(
+            shots, service._asset_lookup(chapter["project_id"])
+        )
+        == []
+    )
+
+    shots[0]["missing_assets"][0]["suggested_name"] = "仓库"
+    remaining = service._collect_missing_assets(
+        shots, service._asset_lookup(chapter["project_id"])
+    )
+    assert [item["suggested_name"] for item in remaining] == ["仓库"]
+
+
+def test_scene_relevant_assets_includes_bracket_near_name(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    """场次名带括号说明时，按绑定口径仍应把同地点的场景素材注入目录。"""
+    database, service, _jobs, chapter = storyboard_services
+    assets = AssetService(database)
+    assets.create(chapter["project_id"], {
+        "asset_type": "scene", "name": "公司走廊",
+        "profile": {"aliases": ["公司走廊（尽头落地窗）"]},
+    })
+    assets.create(chapter["project_id"], {"asset_type": "scene", "name": "咖啡馆"})
+    catalog = service._asset_catalog(chapter["project_id"])
+    scene = {
+        "scene_name": "公司走廊（尽头落地窗）",
+        "characters": [],
+        "dialogue": [],
+        "props": [],
+    }
+
+    relevant = service._scene_relevant_assets(scene, catalog)
+
+    names = {item["name"] for item in relevant if item["asset_type"] == "scene"}
+    assert "公司走廊" in names
+    # 收紧后无关场景不得因保底/包含被注入
+    assert "咖啡馆" not in names
+
+
+def test_collect_missing_assets_keeps_containment_only_scene_name(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    """仅子串包含的场景名不算已存在，必须保留为缺失，不得静默绑错。"""
+    database, service, _jobs, chapter = storyboard_services
+    AssetService(database).create(
+        chapter["project_id"],
+        {"asset_type": "scene", "name": "公司电梯"},
+    )
+    shots = [
+        {
+            "missing_assets": [
+                {"asset_type": "scene", "suggested_name": "公司电梯内"}
+            ]
+        }
+    ]
+
+    remaining = service._collect_missing_assets(
+        shots, service._asset_lookup(chapter["project_id"])
+    )
+
+    assert [item["suggested_name"] for item in remaining] == ["公司电梯内"]
+
+
+def test_resolve_scene_asset_id_bracket_equivalent_but_rejects_containment(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    """已声明的完整别名可解析，禁止忽略括号内容或使用子串包含。"""
+    database, service, _jobs, chapter = storyboard_services
+    assets = AssetService(database)
+    corridor = assets.create(
+        chapter["project_id"], {"asset_type": "scene", "name": "公司走廊",
+                                "profile": {"aliases": ["公司走廊（尽头落地窗）"]}}
+    )
+    assets.create(
+        chapter["project_id"], {"asset_type": "scene", "name": "苏棠家客厅及厨房"}
+    )
+    lookup = service._asset_lookup(chapter["project_id"])["scene"]
+
+    assert (
+        service._resolve_scene_asset_id(lookup, "公司走廊（尽头落地窗）")
+        == corridor["id"]
+    )
+    assert service._resolve_scene_asset_id(lookup, "苏棠家客厅") is None
+
+
+def test_unmatched_scene_names_bracket_equivalent_not_reported(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+) -> None:
+    """场次名已登记为完整别名时不算未匹配；仅子串包含仍要报告。"""
+    database, service, _jobs, chapter = storyboard_services
+    assets = AssetService(database)
+    assets.create(chapter["project_id"], {
+        "asset_type": "scene", "name": "公司走廊",
+        "profile": {"aliases": ["公司走廊（尽头落地窗）"]},
+    })
+    assets.create(chapter["project_id"], {"asset_type": "scene", "name": "公司电梯"})
+
+    equivalent_scenes = [
+        {"scene_no": 1, "scene_name": "公司走廊（尽头落地窗）"}
+    ]
+    assert (
+        service._unmatched_scene_names(
+            equivalent_scenes, service._asset_lookup(chapter["project_id"])
+        )
+        == []
+    )
+
+    containment_scenes = [{"scene_no": 2, "scene_name": "公司电梯内"}]
+    unmatched = service._unmatched_scene_names(
+        containment_scenes, service._asset_lookup(chapter["project_id"])
+    )
+    assert unmatched == [(2, "公司电梯内")]
+
+
+def test_scene_bracket_equivalent_edges() -> None:
+    """括号仅作为标点归一化，不能删除其中的空间信息。"""
+    assert scene_bracket_equivalent("公司走廊（尽头落地窗）", "公司走廊") is False
+    assert scene_bracket_equivalent("公司走廊（尽头落地窗）", "公司走廊(尽头落地窗)") is True
+    assert scene_bracket_equivalent("公司走廊", "公司走廊") is True
+    assert scene_bracket_equivalent("苏棠家客厅", "苏棠家客厅及厨房") is False
+    assert scene_bracket_equivalent("（）", "公司走廊") is False
+
+
+def test_extract_shots_bracket_scene_reported_missing_still_binds_existing_asset(
+    storyboard_services: tuple[Database, ShotService, RecordingJobService, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """端到端回归：模型把可解析的括号近似场景报为 missing 时，不得触发补建，保存阶段应正常绑定。"""
+    database, service, _jobs, chapter = storyboard_services
+    scene = AssetService(database).create(
+        chapter["project_id"],
+        {"asset_type": "scene", "name": "公司走廊",
+         "profile": {"aliases": ["公司走廊（尽头落地窗）"]}},
+    )
+    content = _screenplay_content()
+    content["scenes"][0]["scene_name"] = "公司走廊（尽头落地窗）"
+    WritingService(database).update_screenplay(chapter["id"], {"content": content})
+
+    extracted = _extracted_shot("")
+    extracted["scene_name"] = "公司走廊（尽头落地窗）"
+    extracted["missing_assets"] = [
+        {
+            "asset_type": "scene",
+            "reason": "剧本场次「公司走廊（尽头落地窗）」无对应场景素材",
+            "source_ref": "第一场",
+            "suggested_name": "公司走廊（尽头落地窗）",
+        }
+    ]
+
+    class BracketSceneProvider:
+        async def generate_json(self, **_values: Any) -> ExtractionOutput:
+            if _values["schema"] is StoryReviewOutput:
+                return _successful_review(_values)
+            return ExtractionOutput([extracted])
+
+    monkeypatch.setattr(
+        service.providers,
+        "resolve",
+        lambda **_kwargs: (BracketSceneProvider(), {"id": "mock-text", "params": {}}),
+    )
+
+    async def fake_complete_missing(self, _chapter_id, _missing_assets, *, provider_id=None):  # type: ignore[no-untyped-def]
+        raise AssertionError("可解析名称不应触发补建")
+
+    monkeypatch.setattr(AssetService, "complete_missing", fake_complete_missing)
+    writing = WritingService(database)
+    confirmed = writing.update_screenplay(chapter["id"], {
+        "content": content, "status": "confirmed",
+    })
+    job = {
+        "id": "job-extract-bracket-scene",
+        "project_id": chapter["project_id"],
+        "chapter_id": chapter["id"],
+        "provider_id": "mock-text",
+        "input_json": json_dumps(
+            {
+                "source_type": "screenplay",
+                "expected_source_signature": confirmed["own_signature"],
+                "scope": "all",
+                "scene_no": None,
+                "params": {},
+            }
+        ),
+    }
+
+    asyncio.run(service.handle_extract(job))
+
+    saved = service.list(chapter["id"])
+    assert len(saved) == 1
+    assert saved[0]["scene_asset_id"] == scene["id"]
 

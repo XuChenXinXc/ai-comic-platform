@@ -162,12 +162,20 @@ def test_asset_prompt_requires_scene_outputs_to_be_empty_backgrounds() -> None:
     assert "人群、路人、人影、剪影、倒影中的人物或人体局部" in prompt
 
 
-def test_shot_extraction_prompt_keeps_generic_items_out_of_asset_bindings() -> None:
+def test_shot_extraction_prompt_preserves_declared_props_and_excludes_background_items() -> None:
     prompt = load_prompt("shot_extract")
 
-    assert "普通物件即使出现在动作或画面中" in prompt
-    assert "保留在 `action`、`frame_description`" in prompt
-    assert "不得写入 `prop_names` 或 `prop_asset_ids`" in prompt
+    assert "确认剧本 `props` 已声明的道具" in prompt
+    assert "不得因名称是手机、水杯、信封等而排除" in prompt
+    assert "只有不承担剧情作用、无需跨镜保持外观的普通杂物或固定陈设" in prompt
+
+
+def test_shot_extraction_prompt_delegates_visual_prompts_to_compiler() -> None:
+    prompt = load_prompt("shot_extract")
+
+    assert "固定输出空字符串" in prompt
+    assert "后端会根据结构化字段统一编译" in prompt
+    assert "`video_prompt` 只允许一套时间轴" not in prompt
 
 
 def test_shot_extraction_prompt_requires_verbatim_screenplay_facts_and_dialogue() -> None:
@@ -481,7 +489,7 @@ def test_compile_scene_asset_prompt_enforces_empty_background_with_custom_negati
         composition="人物位于画面中央",
     )
 
-    assert "【最高优先级：无人纯背景空镜】" in prompt
+    assert "【空镜要求：无人纯背景空镜】" in prompt
     assert "人物姓名、人物动作、角色站位、人物视角或人物持有物" in prompt
     assert "表演活动区按主要区域和动线预留为空置空间" in prompt
     assert "林舟站在柜台前打开暗格" not in prompt

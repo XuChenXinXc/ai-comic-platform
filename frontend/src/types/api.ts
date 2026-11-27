@@ -132,7 +132,20 @@ export interface ProviderAllowPrivateHostsSetting {
   source: ProviderAllowPrivateHostsSource;
 }
 
-export interface ContentRecord<T = Record<string, unknown>> {
+export type UnknownRecord = Record<string, unknown>;
+
+/** 生成类请求的窄类型：显式常用字段 + 索引签名兼容后端透传参数，不改后端契约。 */
+export interface GenerationRequest {
+  provider_id?: string | null;
+  params?: UnknownRecord;
+  [key: string]: unknown;
+}
+
+export interface KeyframeGenerationRequest extends GenerationRequest {
+  auto_prepare_references?: boolean;
+}
+
+export interface ContentRecord<T = UnknownRecord> {
   id: string;
   project_id: string;
   chapter_id: string;
@@ -146,6 +159,8 @@ export interface ContentRecord<T = Record<string, unknown>> {
   error?: string;
   updated_at: string;
   is_stale?: boolean;
+  requires_source_review?: boolean;
+  repair_rounds?: number;
 }
 
 export interface ScreenplayScene {
@@ -164,16 +179,17 @@ export interface ScreenplayScene {
   target_duration_sec?: number;
 }
 
-export type DialogueLine = Record<string, unknown> & {
+export interface DialogueLine {
   speaker?: string;
   character?: string;
   name?: string;
   text?: string;
   content?: string;
   line?: string;
-};
+  [key: string]: unknown;
+}
 
-export type ShotPosition = Record<string, unknown> & {
+export interface ShotPosition {
   character?: string;
   name?: string;
   speaker?: string;
@@ -188,9 +204,10 @@ export type ShotPosition = Record<string, unknown> & {
   look?: string;
   eye_line?: string;
   action_direction?: string;
-};
+  [key: string]: unknown;
+}
 
-export type ShotExpression = Record<string, unknown> & {
+export interface ShotExpression {
   character?: string;
   name?: string;
   speaker?: string;
@@ -198,7 +215,8 @@ export type ShotExpression = Record<string, unknown> & {
   expression?: string;
   emotion?: string;
   mood?: string;
-};
+  [key: string]: unknown;
+}
 
 export interface ScreenplayContent {
   title?: string;

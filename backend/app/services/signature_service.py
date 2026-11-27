@@ -83,6 +83,10 @@ def screenplay_signature(content: Mapping[str, Any] | BaseModel) -> str:
     return _sha256(canonical_json(content))
 
 
+def screenplay_review_signature(source_sig: str, content_sig: str) -> str:
+    return calculate_signature("screenplay-source-review-v6", source_sig, content_sig)
+
+
 def asset_signature(
     profile: Mapping[str, Any],
     prompt: str,

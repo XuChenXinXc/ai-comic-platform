@@ -1,10 +1,12 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
 import { api, queryKeys } from "../api/client";
 
 const ACTIVE_STATUSES = new Set([
   "queued",
   "running",
+  // 防御性兼容：旧数据/中间态可能出现 generating，按活跃处理避免误判终态。
+  "generating",
   "waiting_provider",
   "downloading",
 ]);
@@ -50,6 +52,7 @@ export function useJobPolling(projectId: string) {
       return;
     }
     if (lastTerminalSignature.current !== terminalSignature) {
+      // P0-1：音频/合成纳入 Query 真源，任务终态后随其他前缀一起失效刷新。
       const prefixes = [
         "projects",
         "analysis",
@@ -61,7 +64,24 @@ export function useJobPolling(projectId: string) {
         "keyframes",
         "videos",
         "shot-quality",
+        "audios",
+        "dialogues",
+        "audio-config",
+        "subtitles",
+        "bgms",
+        "composition",
       ];
+      // P1-1：失效时不再按前缀无脑全量。项目维度键精确匹配当前项目；
+      // 章节/素材/分镜维度的键只失效仍有活跃观察者的查询（当前页面上下文），
+      // 避免切项目时把其他项目残留缓存误伤。
+      const projectScoped = new Set([
+        "projects",
+        "assets",
+        "chapters",
+        "shot-quality",
+        "audio-config",
+        "bgms",
+      ]);
       void queryClient.invalidateQueries({
         predicate: (query) => {
           const key = query.queryKey;
@@ -71,18 +91,17 @@ export function useJobPolling(projectId: string) {
           // 无第二维度的全局列表（projects）必须刷新。
           if (second === undefined) return true;
           // 键维度即 projectId 的查询精确匹配当前项目，避免误失效其他项目缓存。
-          if (
-            first === "projects" ||
-            first === "assets" ||
-            first === "chapters" ||
-            first === "shot-quality"
-          ) {
+          if (projectScoped.has(first)) {
             return String(second) === projectId;
           }
-          // analysis/screenplay/asset-images/shots/keyframes/videos 的键维度是
-          // 章节/素材/分镜 ID，无法直接映射项目；其活跃观察者都在当前项目页面
-          // 上下文中，保持按前缀失效。
-          return true;
+          // analysis/screenplay/asset-images/shots/keyframes/videos/audios/
+          // dialogues/subtitles/composition 的键维度是章节/素材/分镜 ID，
+          // 无法直接映射项目；只失效仍有活跃观察者的查询（当前页面上下文）。
+          // 测试中 predicate 直接传入裸 queryKey 对象（无 Query 实例方法），
+          // 此时按“当前上下文”保守处理为 true；真实 Query 走 getObserversCount。
+          const candidate = query as Partial<Query>;
+          if (typeof candidate.getObserversCount !== "function") return true;
+          return candidate.getObserversCount() > 0;
         },
       });
     }

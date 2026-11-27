@@ -419,7 +419,24 @@ class JobRepository:
             changes["progress_total"] = total
         if message is not None:
             changes["message"] = message
-        return self.update(job_id, **changes)
+        changes["updated_at"] = utc_now()
+        with self.engine.begin() as connection:
+            result = connection.execute(
+                update(job)
+                .where(
+                    job.c.id == job_id,
+                    job.c.status.in_(NON_TERMINAL_STATUSES),
+                )
+                .values(**changes)
+            )
+            current = self._decode(
+                connection.execute(select(job).where(job.c.id == job_id)).first()
+            )
+        if current is None:
+            raise JobNotFoundError(f"任务不存在：{job_id}")
+        if result.rowcount != 1:
+            return current
+        return current
 
     def save_result(
         self,
@@ -433,6 +450,16 @@ class JobRepository:
             current = self.require(job_id)["result_data"]
             value = {**current, **value}
         return self.update(job_id, result_data=value)
+
+    def save_checkpoint(self, job_id: str, checkpoint: Mapping[str, Any]) -> None:
+        """只保存仍在执行的分镜检查点，迟到结果不能覆盖取消状态。"""
+        with self.engine.begin() as connection:
+            connection.execute(
+                update(job).where(
+                    job.c.id == job_id, job.c.job_type == "extract_shots",
+                    job.c.status.in_(NON_TERMINAL_STATUSES),
+                ).values(result_json=_json_dumps({"_scene_checkpoints": dict(checkpoint)}))
+            )
 
     def complete(
         self,
@@ -611,7 +638,14 @@ class JobRepository:
             "finished_at": None,
             "updated_at": now,
         }
-        if next_status == "queued" and not has_download_source(current):
+        has_scene_checkpoint = (
+            current["job_type"] == "extract_shots"
+            and isinstance(current["result_data"].get("_scene_checkpoints"), dict)
+        )
+        if (
+            next_status == "queued" and not has_download_source(current)
+            and not has_scene_checkpoint
+        ):
             # 只有确认没有任何可复用下载来源时才丢弃旧结果：若失败发生在下载
             # 阶段，result_json 里保存着 Provider 已产出（且可能已付费）的结果。
             # 无条件清空会让 _has_saved_result 变为假，重试时被迫重新提交

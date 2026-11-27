@@ -5,8 +5,11 @@ import type {
   AssetType,
   BatchResponse,
   ContentRecord,
+  GenerationRequest,
   Job,
+  KeyframeGenerationRequest,
   MediaVersion,
+  UnknownRecord,
   CameraPolicySetting,
   DefaultStylePromptSetting,
   Project,
@@ -206,8 +209,12 @@ function providerPayload(body: Partial<ProviderInput>, includeKind: boolean) {
   if (includeKind) payload.kind = body.kind;
   return payload;
 }
-export function mediaUrl(version?: MediaVersion | null) {
-  const value = version?.media_url || version?.file_url || version?.file_path;
+/**
+ * 媒体 URL 唯一解析入口：收敛所有 /media/、裸路径、http(s)/blob、.. 清洗逻辑。
+ * 入参为原始字符串（后端 file_path / file_url / media_url），返回可直接用于
+ * <audio>/<video>/<img> 与下载 <a> 的 URL。未知/空输入返回 ""。
+ */
+export function resolveMediaUrl(value?: string | null) {
   if (!value) return "";
   if (/^https?:\/\//i.test(value) || value.startsWith("blob:")) return value;
   if (value.startsWith("/media/")) {
@@ -222,6 +229,10 @@ export function mediaUrl(version?: MediaVersion | null) {
     .filter((part) => part && part !== "..")
     .join("/");
   return `/media/${cleaned}`;
+}
+export function mediaUrl(version?: MediaVersion | null) {
+  const value = version?.media_url || version?.file_url || version?.file_path;
+  return resolveMediaUrl(value);
 }
 
 export async function download(path: string, filename: string) {
@@ -274,6 +285,13 @@ export const queryKeys = {
   shots: (id: string) => ["shots", id] as const,
   keyframes: (id: string) => ["keyframes", id] as const,
   videos: (id: string) => ["videos", id] as const,
+  // P0-1：音频/合成纳入 Query 真源，避免游离在 Query 之外
+  audios: (chapterId: string) => ["audios", chapterId] as const,
+  dialogues: (chapterId: string) => ["dialogues", chapterId] as const,
+  audioConfig: (projectId: string) => ["audio-config", projectId] as const,
+  subtitles: (shotId: string) => ["subtitles", shotId] as const,
+  bgms: (projectId: string) => ["bgms", projectId] as const,
+  composition: (chapterId: string) => ["composition", chapterId] as const,
   providers: ["providers"] as const,
   projectStorage: ["settings", "project-storage"] as const,
   cameraPolicy: ["settings", "camera-policy"] as const,
@@ -369,7 +387,7 @@ export const api = {
   analysis: {
     get: (chapterId: string) =>
       request<ContentRecord>(`/chapters/${chapterId}/analysis`),
-    generate: (chapterId: string, body: Record<string, unknown> = {}) =>
+    generate: (chapterId: string, body: GenerationRequest = {}) =>
       request<Job>(`/chapters/${chapterId}/analysis/generate`, json("POST", body)),
     update: (
       chapterId: string,
@@ -381,12 +399,12 @@ export const api = {
       request<ContentRecord<ScreenplayContent>>(
         `/chapters/${chapterId}/screenplay`,
       ),
-    generate: (chapterId: string, body: Record<string, unknown> = {}) =>
+    generate: (chapterId: string, body: GenerationRequest = {}) =>
       request<Job>(`/chapters/${chapterId}/screenplay/generate`, json("POST", body)),
     regenerateScene: (
       chapterId: string,
       sceneNo: number,
-      body: Record<string, unknown> = {},
+      body: GenerationRequest = {},
     ) =>
       request<Job>(
         `/chapters/${chapterId}/screenplay/scenes/${sceneNo}/generate`,
@@ -394,7 +412,13 @@ export const api = {
       ),
     update: (
       chapterId: string,
-      body: { content_json?: unknown; content?: unknown; status?: string },
+      body: {
+        content_json?: unknown;
+        content?: unknown;
+        status?: string;
+        expected_revision?: number;
+        skip_review?: boolean;
+      },
     ) =>
       request<ContentRecord<ScreenplayContent>>(
         `/chapters/${chapterId}/screenplay`,
@@ -428,7 +452,7 @@ export const api = {
         `/projects/${projectId}/assets/merge`,
         json("POST", { ids }),
       ),
-    generatePrompt: (id: string, body: Record<string, unknown> = {}) =>
+    generatePrompt: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/assets/${id}/prompt/generate`, json("POST", body)),
     batchPrompts: (
       projectId: string,
@@ -445,7 +469,7 @@ export const api = {
             `/assets/${assetId}/images`,
           ),
         ),
-      generate: (assetId: string, body: Record<string, unknown> = {}) =>
+      generate: (assetId: string, body: GenerationRequest = {}) =>
         request<Job>(`/assets/${assetId}/images/generate`, json("POST", body)),
       batch: (
         projectId: string,
@@ -514,11 +538,11 @@ export const api = {
         `/chapters/${chapterId}/shots/merge`,
         json("POST", { ids }),
       ),
-    generateImagePrompt: (id: string, body: Record<string, unknown> = {}) =>
+    generateImagePrompt: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/shots/${id}/image-prompt/generate`, json("POST", body)),
-    generateVideoPrompt: (id: string, body: Record<string, unknown> = {}) =>
+    generateVideoPrompt: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/shots/${id}/video-prompt/generate`, json("POST", body)),
-    generateDirectorPlan: (id: string, body: Record<string, unknown> = {}) =>
+    generateDirectorPlan: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/shots/${id}/director-plan/generate`, json("POST", body)),
     batchDirectorPlans: (
       chapterId: string,
@@ -536,7 +560,7 @@ export const api = {
         `/chapters/${chapterId}/shots/prompts/batch`,
         json("POST", body),
       ),
-    pipeline: (chapterId: string, body: Record<string, unknown> = {}) =>
+    pipeline: (chapterId: string, body: GenerationRequest = {}) =>
       request<Job>(`/chapters/${chapterId}/shots/pipeline`, json("POST", body)),
     checkContinuity: (
       projectId: string,
@@ -545,7 +569,7 @@ export const api = {
         apply_fixes?: boolean;
         insert_transitions?: boolean;
         provider_id?: string | null;
-        params?: Record<string, unknown>;
+        params?: UnknownRecord;
       } = {},
     ) =>
       request<Job>(
@@ -558,7 +582,7 @@ export const api = {
         prompt_types?: Array<"image" | "video">;
         chunk_size?: number;
         provider_id?: string | null;
-        params?: Record<string, unknown>;
+        params?: UnknownRecord;
       } = {},
     ) =>
       request<Job>(
@@ -572,7 +596,7 @@ export const api = {
       body: {
         ids?: string[];
         provider_id?: string | null;
-        params?: Record<string, unknown>;
+        params?: UnknownRecord;
       } = {},
     ) =>
       request<Job>(
@@ -586,7 +610,7 @@ export const api = {
             `/shots/${shotId}/keyframes`,
           ),
         ),
-      generate: (shotId: string, body: Record<string, unknown> = {}) =>
+      generate: (shotId: string, body: KeyframeGenerationRequest = {}) =>
         request<Job>(`/shots/${shotId}/keyframes/generate`, json("POST", body)),
       batch: (
         chapterId: string,
@@ -622,7 +646,7 @@ export const api = {
             `/shots/${shotId}/videos`,
           ),
         ),
-      generate: (shotId: string, body: Record<string, unknown> = {}) =>
+      generate: (shotId: string, body: GenerationRequest = {}) =>
         request<Job>(`/shots/${shotId}/videos/generate`, json("POST", body)),
       batch: (
         chapterId: string,

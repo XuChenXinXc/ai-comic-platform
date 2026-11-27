@@ -21,6 +21,7 @@ import { isJobActive, useJobPolling } from "../hooks/use-job-polling";
 import { useProject } from "../hooks/use-project";
 import { useTheme } from "../hooks/use-theme";
 import { cn, formatError } from "../lib/utils";
+import { ErrorBoundary } from "./error-boundary";
 import { TaskLoadingBar } from "./task-loading-bar";
 import { Select } from "./ui";
 
@@ -77,15 +78,22 @@ export function AppShell() {
   const stepTarget = (item: ProductionStep) => {
     let linkTo = item.to;
     let isDisabled = false;
-    if (item.requiresChapter && activeProjectId && activeChapterId) {
-      linkTo = `${item.to}/${activeProjectId}/${activeChapterId}`;
-    } else if (item.requiresChapter && !activeChapterId) {
-      isDisabled = true;
+    // P0-2：无项目时一并 disabled。requiresChapter 必须同时有项目和章节，
+    // 否则旧逻辑在 activeProjectId 为空但 activeChapterId 残留时既不拼链接
+    // 也不 disabled，会落到裸 "/audio" 死链。
+    if (item.requiresChapter) {
+      if (activeProjectId && activeChapterId) {
+        linkTo = `${item.to}/${activeProjectId}/${activeChapterId}`;
+      } else {
+        isDisabled = true;
+      }
     }
-    if (item.requiresProject && activeProjectId) {
-      linkTo = `${item.to}/${activeProjectId}`;
-    } else if (item.requiresProject && !activeProjectId) {
-      isDisabled = true;
+    if (item.requiresProject) {
+      if (activeProjectId) {
+        linkTo = `${item.to}/${activeProjectId}`;
+      } else {
+        isDisabled = true;
+      }
     }
     return { linkTo, isDisabled };
   };
@@ -360,7 +368,9 @@ export function AppShell() {
       <main className="min-w-0">
         <div className="mx-auto w-full max-w-[1440px] px-5 py-6 lg:px-8 lg:py-8">
           <TaskLoadingBar jobs={jobsQuery.data || []} />
-          <Outlet />
+          <ErrorBoundary moduleName="当前页面">
+            <Outlet />
+          </ErrorBoundary>
         </div>
       </main>
     </div>

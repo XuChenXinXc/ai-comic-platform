@@ -51,11 +51,19 @@ import type {
 } from "../types/api";
 import { ChapterRequired } from "../components/chapter-required";
 import { ChapterSelector } from "../components/chapter-selector";
-async function nullable<T>(promise: Promise<T>) {
+export type NullableResult<T> = { data: T | null; missing: boolean };
+
+export async function nullable<T>(
+  promise: Promise<T>,
+): Promise<NullableResult<T>> {
   try {
-    return await promise;
+    return { data: await promise, missing: false };
   } catch (error) {
-    if (error instanceof ApiError && error.status === 404) return null;
+    // 后端规则：章节不存在 → 404「章节不存在」；内容缺失 → 返回空记录（200），不抛 404。
+    // 因此 404 只能解释为章节缺失，不吞为普通空态。
+    if (error instanceof ApiError && error.status === 404) {
+      return { data: null, missing: true };
+    }
     throw error;
   }
 }
@@ -63,6 +71,12 @@ async function nullable<T>(promise: Promise<T>) {
 function recordContent<T>(record?: ContentRecord<T> | null, fallback?: T): T {
   if (!record) return fallback as T;
   return parseJson(record.content ?? record.content_json, fallback as T);
+}
+
+export function isChapterMissing(
+  ...results: Array<NullableResult<unknown> | undefined>
+): boolean {
+  return results.some((result) => result?.missing === true);
 }
 
 const emptyScreenplay: ScreenplayContent = {
@@ -98,7 +112,10 @@ function screenplayContent(
 // （。！？，;）时才视为 speaker，否则整句作台词、speaker 为空。
 const SPEAKER_TERMINAL_PUNCTUATION = /[。！？，;]/;
 
-function parseDialogueLine(line: string): { speaker: string; text: string } {
+export function parseDialogueLine(line: string): {
+  speaker: string;
+  text: string;
+} {
   const colonIndex = line.search(/[：:]/);
   if (colonIndex > 0) {
     const candidate = line.slice(0, colonIndex).trim();
@@ -137,7 +154,9 @@ function omitUnset<T extends Record<string, unknown>>(source: T): Partial<T> {
 }
 
 /** 将编辑草稿压缩为仅含已设置字段的结构体；全空时返回 null（等价自动推导）。 */
-function compactVisualBible(draft: VisualBible | null): VisualBible | null {
+export function compactVisualBible(
+  draft: VisualBible | null,
+): VisualBible | null {
   if (!draft) return null;
   const pickString = (value: string | null | undefined) =>
     value === null || value === undefined || value === "" ? undefined : value;
@@ -379,6 +398,8 @@ export function WritingPage() {
   const saveInFlight = useRef(false);
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
+  const activeChapterIdRef = useRef(activeChapterId);
+  activeChapterIdRef.current = activeChapterId;
   // 记录上一个章节：切换章节时把未保存草稿保存到原章节，避免串写
   const previousChapterIdRef = useRef(activeChapterId);
   // 正文输入实时镜像：切换章节时用于把旧章节未保存正文存回原章节。
@@ -393,17 +414,29 @@ export function WritingPage() {
   // 各章节已加载内容的状态（按 chapterId 记忆）：切章自动保存草稿时保持
   // confirmed 不被静默降级为 ready。
   const statusByChapterRef = useRef<Record<string, Record<WritingTab, string>>>({});
+  // 草稿所基于的修订号独立于查询缓存，后台刷新不能替旧草稿放行版本门禁。
+  const loadedScreenplayRevision = useRef<Record<string, number>>({});
 
   const analysisQuery = useQuery({
     queryKey: queryKeys.analysis(activeChapterId),
     queryFn: () => nullable(api.analysis.get(activeChapterId)),
-    enabled: Boolean(activeChapterId && tab === "analysis"),
+    enabled: Boolean(activeProjectId && activeChapterId && tab === "analysis"),
+    retry: (count, error) =>
+      error instanceof ApiError && error.status === 404 ? false : count < 2,
   });
   const screenplayQuery = useQuery({
     queryKey: queryKeys.screenplay(activeChapterId),
     queryFn: () => nullable(api.screenplay.get(activeChapterId)),
-    enabled: Boolean(activeChapterId),
+    enabled: Boolean(activeProjectId && activeChapterId),
+    retry: (count, error) =>
+      error instanceof ApiError && error.status === 404 ? false : count < 2,
   });
+  const chapterMissing = isChapterMissing(
+    analysisQuery.data,
+    screenplayQuery.data,
+  );
+  const analysisRecord = analysisQuery.data?.data ?? null;
+  const screenplayRecord = screenplayQuery.data?.data ?? null;
 
   useLayoutEffect(() => {
     setAnalysis({});
@@ -442,12 +475,12 @@ export function WritingPage() {
   useEffect(() => {
     if (
       !activeChapterId ||
-      (analysisQuery.data?.chapter_id &&
-        analysisQuery.data.chapter_id !== activeChapterId)
+      (analysisRecord?.chapter_id &&
+        analysisRecord.chapter_id !== activeChapterId)
     ) {
       return;
     }
-    const version = recordVersion(analysisQuery.data);
+    const version = recordVersion(analysisRecord);
     if (dirty.analysis) {
       if (
         hydratedVersion.current.analysis &&
@@ -459,29 +492,29 @@ export function WritingPage() {
       }
       return;
     }
-    setAnalysis(recordContent(analysisQuery.data, {}));
+    setAnalysis(recordContent(analysisRecord, {}));
     hydratedVersion.current.analysis = version;
-    if (analysisQuery.data?.chapter_id) {
+    if (analysisRecord?.chapter_id) {
       const byChapter = statusByChapterRef.current;
-      byChapter[analysisQuery.data.chapter_id] = {
-        ...byChapter[analysisQuery.data.chapter_id],
-        analysis: analysisQuery.data.status || "",
+      byChapter[analysisRecord.chapter_id] = {
+        ...byChapter[analysisRecord.chapter_id],
+        analysis: analysisRecord.status || "",
       };
     }
     setServerUpdateAvailable((current) =>
       current.analysis ? { ...current, analysis: false } : current,
     );
-  }, [activeChapterId, analysisQuery.data, dirty.analysis]);
+  }, [activeChapterId, analysisRecord, dirty.analysis]);
 
   useEffect(() => {
     if (
       !activeChapterId ||
-      (screenplayQuery.data?.chapter_id &&
-        screenplayQuery.data.chapter_id !== activeChapterId)
+      (screenplayRecord?.chapter_id &&
+        screenplayRecord.chapter_id !== activeChapterId)
     ) {
       return;
     }
-    const version = recordVersion(screenplayQuery.data);
+    const version = recordVersion(screenplayRecord);
     if (dirty.screenplay) {
       if (
         hydratedVersion.current.screenplay &&
@@ -493,22 +526,23 @@ export function WritingPage() {
       }
       return;
     }
-    setScreenplay(screenplayContent(screenplayQuery.data));
+    setScreenplay(screenplayContent(screenplayRecord));
     hydratedVersion.current.screenplay = version;
-    if (screenplayQuery.data?.chapter_id) {
+    loadedScreenplayRevision.current[activeChapterId] = screenplayRecord?.revision ?? 0;
+    if (screenplayRecord?.chapter_id) {
       const byChapter = statusByChapterRef.current;
-      byChapter[screenplayQuery.data.chapter_id] = {
-        ...byChapter[screenplayQuery.data.chapter_id],
-        screenplay: screenplayQuery.data.status || "",
+      byChapter[screenplayRecord.chapter_id] = {
+        ...byChapter[screenplayRecord.chapter_id],
+        screenplay: screenplayRecord.status || "",
       };
     }
     setServerUpdateAvailable((current) =>
       current.screenplay ? { ...current, screenplay: false } : current,
     );
-  }, [activeChapterId, dirty.screenplay, screenplayQuery.data]);
+  }, [activeChapterId, dirty.screenplay, screenplayRecord]);
 
   const currentRecord =
-    tab === "analysis" ? analysisQuery.data : screenplayQuery.data;
+    tab === "analysis" ? analysisRecord : screenplayRecord;
   const hasCurrentContent =
     tab === "analysis"
       ? Boolean(
@@ -609,12 +643,16 @@ export function WritingPage() {
       status,
       contentType,
       content,
+      expectedRevision,
+      skipReview,
     }: {
       chapterId: string;
       status: "ready" | "confirmed";
       contentType: WritingTab;
       content: unknown;
       editRevision: number;
+      expectedRevision?: number;
+      skipReview?: boolean;
     }) =>
       contentType === "analysis"
         ? api.analysis.update(chapterId, {
@@ -624,6 +662,10 @@ export function WritingPage() {
         : api.screenplay.update(chapterId, {
             content_json: content,
             status,
+            ...(expectedRevision !== undefined
+              ? { expected_revision: expectedRevision }
+              : {}),
+            ...(skipReview ? { skip_review: true } : {}),
           }),
     onSuccess: async (
       record,
@@ -633,13 +675,13 @@ export function WritingPage() {
         contentType === "analysis"
           ? queryKeys.analysis(chapterId)
           : queryKeys.screenplay(chapterId);
-      const isCurrentChapter = activeChapterId === chapterId;
+      const isCurrentChapter = activeChapterIdRef.current === chapterId;
       const hasNewerEdits =
         editRevision.current[contentType] !== submittedRevision;
       const byChapter = statusByChapterRef.current;
       byChapter[chapterId] = {
         ...byChapter[chapterId],
-        [contentType]: status,
+        [contentType]: record.status,
       };
 
       if (isCurrentChapter) {
@@ -649,6 +691,7 @@ export function WritingPage() {
             setAnalysis(recordContent(record, {}));
             setAnalysisValid(true);
           } else {
+            loadedScreenplayRevision.current[chapterId] = record.revision;
             setScreenplay(
               screenplayContent(
                 record as ContentRecord<ScreenplayContent>,
@@ -660,16 +703,51 @@ export function WritingPage() {
             ...current,
             [contentType]: false,
           }));
+        } else {
+          setServerUpdateAvailable((current) => ({ ...current, [contentType]: true }));
         }
       }
 
-      queryClient.setQueryData(queryKey, record);
+      queryClient.setQueryData(queryKey, { data: record, missing: false });
       await queryClient.invalidateQueries({
         queryKey,
       });
-      toast.success(status === "confirmed" ? "内容已确认" : "修改已保存");
+      toast.success(
+        status === "confirmed" && record.status === "confirmed"
+          ? record.repair_rounds
+            ? `已自动修正并复核通过，剧本已确认（${record.repair_rounds} 轮修正）`
+            : "剧本已通过复核并确认"
+          : "修改已保存",
+      );
     },
-    onError: (error) => toast.error(formatError(error)),
+    onError: async (error, { chapterId, contentType, status, editRevision: submittedRevision }) => {
+      toast.error(formatError(error));
+      if (contentType === "screenplay" && status === "confirmed") {
+        const payload = error instanceof ApiError ? error.details : null;
+        const saved = payload && typeof payload === "object" && "saved_screenplay" in payload
+          ? payload.saved_screenplay as ContentRecord<ScreenplayContent> | undefined
+          : undefined;
+        if (saved?.chapter_id === chapterId && typeof saved.revision === "number") {
+          queryClient.setQueryData(queryKeys.screenplay(chapterId), {
+            data: saved, missing: false,
+          });
+          if (activeChapterIdRef.current === chapterId) {
+            if (editRevision.current.screenplay === submittedRevision) {
+              // 这是本次提交产生的修正稿；没有新编辑时接续它，重试使用新修订号。
+              hydratedVersion.current.screenplay = recordVersion(saved);
+              loadedScreenplayRevision.current[chapterId] = saved.revision;
+              setScreenplay(screenplayContent(saved));
+              setDirty((current) => ({ ...current, screenplay: false }));
+              setServerUpdateAvailable((current) => ({ ...current, screenplay: false }));
+            } else {
+              setServerUpdateAvailable((current) => ({ ...current, screenplay: true }));
+            }
+          }
+        }
+        // 普通版本冲突没有本次修正稿，仍保留本地编辑并提示用户选择。
+        await queryClient.invalidateQueries({ queryKey: queryKeys.screenplay(chapterId) });
+      }
+    },
     onSettled: () => {
       saveInFlight.current = false;
     },
@@ -706,6 +784,9 @@ export function WritingPage() {
         contentType: tab,
         content: tab === "analysis" ? analysis : screenplay,
         editRevision: editRevision.current[tab],
+        expectedRevision: tab === "screenplay"
+          ? loadedScreenplayRevision.current[previous] ?? 0
+          : undefined,
       });
     }
     // 无论是否保存，都把本地草稿清空，防止旧章节内容残留显示在新章节上。
@@ -755,29 +836,81 @@ export function WritingPage() {
         value: stylePrompt,
       });
       return true;
-    } catch {
+    } catch (error) {
+      // P2-2：画风持久化失败记 warn（toast 由 mutation onError 统一出），调用方据此中断保存。
+      console.warn("统一画风保存失败：", error);
       return false;
     }
   };
 
-  const saveCurrent = async (status: "ready" | "confirmed") => {
+  const saveCurrent = async (status: "ready" | "confirmed", skipReview = false) => {
     if (saveInFlight.current) return;
     saveInFlight.current = true;
-    if (!(await persistStylePrompt())) {
-      saveInFlight.current = false;
-      return;
-    }
-    saveMutation.mutate({
+    const sourceText = chapterSourceRef.current;
+    const submission = {
       chapterId: activeChapterId,
       status,
       contentType: tab,
       content: tab === "analysis" ? analysis : screenplay,
       editRevision: editRevision.current[tab],
-    });
+      expectedRevision: tab === "screenplay"
+        ? loadedScreenplayRevision.current[activeChapterId] ?? 0
+        : undefined,
+      skipReview,
+    };
+    if (!(await persistStylePrompt())) {
+      saveInFlight.current = false;
+      return;
+    }
+    if (activeChapterIdRef.current !== submission.chapterId) {
+      saveInFlight.current = false;
+      return;
+    }
+    if (status === "confirmed" && chapterSourceRef.current !== sourceText) {
+      toast.warning("正文已有新修改，请再次确认剧本以使用最新正文");
+      saveInFlight.current = false;
+      return;
+    }
+    if (status === "confirmed" && chapterSourceDirty) {
+      try {
+        await chapterSourceMutation.mutateAsync({ chapterId: submission.chapterId, sourceText });
+        if (chapterSourceRef.current !== sourceText) {
+          toast.warning("正文在保存期间又有修改，请再次确认剧本以使用最新正文");
+          saveInFlight.current = false;
+          return;
+        }
+      } catch {
+        saveInFlight.current = false;
+        return;
+      }
+    }
+    if (activeChapterIdRef.current !== submission.chapterId) {
+      saveInFlight.current = false;
+      return;
+    }
+    saveMutation.mutate(submission);
   };
 
   const generateCurrent = async () => {
+    const sourceText = chapterSourceRef.current;
     if (!(await persistStylePrompt())) return;
+    if (activeChapterIdRef.current !== activeChapterId) return;
+    if (chapterSourceRef.current !== sourceText) {
+      toast.warning("正文已有新修改，请再次生成以使用最新正文");
+      return;
+    }
+    if (chapterSourceDirty) {
+      try {
+        await chapterSourceMutation.mutateAsync({ chapterId: activeChapterId, sourceText });
+        if (chapterSourceRef.current !== sourceText) {
+          toast.warning("正文在保存期间又有修改，请再次生成以使用最新正文");
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+    if (activeChapterIdRef.current !== activeChapterId) return;
     generateMutation.mutate({
       chapterId: activeChapterId,
       contentType: tab,
@@ -821,6 +954,9 @@ export function WritingPage() {
 
   const keepLocalEdits = () => {
     hydratedVersion.current[tab] = recordVersion(currentRecord);
+    if (tab === "screenplay") {
+      loadedScreenplayRevision.current[activeChapterId] = currentRecord?.revision ?? 0;
+    }
     setServerUpdateAvailable((current) => ({
       ...current,
       [tab]: false,
@@ -829,10 +965,11 @@ export function WritingPage() {
 
   const loadServerVersion = () => {
     if (tab === "analysis") {
-      setAnalysis(recordContent(analysisQuery.data, {}));
+      setAnalysis(recordContent(analysisRecord, {}));
       setAnalysisValid(true);
     } else {
-      setScreenplay(screenplayContent(screenplayQuery.data));
+      setScreenplay(screenplayContent(screenplayRecord));
+      loadedScreenplayRevision.current[activeChapterId] = screenplayRecord?.revision ?? 0;
     }
     hydratedVersion.current[tab] = recordVersion(currentRecord);
     setDirty((current) => ({ ...current, [tab]: false }));
@@ -843,15 +980,17 @@ export function WritingPage() {
   };
 
   const chapterSourceMutation = useMutation({
-    mutationFn: () =>
-      api.chapters.update(activeChapterId, {
-        source_text: chapterSource,
+    mutationFn: ({ chapterId, sourceText }: { chapterId: string; sourceText: string }) =>
+      api.chapters.update(chapterId, {
+        source_text: sourceText,
       }),
-    onSuccess: async () => {
+    onSuccess: async (_, { chapterId, sourceText }) => {
       await queryClient.invalidateQueries({
         queryKey: ["chapters", activeProjectId],
       });
-      setChapterSourceDirty(false);
+      if (activeChapterIdRef.current === chapterId && chapterSourceRef.current === sourceText) {
+        setChapterSourceDirty(false);
+      }
       toast.success("章节正文已保存");
     },
     onError: (error) => toast.error(formatError(error)),
@@ -944,8 +1083,9 @@ export function WritingPage() {
       });
       setVisualBibleDirty(false);
       toast.success(payload ? "视觉圣经已保存" : "已重置为自动推导");
-    } catch {
+    } catch (error) {
       // 失败提示由 mutation 的 onError 统一处理；保留本地编辑等待重试。
+      console.warn("视觉圣经保存失败：", error);
     }
   };
 
@@ -959,8 +1099,9 @@ export function WritingPage() {
       setVisualBible(null);
       setVisualBibleDirty(false);
       toast.success("已重置为自动推导");
-    } catch {
+    } catch (error) {
       // 失败提示由 mutation 处理；重置失败时恢复服务端值，避免界面与服务端状态不一致。
+      console.warn("视觉圣经重置失败：", error);
       setVisualBible(activeProject?.visual_bible ?? null);
       setVisualBibleDirty(false);
     }
@@ -977,9 +1118,9 @@ export function WritingPage() {
           actions={
             <>
               <ChapterSelector />
-              {screenplayQuery.data &&
-                (screenplayQuery.data.status === "confirmed" ||
-                  screenplayQuery.data.status === "ready") &&
+              {screenplayRecord &&
+                (screenplayRecord.status === "confirmed" ||
+                  screenplayRecord.status === "ready") &&
                 activeProjectId &&
                 activeChapterId &&
                 navigate && (
@@ -1000,6 +1141,7 @@ export function WritingPage() {
                     generateMutation.variables?.chapterId === activeChapterId &&
                     generateMutation.variables.contentType === tab)
                 }
+                disabled={saveMutation.isPending || chapterSourceMutation.isPending}
                 onClick={() => void generateCurrent()}
               >
                 {hasCurrentContent ? (
@@ -1038,12 +1180,15 @@ export function WritingPage() {
                       saveMutation.variables.contentType === tab)
                   }
                   disabled={
-                    saveMutation.isPending || stylePromptMutation.isPending
+                    saveMutation.isPending || stylePromptMutation.isPending ||
+                    chapterSourceMutation.isPending || screenplayRecord?.status === "generating"
                   }
                   onClick={() => void saveCurrent("confirmed")}
                 >
                   <CheckCircle className="h-4 w-4" />
-                  确认剧本
+                  {saveMutation.isPending && saveMutation.variables?.status === "confirmed"
+                    ? "复核并自动修正中…"
+                    : "确认剧本"}
                 </Button>
               ) : null}
             </>
@@ -1064,7 +1209,12 @@ export function WritingPage() {
           />
           {currentRecord ? (
             <div className="flex items-center gap-2">
-              <StatusBadge status={currentRecord.status} />
+              <StatusBadge status={
+                tab === "screenplay" && currentRecord.status === "confirmed" &&
+                (currentRecord.requires_source_review || dirty.screenplay || chapterSourceDirty)
+                  ? "待复核"
+                  : currentRecord.status
+              } />
               <span className="text-xs text-muted">
                 修订 R{currentRecord.revision}
               </span>
@@ -1072,10 +1222,64 @@ export function WritingPage() {
           ) : null}
         </div>
 
+        {chapterMissing && activeChapterId ? (
+          <div className="mb-5">
+            <EmptyState
+              title="章节不存在或已删除"
+              description="当前章节的内容读取返回 404（后端仅在章节缺失时抛 404，内容缺失会返回空记录）。请返回章节列表重新选择，或新建章节后再试。"
+              action={
+                <Button variant="primary" onClick={() => navigate("/project")}>
+                  返回项目选择章节
+                </Button>
+              }
+            />
+          </div>
+        ) : null}
+
         {stale ? (
           <div className="mb-5">
             <StaleNotice reason="小说正文已修改，当前文字结果基于旧来源。请核对后保留，或重新生成。" />
           </div>
+        ) : null}
+
+        {tab === "screenplay" && screenplayRecord?.error ? (
+          <div role="alert" className="mb-5 rounded-2xl border border-amber-300 p-4 text-sm">
+            <p className="font-semibold">剧本尚未通过复核</p>
+            <p className="mt-2 whitespace-pre-wrap">{screenplayRecord.error}</p>
+            <p className="mt-2 text-muted">已保留待处理版本。请按问题核对原文和剧本，修正后再次确认；若只是复核服务临时失败，可直接重试。</p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                busy={
+                  saveMutation.isPending &&
+                  saveMutation.variables?.status === "confirmed" &&
+                  !saveMutation.variables?.skipReview
+                }
+                disabled={saveMutation.isPending || chapterSourceMutation.isPending}
+                onClick={() => void saveCurrent("confirmed", false)}
+              >
+                重试复核并确认
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                busy={
+                  saveMutation.isPending &&
+                  saveMutation.variables?.status === "confirmed" &&
+                  Boolean(saveMutation.variables?.skipReview)
+                }
+                disabled={saveMutation.isPending || chapterSourceMutation.isPending}
+                onClick={() => void saveCurrent("confirmed", true)}
+              >
+                跳过复核强制确认
+              </Button>
+            </div>
+          </div>
+        ) : tab === "screenplay" && screenplayRecord?.requires_source_review ? (
+          <p className="mb-5 text-sm text-muted">
+            当前剧本需要复核。确认时会对照原文检查，自动修正发现的问题，通过后完成确认。
+          </p>
         ) : null}
 
         {serverUpdateAvailable[tab] ? (
@@ -1119,7 +1323,9 @@ export function WritingPage() {
                   size="sm"
                   busy={chapterSourceMutation.isPending}
                   disabled={!chapterSourceDirty}
-                  onClick={() => chapterSourceMutation.mutate()}
+                  onClick={() => chapterSourceMutation.mutate({
+                    chapterId: activeChapterId, sourceText: chapterSource,
+                  })}
                 >
                   <Save className="h-4 w-4" />
                   保存正文
@@ -1152,7 +1358,7 @@ export function WritingPage() {
                 ) : null}
                 {!analysisQuery.isLoading && !analysisQuery.error ? (
                   <Card className="p-5 sm:p-6">
-                    {!analysisQuery.data &&
+                    {!analysisRecord &&
                     Object.keys((analysis as Record<string, unknown>) || {})
                       .length === 0 ? (
                       <EmptyState
@@ -1191,9 +1397,9 @@ export function WritingPage() {
                         rows={28}
                       />
                     )}
-                    {analysisQuery.data?.error ? (
+                    {analysisRecord?.error ? (
                       <p className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3 text-xs leading-5 text-red-700 dark:border-red-500/25 dark:bg-red-500/10 dark:text-red-300">
-                        {analysisQuery.data.error}
+                        {analysisRecord.error}
                       </p>
                     ) : null}
                   </Card>

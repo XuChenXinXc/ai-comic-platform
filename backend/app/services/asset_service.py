@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import nullcontext
 from typing import Any
 
 from sqlalchemy import and_, delete, func, insert, or_, select, update
@@ -20,16 +21,23 @@ from app.models.tables import (
     shot,
 )
 from app.prompts import load_prompt
+from app.providers.text.parameters import text_task_params
 from app.schemas import AssetExtractionOutput, AssetPromptOutput
+from app.services.asset_matching import (
+    names_match,
+    normalize_label,
+    scene_bracket_equivalent,
+)
 from app.services.errors import bad_request, conflict, not_found
 from app.services.file_service import FileServiceError, file_service, project_media_url
 from app.services.job_service import JobService
 from app.services.prompt_service import compile_asset_prompt
-from app.services.prop_utils import is_critical_prop, normalize_prop_name
+from app.services.prop_utils import filter_critical_props
 from app.services.provider_service import ProviderService
 from app.services.signature_service import (
     SHOT_SIGNATURE_FIELDS,
     asset_signature,
+    screenplay_review_signature,
     shot_signature,
 )
 from app.services.utils import (
@@ -124,6 +132,17 @@ _SHOT_JSON_FIELDS = {
 }
 
 
+def _asset_screenplay_context(content: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **{key: value for key, value in content.items() if key != "scenes"},
+        "scenes": [
+            {key: value for key, value in scene.items()
+             if key not in {"objective", "emotion", "target_duration_sec"}}
+            for scene in content.get("scenes", [])
+        ],
+    }
+
+
 class AssetService:
     def __init__(
         self,
@@ -156,7 +175,7 @@ class AssetService:
 
     @staticmethod
     def _normalize_label(value: str) -> str:
-        return re.sub(r"[\W_]+", "", value.casefold())
+        return normalize_label(value)
 
     @classmethod
     def _binding_name_matches(
@@ -165,29 +184,12 @@ class AssetService:
         candidate_name: str,
         asset_type: str,
     ) -> bool:
-        """绑定阶段只接受确定性名称/别名匹配；物品兼容量词、归属前缀与“的”字漂移。"""
-        required = cls._normalize_label(required_name)
-        candidate = cls._normalize_label(candidate_name)
-        if not required or not candidate:
-            return False
-        if required == candidate:
-            return True
-        if asset_type == "prop":
-            req_clean = cls._normalize_label(normalize_prop_name(required_name))
-            cand_clean = cls._normalize_label(normalize_prop_name(candidate_name))
-            if req_clean and cand_clean and req_clean == cand_clean:
-                return True
-            req_no_de = req_clean.replace("的", "")
-            cand_no_de = cand_clean.replace("的", "")
-            if req_no_de and cand_no_de and req_no_de == cand_no_de:
-                return True
-            if "的" in required_name and "的" not in candidate_name:
-                if cls._normalize_label(required_name.split("的")[-1]) == cand_clean:
-                    return True
-            elif "的" in candidate_name and "的" not in required_name:
-                if cls._normalize_label(candidate_name.split("的")[-1]) == req_clean:
-                    return True
-        return False
+        """绑定口径的名称/别名匹配，与分镜绑定共用 `names_match`。
+
+        审计侧一旦比绑定侧宽松，就会出现「素材审计判定已覆盖、分镜保存却报未匹配
+        到素材」的割裂，因此这里不得再叠加子串包含、后缀或状态变体等模糊规则。
+        """
+        return names_match(required_name, candidate_name, asset_type)
 
     @classmethod
     def _variant_name_core(cls, value: str, asset_type: str | None = None) -> str:
@@ -196,6 +198,8 @@ class AssetService:
         # 注意：禁止随意按"的"切分，避免"张三的命灯"与"李四的命灯"误合并；
         # 角色素材严禁剥除颜色与修饰词，避免「红衣女子」与「黑衣女子」误合并
         if asset_type != "character":
+            # 常见建筑区域同义词归一：电梯厅、电梯轿厢、电梯归一为电梯
+            text = text.replace("电梯厅", "电梯").replace("电梯轿厢", "电梯")
             for token in sorted(_NAME_VARIANT_TOKENS, key=len, reverse=True):
                 text = text.replace(token, "")
         return cls._normalize_label(text)
@@ -211,6 +215,9 @@ class AssetService:
             return True
         if cls._normalize_label(left_text) == cls._normalize_label(right_text):
             return True
+        # 场景必须是同一视觉空间；后缀、归属和状态词不能证明空间等价。
+        if asset_type == "scene":
+            return scene_bracket_equivalent(left_text, right_text)
         # 「顾长渊的青玉命灯」与「青玉命灯」这类归属前缀（仅单侧包含归属前缀，另一侧为无归属纯本体）
         if "的" in left_text and "的" not in right_text:
             if left_text.split("的")[-1] == right_text:
@@ -777,8 +784,10 @@ class AssetService:
             raise bad_request("素材不属于当前项目")
         return self.merge(ids[0], ids[1:])
 
-    def _chapter(self, chapter_id: str) -> dict[str, Any]:
-        with self.database.engine.connect() as connection:
+    def _chapter(self, chapter_id: str, connection: Any = None) -> dict[str, Any]:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as connection:
             record = row_dict(
                 connection.execute(select(chapter).where(chapter.c.id == chapter_id)).first()
             )
@@ -786,10 +795,12 @@ class AssetService:
             raise not_found("章节")
         return record
 
-    def _existing_catalog(self, project_id: str) -> list[dict[str, Any]]:
+    def _existing_catalog(self, project_id: str, connection: Any = None) -> list[dict[str, Any]]:
         """全书已有素材摘要，供提取时去重：同一对象跨章节只保留一份素材。"""
         result: list[dict[str, Any]] = []
-        with self.database.engine.connect() as connection:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as connection:
             for row in connection.execute(
                 select(asset.c.asset_type, asset.c.name, asset.c.profile_json).where(
                     asset.c.project_id == project_id
@@ -829,9 +840,11 @@ class AssetService:
                 names.append(name)
         return names
 
-    def _screenplay_content(self, chapter_id: str) -> dict[str, Any] | None:
+    def _screenplay_content(self, chapter_id: str, connection: Any = None) -> dict[str, Any] | None:
         """读取本集已生成剧本的完整结构，供素材提取作为权威事实依据。"""
-        with self.database.engine.connect() as connection:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as connection:
             raw = connection.execute(
                 select(screenplay.c.content_json).where(
                     screenplay.c.chapter_id == chapter_id
@@ -844,13 +857,16 @@ class AssetService:
             return content
         return None
 
-    def _confirmed_screenplay(self, chapter_id: str) -> dict[str, Any]:
-        with self.database.engine.connect() as connection:
+    def _confirmed_screenplay(self, chapter_id: str, connection: Any = None) -> dict[str, Any]:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as connection:
             record = row_dict(
                 connection.execute(
                     select(screenplay).where(screenplay.c.chapter_id == chapter_id)
                 ).first()
             )
+            current_chapter = self._chapter(chapter_id, connection)
         if record is None or not record.get("own_signature"):
             raise conflict("请先生成并确认剧本，再提取素材")
         if record.get("status") != "confirmed":
@@ -858,9 +874,12 @@ class AssetService:
         content = json_loads(record.get("content_json"), {})
         if not isinstance(content, dict) or not isinstance(content.get("scenes"), list):
             raise conflict("当前确认剧本结构无效，请重新生成或修正后再确认")
-        current_chapter = self._chapter(chapter_id)
-        # 原文覆盖校验只报告不阻断：存量剧本的 source_refs 可能为空，
-        # 硬校验会让这些项目永远无法提取素材。
+        if record.get("source_signature") != current_chapter["source_signature"]:
+            raise conflict("原文已变化，确认剧本已过期，请核对并重新确认剧本后再提取")
+        if record.get("source_review_signature") != screenplay_review_signature(
+            current_chapter["source_signature"], record["own_signature"],
+        ):
+            raise conflict("当前剧本尚未完成原著剧情复核，请在剧本页重新确认后再提取")
         coverage_warnings = validate_screenplay_source_coverage(
             content,
             current_chapter["source_text"],
@@ -906,11 +925,13 @@ class AssetService:
                 name = str(item.get("speaker") or "").strip()
                 if name and name.casefold() not in _NON_CHARACTER_SPEAKERS:
                     requirements["character"].setdefault(name, set()).add(source_ref)
-            # 剧本与素材统一标准：仅真正的剧情关键道具登记为素材需求，
-            # 日常普通器具、家具软装、包装、建筑固定陈设等非关键道具自动忽略，避免阻断分镜提取。
-            for value in scene.get("props") or []:
+            # 确认剧本显式列出的道具即制作需求，但只核对真正承担线索/信物/跨镜
+            # 连贯性的核心道具；日常杂物与场景固定陈设（门锁、锅铲、碗筷、聊天界面、
+            # 纸袋等）不单独建卡，由动作描写与场景图承载，否则素材提取（明令不为
+            # 杂物建卡）与审计（要求 props 有对应素材）会互相冲突而阻断流程。
+            for value in filter_critical_props(scene.get("props") or []):
                 name = str(value or "").strip()
-                if name and is_critical_prop(name):
+                if name:
                     requirements["prop"].setdefault(name, set()).add(source_ref)
         return requirements
 
@@ -920,24 +941,33 @@ class AssetService:
         *,
         asset_types: set[str] | None = None,
         require_confirmed: bool = True,
+        scene_no: int | None = None,
+        connection: Any = None,
     ) -> dict[str, Any]:
         screenplay_record = (
-            self._confirmed_screenplay(chapter_id)
+            self._confirmed_screenplay(chapter_id, connection)
             if require_confirmed
             else None
         )
         content = (
             screenplay_record["content"]
             if screenplay_record is not None
-            else self._screenplay_content(chapter_id)
+            else self._screenplay_content(chapter_id, connection)
         )
         if content is None:
             raise conflict("当前章节还没有可用剧本")
-        current_chapter = self._chapter(chapter_id)
+        if scene_no is not None:
+            scenes = [s for s in content.get("scenes", []) if s.get("scene_no") == scene_no]
+            if not scenes:
+                raise not_found("剧本场次")
+            content = {**content, "scenes": scenes}
+        current_chapter = self._chapter(chapter_id, connection)
         requirements = self._screenplay_asset_requirements(content)
         selected = asset_types or set(_EXTRACTION_KEYS)
-        with self.database.engine.connect() as connection:
-            rows = connection.execute(
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as active_connection:
+            rows = active_connection.execute(
                 select(
                     asset.c.id,
                     asset.c.asset_type,
@@ -1053,7 +1083,10 @@ class AssetService:
                         break
 
         warnings = list(visual_space_conflicts)
-        family_issues = self.audit_scene_families(current_chapter["project_id"])
+        family_issues = self.audit_scene_families(
+            current_chapter["project_id"], scene_ids=set(bindings["scene"].values()),
+            connection=connection,
+        )
 
         return {
             "complete": not missing_assets and not ambiguous and not family_issues,
@@ -1068,27 +1101,36 @@ class AssetService:
             ),
         }
 
-    def audit_scene_families(self, project_id: str) -> list[str]:
+    def audit_scene_families(
+        self, project_id: str, *, scene_ids: set[str] | None = None, connection: Any = None,
+    ) -> list[str]:
         """确保每个已声明的场景族在项目素材库中恰好有一个锚点。"""
-        with self.database.engine.connect() as connection:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.connect()
+        ) as connection:
             rows = connection.execute(
-                select(asset.c.name, asset.c.profile_json).where(
+                select(asset.c.id, asset.c.name, asset.c.profile_json).where(
                     asset.c.project_id == project_id,
                     asset.c.asset_type == "scene",
                 )
             ).all()
         families: dict[str, dict[str, Any]] = {}
+        selected_families: set[str] = set()
         for row in rows:
             profile = json_loads(row.profile_json, {})
             family = str(profile.get("scene_family") or "").strip()
             if not family:
                 continue
+            if scene_ids is None or row.id in scene_ids:
+                selected_families.add(family)
             current = families.setdefault(family, {"members": [], "anchors": []})
             current["members"].append(row.name)
             if bool(profile.get("family_anchor")):
                 current["anchors"].append(row.name)
         issues: list[str] = []
         for family, current in sorted(families.items()):
+            if family not in selected_families:
+                continue
             anchors = current["anchors"]
             if len(anchors) != 1:
                 issues.append(
@@ -1298,6 +1340,8 @@ class AssetService:
         expected_screenplay_signature = str(
             input_data.get("expected_screenplay_signature") or ""
         )
+        if job.get("id") and not expected_screenplay_signature:
+            raise conflict("旧素材提取任务缺少确认剧本版本，请重新确认剧本并重新提取")
         screenplay_data = self._screenplay_content(chapter_id)
         if expected_screenplay_signature:
             current_screenplay = self._confirmed_screenplay(chapter_id)
@@ -1341,21 +1385,21 @@ class AssetService:
                 "提取规则：\n"
                 "1. 提取的角色必须覆盖核心角色清单，名称严格与清单一致；\n"
                 "2. 提取的场景必须覆盖核心场景地点，名称优先与清单一致；\n"
-                "3. 提取的道具必须仅限核心关键道具，严禁提取日常普通生活用品或场景陈设。"
+                "3. 提取具有视觉一致性意义、反复出场或承载关键动作/信物功能的道具"
+                "（若清单有列出则优先提取，小说中明确的重要信物也应提取）。"
             )
         if screenplay_data:
             # 剧本是漫剧影视化改编的最终定稿事实：素材提取必须优先覆盖剧本中实际出场的角色与场景
             user_prompt += (
                 "\n\n【本集剧本事实（权威依据，提取的角色与场景必须覆盖剧本实际出场对象）】：\n"
-                f"{json_dumps(screenplay_data)}\n"
+                f"{json_dumps(_asset_screenplay_context(screenplay_data))}\n"
                 "提取规则：\n"
                 "1. 剧本中登场的所有角色必须全部提取（包括角色名、身份、服装特征）；\n"
                 "2. 场景素材名称必须与剧本场次名严格一致（或将剧本场次名列入 aliases）；\n"
                 "3. 原文正文仅作为视觉细节与外貌描写的补充参考，"
                 "不得提取剧本中已删减的无关角色或地点；\n"
-                "4. 物品素材（props）：严格只为剧本各场次 props 中列出的关键道具提取素材，"
-                "严禁提取任何日常用品、餐具、包装袋、手机或场景固定陈设；"
-                "若剧本 props 为空，则 props 输出空数组 []。"
+                "4. 物品素材（props）：提取剧本各场次出场或正文中涉及的具有视觉一致性、"
+                "跨镜头动作交互、破冰信物或设计方案等核心物品。"
             )
         else:
             screenplay_scene_names = self._screenplay_scene_names(chapter_id)
@@ -1371,15 +1415,22 @@ class AssetService:
                 )
 
         async def _generate(prompt: str) -> dict[str, Any]:
+            gen_params = text_task_params(
+                AssetExtractionOutput, config["params"], input_data.get("params", {}),
+            )
             output = await provider.generate_json(
                 system_prompt=load_prompt("asset_extract"),
                 user_prompt=prompt,
                 schema=AssetExtractionOutput,
-                params={**config["params"], **input_data.get("params", {})},
+                params=gen_params,
             )
             return output.model_dump(mode="json")
 
-        def _save(payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+        def _save(payload: dict[str, Any], connection: Any) -> tuple[list[str], list[str]]:
+            if expected_screenplay_signature:
+                latest = self._confirmed_screenplay(chapter_id, connection)
+                if latest["own_signature"] != expected_screenplay_signature:
+                    raise conflict("剧本在素材生成期间发生变化，已中止保存；请重新提取素材")
             saved: list[str] = []
             warns: list[str] = []
             story_context = (
@@ -1392,7 +1443,9 @@ class AssetService:
                     extracted = dict(extracted)
                     aliases = extracted.get("aliases", [])
                     alias_list = aliases if isinstance(aliases, list) else []
-                    if not self._matches_screenplay_requirement(
+                    # 角色和场景必须严格匹配剧本登场清单，防止无关角色和场景混入；
+                    # 物品（prop）若模型从小说情境中识别出关键信物，即使剧本场次漏填也允许保留。
+                    if asset_type != "prop" and not self._matches_screenplay_requirement(
                         screenplay_data,
                         asset_type,
                         str(extracted.get("name") or ""),
@@ -1430,38 +1483,68 @@ class AssetService:
                             asset_type,
                             extracted,
                             warnings=warns,
+                            connection=connection,
                         )
                     )
             return saved, warns
 
+        def _apply(
+            payloads: list[dict[str, Any]], *, allow_missing: bool,
+        ) -> tuple[list[str], list[str], dict[str, Any] | None, list[dict[str, Any]]]:
+            saved_ids: list[str] = []
+            warnings: list[str] = []
+            audit = None
+            with self.database.engine.connect() as connection:
+                trans = connection.begin()
+                try:
+                    for candidate in payloads:
+                        ids, notes = _save(candidate, connection)
+                        saved_ids.extend(ids)
+                        warnings.extend(notes)
+                    if expected_screenplay_signature:
+                        audit = self.audit_screenplay_assets(
+                            chapter_id, asset_types=selected_types, connection=connection,
+                        )
+                        if audit["ambiguous"] or audit["family_issues"]:
+                            raise bad_request("素材覆盖审计失败：" + "；".join(
+                                [*audit["ambiguous"], *audit["family_issues"]]
+                            ))
+                        if audit["missing_assets"]:
+                            if not allow_missing:
+                                names = "、".join(x["suggested_name"] for x in audit["missing_assets"])
+                                raise bad_request(f"素材覆盖审计失败：自动补建后仍缺少 {names}")
+                            catalog = self._existing_catalog(current_project["id"], connection)
+                            # 缺项时先撤销候选，再在事务外请求补建；不长时间持有写锁。
+                            trans.rollback()
+                            return [], warnings, audit, catalog
+                        warnings.extend(audit["warnings"])
+                    if require_nonempty and not saved_ids:
+                        raise RuntimeError("首次素材提取未返回任何素材，请检查正文或模型输出")
+                    trans.commit()
+                except Exception:
+                    trans.rollback()
+                    raise
+            return list(dict.fromkeys(saved_ids)), warnings, audit, []
+
         payload = await _generate(user_prompt)
-        if expected_screenplay_signature:
-            latest_screenplay = self._confirmed_screenplay(chapter_id)
-            if latest_screenplay["own_signature"] != expected_screenplay_signature:
-                raise conflict(
-                    "剧本在素材生成期间发生变化，已中止保存；请重新提取素材"
-                )
-            # 审计门禁前置：写库前只拦截「歧义匹配」（同一名称命中多个素材，
-            # 无法确定绑定对象），避免任务失败却留下半提交素材。
-            # 视觉空间冲突已降级为提示，不再参与这里的阻断。
-            pre_audit = self.audit_screenplay_assets(
-                chapter_id,
-                asset_types=selected_types,
-            )
-            if pre_audit["ambiguous"]:
-                detail = "；".join(pre_audit["ambiguous"])
-                raise bad_request(f"素材覆盖审计失败：{detail}")
-        saved_ids, warnings = _save(payload)
-        # 首次提取却未返回任何素材：判为异常，追加强化措辞重试，
-        # 仍为空则抛出异常交由 runner 标记失败。
-        if require_nonempty and not saved_ids:
+        if require_nonempty:
             for _ in range(_EXTRACT_EMPTY_RETRIES):
-                payload = await _generate(user_prompt + _EXTRACT_EMPTY_RETRY_PROMPT)
-                saved_ids, warnings = _save(payload)
-                if saved_ids:
+                if any(payload[_EXTRACTION_KEYS[k]] for k in selected_types):
                     break
-            if not saved_ids:
+                payload = await _generate(user_prompt + _EXTRACT_EMPTY_RETRY_PROMPT)
+            if not any(payload[_EXTRACTION_KEYS[k]] for k in selected_types):
                 raise RuntimeError("首次素材提取未返回任何素材，请检查正文或模型输出")
+        saved_ids, warnings, audit, staged_catalog = _apply([payload], allow_missing=True)
+        if audit is not None and audit["missing_assets"]:
+            prepared = await self._generate_missing_payload(
+                chapter_id, audit["missing_assets"], provider_id=job.get("provider_id"),
+                expected_screenplay_signature=expected_screenplay_signature,
+                existing_catalog=staged_catalog,
+            )
+            saved_ids, warnings, audit, _ = _apply(
+                [payload, prepared["payload"]], allow_missing=False,
+            )
+            warnings.extend(prepared["warnings"])
         with self.database.engine.connect() as connection:
             for character in self._missing_key_characters(
                 connection,
@@ -1469,41 +1552,6 @@ class AssetService:
                 project_id=current_project["id"],
             ):
                 warnings.append(f"核心角色「{character}」尚未在素材库中")
-        audit: dict[str, Any] | None = None
-        if expected_screenplay_signature:
-            audit = self.audit_screenplay_assets(
-                chapter_id,
-                asset_types=selected_types,
-            )
-            if audit["missing_assets"]:
-                completed = await self.complete_missing(
-                    chapter_id,
-                    audit["missing_assets"],
-                    provider_id=job.get("provider_id"),
-                )
-                saved_ids.extend(completed["asset_ids"])
-                warnings.extend(completed["warnings"])
-                audit = self.audit_screenplay_assets(
-                    chapter_id,
-                    asset_types=selected_types,
-                )
-            if not audit["complete"]:
-                missing = "、".join(
-                    f"{item['asset_type']}「{item['suggested_name']}」"
-                    for item in audit["missing_assets"]
-                )
-                detail = "；".join(
-                    [
-                        *(audit["ambiguous"] or []),
-                        *(audit["family_issues"] or []),
-                        *([f"缺少 {missing}"] if missing else []),
-                    ]
-                )
-                raise bad_request(
-                    f"素材覆盖审计失败：{detail}。"
-                    "以上「缺少」项即自动补建后仍未通过审计的素材。"
-                )
-            warnings.extend(audit["warnings"])
         saved_ids = list(dict.fromkeys(saved_ids))
         return {
             "asset_ids": saved_ids,
@@ -1522,24 +1570,69 @@ class AssetService:
         missing_assets: list[dict[str, Any]],
         *,
         provider_id: str | None = None,
+        expected_screenplay_signature: str = "",
     ) -> dict[str, Any]:
-        """根据缺失素材清单调用 asset_complete 提示词补全素材并入库。"""
         if not missing_assets:
             return {"asset_ids": [], "count": 0, "warnings": []}
+        prepared = await self._generate_missing_payload(
+            chapter_id, missing_assets, provider_id=provider_id,
+            expected_screenplay_signature=expected_screenplay_signature,
+        )
+        current_project = self._project(self._chapter(chapter_id)["project_id"])
+        warnings = prepared["warnings"]
+        saved_ids = []
+        scene_ids: set[str] = set()
+        with self.database.engine.begin() as connection:
+            if expected_screenplay_signature:
+                latest = self._confirmed_screenplay(chapter_id, connection)
+                if latest["own_signature"] != expected_screenplay_signature:
+                    raise conflict("剧本在补素材期间发生变化，已中止保存")
+            for asset_type, key in _EXTRACTION_KEYS.items():
+                for extracted in prepared["payload"][key]:
+                    saved_id = self._upsert_extracted(
+                        current_project, asset_type, extracted,
+                        warnings=warnings, connection=connection,
+                    )
+                    saved_ids.append(saved_id)
+                    if asset_type == "scene":
+                        scene_ids.add(saved_id)
+            family_issues = self.audit_scene_families(
+                current_project["id"], scene_ids=scene_ids, connection=connection,
+            )
+            if family_issues:
+                raise bad_request("补素材场景族校验失败：" + "；".join(family_issues))
+        return {"asset_ids": saved_ids, "count": len(saved_ids), "warnings": warnings}
+
+    async def _generate_missing_payload(
+        self,
+        chapter_id: str,
+        missing_assets: list[dict[str, Any]],
+        *,
+        provider_id: str | None = None,
+        expected_screenplay_signature: str = "",
+        existing_catalog: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """只生成并校验补建候选，不写库，供完整提取事务统一提交。"""
+        if expected_screenplay_signature:
+            current_screenplay = self._confirmed_screenplay(chapter_id)
+            if current_screenplay["own_signature"] != expected_screenplay_signature:
+                raise conflict("剧本在补素材前发生变化，请重新提取")
         current_chapter = self._chapter(chapter_id)
         current_project = self._project(current_chapter["project_id"])
         provider, config = self.providers.resolve(
             kind="text",
             provider_id=provider_id or current_project["default_text_provider_id"],
         )
-        existing_catalog = self._existing_catalog(current_project["id"])
+        if existing_catalog is None:
+            existing_catalog = self._existing_catalog(current_project["id"])
         screenplay_data = self._screenplay_content(chapter_id)
         user_prompt = (
             f"项目统一画风：{current_project.get('style_prompt') or ''}\n"
             f"{visual_bible_brief(current_project)}"
             f"{_ASSET_FACT_ONLY_CONSTRAINT}\n"
             f"本章正文：\n{current_chapter['source_text']}\n\n"
-            f"本集确认剧本事实：\n{json_dumps(screenplay_data or {})}\n\n"
+            "本集确认剧本事实：\n"
+            f"{json_dumps(_asset_screenplay_context(screenplay_data or {}))}\n\n"
             f"缺失素材清单：\n{json_dumps(missing_assets)}\n\n"
             f"已有素材目录（已存在，请勿重复提取）：\n{json_dumps(existing_catalog)}"
         )
@@ -1547,10 +1640,17 @@ class AssetService:
             system_prompt=load_prompt("asset_complete"),
             user_prompt=user_prompt,
             schema=AssetExtractionOutput,
-            params={**config["params"]},
+            params=text_task_params(
+                AssetExtractionOutput,
+                config["params"],
+            ),
         )
         payload = output.model_dump(mode="json")
-        saved_ids: list[str] = []
+        if expected_screenplay_signature:
+            latest = self._confirmed_screenplay(chapter_id)
+            if latest["own_signature"] != expected_screenplay_signature:
+                raise conflict("剧本在补素材期间发生变化，已中止保存；请重新提取")
+        prepared: dict[str, list[dict[str, Any]]] = {key: [] for key in _EXTRACTION_KEYS.values()}
         warns: list[str] = []
         missing_by_type: dict[str, list[dict[str, Any]]] = {}
         for item in missing_assets:
@@ -1561,30 +1661,16 @@ class AssetService:
             expected_items = missing_by_type.get(asset_type, [])
             for extracted in payload[key]:
                 extracted = dict(extracted)
-                extracted_name = str(extracted.get("name") or "").strip()
-                # 补全对齐：单项缺失且单项提取时严格校准为建议名称，
-                # 避免模型命名微小漂移导致分镜重新提取仍报缺失。
-                if (
-                    len(expected_items) == 1
-                    and len(payload[key]) == 1
-                    and extracted_name != expected_items[0]["suggested_name"]
-                ):
-                    target_name = expected_items[0]["suggested_name"]
-                    aliases = extracted.setdefault("aliases", [])
-                    if extracted_name and extracted_name not in aliases:
-                        aliases.append(extracted_name)
-                    extracted["name"] = target_name
-                aliases = extracted.get("aliases", [])
-                alias_list = aliases if isinstance(aliases, list) else []
                 if not any(
-                    self._binding_name_matches(
-                        str(item["suggested_name"]),
-                        label,
-                        asset_type,
-                    )
+                    normalize_label(str(item["suggested_name"]))
+                    == normalize_label(str(extracted.get("name") or ""))
                     for item in expected_items
-                    for label in [str(extracted.get("name") or ""), *alias_list]
                 ):
+                    if expected_items:
+                        raise bad_request(
+                            f"补素材返回的{asset_type}名称「{extracted.get('name') or ''}」"
+                            "与缺失清单不一致，已拒绝保存；不能通过强制改名替换对象"
+                        )
                     warns.append(
                         f"补素材模型返回了清单外的{asset_type}素材"
                         f"「{extracted.get('name') or ''}」，已忽略"
@@ -1618,15 +1704,8 @@ class AssetService:
                         ]
                     )
                 )
-                saved_ids.append(
-                    self._upsert_extracted(
-                        current_project,
-                        asset_type,
-                        extracted,
-                        warnings=warns,
-                    )
-                )
-        return {"asset_ids": saved_ids, "count": len(saved_ids), "warnings": warns}
+                prepared[key].append(extracted)
+        return {"payload": prepared, "warnings": warns}
 
     def _upsert_extracted(
         self,
@@ -1635,6 +1714,7 @@ class AssetService:
         extracted: dict[str, Any],
         *,
         warnings: list[str] | None = None,
+        connection: Any = None,
     ) -> str:
         name = extracted["name"].strip()
         profile = dict(extracted)
@@ -1651,7 +1731,9 @@ class AssetService:
         ]
         composition = str(profile.pop("composition", "")).strip()
         now = utc_now()
-        with self.database.engine.begin() as connection:
+        with (
+            nullcontext(connection) if connection is not None else self.database.engine.begin()
+        ) as connection:
             matched, match_warning = self._find_matching_asset(
                 connection,
                 project_id=current_project["id"],
@@ -1666,7 +1748,34 @@ class AssetService:
                 # 同名素材字段级合并：保留现有非空字段（用户手动编辑/已审阅内容），
                 # 新提取结果只填充空缺字段，不再整体覆盖。
                 existing_profile = json_loads(existing["profile_json"], {})
+                incoming_aliases = [
+                    str(alias).strip()
+                    for alias in (profile.get("aliases") or [])
+                    if str(alias).strip()
+                ]
+                # 把本次补建/提取上报的名称登记为别名，保证该名称下一轮一定可解析（幂等，防死循环）
+                if name and name != existing["name"]:
+                    incoming_aliases.append(name)
                 merged_profile = self._merge_profile(existing_profile, profile)
+                canonical_label = normalize_label(existing["name"])
+                seen_alias_labels: set[str] = set()
+                cleaned_aliases: list[str] = []
+                for alias in [
+                    *(existing_profile.get("aliases") or []),
+                    *incoming_aliases,
+                ]:
+                    text = str(alias or "").strip()
+                    label = normalize_label(text)
+                    if (
+                        not text
+                        or not label
+                        or label == canonical_label
+                        or label in seen_alias_labels
+                    ):
+                        continue
+                    seen_alias_labels.add(label)
+                    cleaned_aliases.append(text)
+                merged_profile["aliases"] = cleaned_aliases
                 saved_prompt = existing["prompt"] or prompt
                 saved_negative_prompt = existing["negative_prompt"] or negative_prompt
                 existing_consistency = json_loads(existing["consistency_json"], [])
@@ -1783,7 +1892,11 @@ class AssetService:
                 f"素材资料：{json_dumps(current['profile'])}"
             ),
             schema=AssetPromptOutput,
-            params={**config["params"], **input_data.get("params", {})},
+            params=text_task_params(
+                AssetPromptOutput,
+                config["params"],
+                input_data.get("params", {}),
+            ),
         )
         generated = output.model_dump(mode="json")
         updated = self.update(

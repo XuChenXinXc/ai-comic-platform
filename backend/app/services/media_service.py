@@ -43,6 +43,7 @@ from app.models.tables import (
 )
 from app.prompts import load_prompt
 from app.providers.base import ProviderError
+from app.providers.text.parameters import text_task_params
 from app.schemas import KeyframeQaOutput, ProviderPollResult
 from app.services.constants import MAX_IMAGE_SIZE, MAX_VIDEO_SIZE
 from app.services.director_plan import (
@@ -767,7 +768,14 @@ class MediaService:
                     .values(
                         status="partial_failed",
                         error=f"动态媒体任务 {job_id} 失败：{message}",
-                        revision=workflow_run.c.revision + 1,
+                        # revision 只在状态发生实质变化时 +1：partial_failed 重复
+                        # 写入同一状态时不再重复 bump，避免无意义的 revision 膨胀。
+                        revision=workflow_run.c.revision
+                        + (
+                            1
+                            if str(run.get("status") or "") != "partial_failed"
+                            else 0
+                        ),
                         updated_at=now,
                     )
                 )
@@ -4350,7 +4358,11 @@ class MediaService:
             user_prompt=user_prompt,
             images=[keyframe_path, *character_refs],
             schema=KeyframeQaOutput,
-            params={**config["params"], **(input_data.get("params") or {})},
+            params=text_task_params(
+                KeyframeQaOutput,
+                config["params"],
+                input_data.get("params") or {},
+            ),
         )
         qa = {
             "passed": bool(output.passed),

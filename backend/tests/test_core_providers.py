@@ -852,7 +852,8 @@ def test_openai_compatible_plain_text_schema_keeps_prompts_plain_and_parses_sent
                 {"role": "system", "content": "完整系统提示词"},
                 {"role": "user", "content": "完整用户提示词\n\n小说正文"},
             ],
-            "reasoning_effort": "high",
+            "reasoning_effort": "medium",
+            "max_tokens": 8192,
         }
     ]
 
@@ -922,6 +923,52 @@ def test_openai_compatible_empty_content_fails_after_retries_with_reason(
                 {},
             )
         )
+
+
+def test_openai_compatible_empty_length_grows_budget_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空内容 + finish_reason=length 时扩容 max_tokens 后重试。
+
+    回归 DeepSeek 剧本复核缺陷：推理模型思维链与正文共享单次输出预算，
+    思维链吃满 8192 后正文为空；原实现只去掉 response_format 而不扩容，
+    多次重试预算不变，必然失败。
+    """
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-real",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://example.invalid/v1",
+            model="test-model",
+            max_retries=2,
+        )
+    )
+    seen_max_tokens: list[int] = []
+
+    async def fake_request(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen_max_tokens.append(int(kwargs["json"]["max_tokens"]))
+        if len(seen_max_tokens) == 1:
+            return {
+                "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+            }
+        return {
+            "choices": [
+                {"message": {"content": '{"ok": true}'}, "finish_reason": "stop"},
+            ],
+        }
+
+    monkeypatch.setattr(provider, "_request_json", fake_request)
+    result = asyncio.run(
+        provider._complete(
+            [{"role": "user", "content": "测试"}],
+            object,
+            {},
+        )
+    )
+
+    assert result == '{"ok": true}'
+    assert seen_max_tokens == [8192, 16384]
 
 
 def test_http_image_with_custom_paths_maps_async_submission_and_poll(

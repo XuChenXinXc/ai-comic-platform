@@ -112,7 +112,12 @@ export function AssetsPage() {
   }, [activeProjectId, type]);
 
   const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["assets", activeProjectId] });
+    queryClient.invalidateQueries({
+      predicate: (query) =>
+        Array.isArray(query.queryKey) &&
+        query.queryKey[0] === "assets" &&
+        query.queryKey[1] === activeProjectId,
+    });
 
   const taskMutation = useMutation({
     mutationFn: async ({

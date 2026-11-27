@@ -327,6 +327,67 @@ def get_provider_allow_private_hosts_setting(
     return {"enabled": False, "source": "default"}
 
 
+# 显式白名单：允许连接本地/内网 Provider 的主机名清单。
+# 与全局开关构成二次确认：开关开启 + 目标主机在清单内才真正放行；
+# 清单为空时沿用旧语义（开关直接放行），避免存量本地 Provider 升级即断。
+PROVIDER_PRIVATE_ALLOWLIST_SETTING = "provider_private_allowlist"
+
+
+def _normalize_allowlist_hosts(value: Any) -> frozenset[str]:
+    return frozenset(
+        item.strip().lower()
+        for item in str(value or "").split(",")
+        if item.strip()
+    )
+
+
+def get_provider_private_allowlist(database: Database) -> frozenset[str] | None:
+    """读取白名单；未设置或读取失败时返回 None（回退环境变量）。
+
+    返回空 frozenset 表示已显式清空（不放行任何私网目标）；
+    返回 None 表示未配置，沿用 settings 环境变量。
+    """
+    try:
+        with database.engine.connect() as connection:
+            stored = connection.scalar(
+                select(platform_setting.c.value).where(
+                    platform_setting.c.key == PROVIDER_PRIVATE_ALLOWLIST_SETTING
+                )
+            )
+    except SQLAlchemyError:
+        return None
+    if stored is None:
+        return None
+    return _normalize_allowlist_hosts(stored)
+
+
+def set_provider_private_allowlist(database: Database, hosts: Any) -> list[str]:
+    """写入白名单（逗号分隔或列表）；返回规范化后的主机列表。"""
+    if isinstance(hosts, str):
+        normalized = sorted(_normalize_allowlist_hosts(hosts))
+    else:
+        normalized = sorted(
+            {str(item).strip().lower() for item in (hosts or []) if str(item).strip()}
+        )
+    value = ",".join(normalized)
+    now = utc_now()
+    statement = sqlite_insert(platform_setting).values(
+        key=PROVIDER_PRIVATE_ALLOWLIST_SETTING,
+        value=value,
+        updated_at=now,
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[platform_setting.c.key],
+        set_={"value": value, "updated_at": now},
+    )
+    try:
+        with database.engine.begin() as connection:
+            connection.execute(statement)
+    except SQLAlchemyError as exc:
+        raise ServiceError(500, "保存本地 Provider 白名单失败，请重试") from exc
+    return normalized
+
+
 def get_camera_policy(database: Database) -> str:
     """读取平台运镜策略；未配置或非法值一律回落「克制」。"""
     from app.services.camera_library import DEFAULT_CAMERA_POLICY, normalize_policy

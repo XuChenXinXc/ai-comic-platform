@@ -19,10 +19,12 @@ from app.services.setting_service import (
     get_default_style_prompt,
     get_imgbb_api_key_override,
     get_provider_allow_private_hosts_setting,
+    get_provider_private_allowlist,
     set_camera_policy,
     set_default_style_prompt,
     set_imgbb_api_key,
     set_provider_allow_private_hosts,
+    set_provider_private_allowlist,
 )
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -37,6 +39,15 @@ class ProviderAllowPrivateHostsSetting(BaseModel):
 
 class ProviderAllowPrivateHostsUpdate(BaseModel):
     enabled: bool
+
+
+class ProviderPrivateAllowlistSetting(BaseModel):
+    hosts: list[str]
+    source: str
+
+
+class ProviderPrivateAllowlistUpdate(BaseModel):
+    hosts: list[str] | str
 
 
 @router.get("/project-storage", response_model=ProjectStorageSetting)
@@ -142,4 +153,39 @@ def save_provider_allow_private_hosts(
     """
     set_provider_allow_private_hosts(service.database, body.enabled)
     return get_provider_allow_private_hosts_setting(service.database, service.settings)
+
+
+@router.get(
+    "/provider-private-allowlist",
+    response_model=ProviderPrivateAllowlistSetting,
+)
+def read_provider_private_allowlist(
+    service: SettingService = Depends(get_setting_service),
+) -> dict:
+    """读取显式白名单及其来源（database/environment/default）。
+
+    二次确认语义：全局开关开启后，仅清单内主机真正放行私网目标。
+    """
+    from app.config import get_settings as _get_settings
+
+    stored = get_provider_private_allowlist(service.database)
+    if stored is not None:
+        return {"hosts": sorted(stored), "source": "database"}
+    env_hosts = sorted((service.settings or _get_settings()).provider_private_allowlist_hosts)
+    if env_hosts:
+        return {"hosts": env_hosts, "source": "environment"}
+    return {"hosts": [], "source": "default"}
+
+
+@router.post(
+    "/provider-private-allowlist",
+    response_model=ProviderPrivateAllowlistSetting,
+)
+def save_provider_private_allowlist(
+    body: ProviderPrivateAllowlistUpdate,
+    service: SettingService = Depends(get_setting_service),
+) -> dict:
+    """保存显式白名单；空列表表示清空（不放行任何私网目标）。"""
+    hosts = set_provider_private_allowlist(service.database, body.hosts)
+    return {"hosts": hosts, "source": "database"}
 

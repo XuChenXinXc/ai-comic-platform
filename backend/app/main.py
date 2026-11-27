@@ -222,7 +222,7 @@ app.add_middleware(
 
 @app.exception_handler(ServiceError)
 async def handle_service_error(_: Request, exc: ServiceError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return JSONResponse(status_code=exc.status_code, content={**exc.data, "detail": exc.detail})
 
 
 @app.get("/api/health", tags=["system"])

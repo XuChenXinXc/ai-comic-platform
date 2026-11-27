@@ -77,7 +77,9 @@ export function ShotMediaCard({
   const keyframesQuery = useQuery({
     queryKey: queryKeys.keyframes(shot.id),
     queryFn: () => api.shots.keyframes.list(shot.id),
-    enabled: kind === "video",
+    // P1-7：关键帧查询常开（keyframe 卡与 video 卡共享同一 queryKey，
+    // TanStack 按键去重只发一次请求），禁用态以 isLoading 区分“未知/确无”。
+    enabled: true,
   });
 
   useEffect(() => {
@@ -245,7 +247,11 @@ export function ShotMediaCard({
   ) || shot.current_keyframe;
   const promptMissing =
     !prompt.trim();
-  const videoMissingKeyframe = kind === "video" && !currentKeyframe;
+  // P1-7：关键帧加载中 = 状态未知（不禁用追加校验提示，允许查看/重试）；
+  // 加载完成且无当前关键帧 = 确无，视频卡禁用生成并提示前往生成关键帧。
+  const keyframesUnknown = kind === "video" && keyframesQuery.isLoading;
+  const videoMissingKeyframe =
+    kind === "video" && !keyframesUnknown && !currentKeyframe;
 
   return (
     <Card id={anchorId} className="overflow-hidden shadow-none">
@@ -382,7 +388,7 @@ export function ShotMediaCard({
           {assetBindingNotice ? (
             <StaleNotice compact reason={assetBindingNotice} />
           ) : null}
-          {videoMissingKeyframe && !keyframesQuery.isLoading ? (
+          {videoMissingKeyframe ? (
             <div>
               <StaleNotice
                 compact
@@ -396,6 +402,9 @@ export function ShotMediaCard({
                 前往生成关键帧
               </Button>
             </div>
+          ) : null}
+          {keyframesUnknown ? (
+            <StaleNotice compact reason="正在确认关键帧状态，稍候可生成视频…" />
           ) : null}
         </div>
 

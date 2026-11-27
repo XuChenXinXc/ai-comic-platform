@@ -11,6 +11,12 @@ import type {
   ScreenplayContent,
 } from "../types/api";
 import { WritingPage } from "./WritingPage";
+import {
+  compactVisualBible,
+  isChapterMissing,
+  nullable,
+  parseDialogueLine,
+} from "./WritingPage";
 
 const projectContext = vi.hoisted<{
   activeProject: {
@@ -106,6 +112,204 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+describe("剧本复核与自动修正", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    projectContext.activeProjectId = "chapter-1";
+    projectContext.activeProject = {
+      id: "project-1", name: "复核测试", source_text: "原文",
+      source_signature: "source-1", source_revision: 1, style_prompt: "二维国风漫剧",
+    };
+  });
+
+  const client = () => new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+
+  test("test_历史确认缺少当前复核_显示待复核", async () => {
+    vi.spyOn(api.screenplay, "get").mockResolvedValue({
+      ...screenplayRecord(1, "历史剧本"), status: "confirmed", requires_source_review: true,
+    });
+    renderWritingPage(client());
+    await screen.findByDisplayValue("历史剧本");
+    expect(screen.getByText("待复核")).toBeInTheDocument();
+    expect(screen.queryByText("已确认")).not.toBeInTheDocument();
+  });
+
+  test("test_后台刷新到新版_确认仍使用本地草稿基准修订号", async () => {
+    let record = screenplayRecord(1, "旧剧本");
+    vi.spyOn(api.screenplay, "get").mockImplementation(async () => record);
+    vi.spyOn(api.screenplay, "update").mockRejectedValue(new ApiError("版本已更新", 409));
+    const queryClient = client();
+    renderWritingPage(queryClient);
+    const title = await screen.findByLabelText("剧本标题");
+    await screen.findByDisplayValue("旧剧本");
+    fireEvent.change(title, { target: { value: "基于旧版的本地修改" } });
+    record = screenplayRecord(2, "后台新稿");
+    await queryClient.invalidateQueries({ queryKey: queryKeys.screenplay("chapter-1") });
+    await screen.findByText("服务端已有新版本");
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    expect(api.screenplay.update).toHaveBeenCalledWith("chapter-1", {
+      content_json: { title: "基于旧版的本地修改", logline: "", scenes: [] },
+      status: "confirmed", expected_revision: 1,
+    });
+  });
+
+  test.each(["确认剧本", "重新生成"])(
+    "test_等待画风保存时切章_%s不得串写新章节正文",
+    async (buttonName) => {
+      vi.spyOn(api.screenplay, "get").mockImplementation(async (id) => ({
+        ...screenplayRecord(1, id === "chapter-1" ? "A章" : "B章"), chapter_id: id,
+      }));
+      const pendingStyle = deferred<never>();
+      vi.spyOn(api.projects, "update").mockImplementation(async () => pendingStyle.promise);
+      vi.spyOn(api.chapters, "update").mockResolvedValue({} as never);
+      vi.spyOn(api.screenplay, "update").mockResolvedValue(screenplayRecord(2, "A章"));
+      vi.spyOn(api.screenplay, "generate").mockResolvedValue({} as never);
+      const queryClient = client();
+      const view = renderWritingPage(queryClient);
+      await screen.findByDisplayValue("A章");
+      fireEvent.change(screen.getByLabelText("统一画风 STYLE_ANCHOR"), {
+        target: { value: "新画风" },
+      });
+      fireEvent.change(screen.getByPlaceholderText("粘贴本章小说原文…"), {
+        target: { value: "A章未保存原文" },
+      });
+      await userEvent.click(screen.getByRole("button", { name: buttonName }));
+      projectContext.activeProjectId = "project-2";
+      projectContext.activeProject = { ...projectContext.activeProject, id: "project-2" };
+      view.rerender(
+        <MemoryRouter><QueryClientProvider client={queryClient}>
+          <WritingPage />
+        </QueryClientProvider></MemoryRouter>,
+      );
+      await screen.findByDisplayValue("B章");
+      fireEvent.change(screen.getByPlaceholderText("粘贴本章小说原文…"), {
+        target: { value: "B章原文" },
+      });
+      pendingStyle.resolve({ ...projectContext.activeProject } as never);
+      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+      expect(api.chapters.update).not.toHaveBeenCalledWith("chapter-1", {
+        source_text: "B章原文",
+      });
+      expect(api.screenplay.generate).not.toHaveBeenCalled();
+      expect(api.screenplay.update).not.toHaveBeenCalled();
+    },
+  );
+
+  test("test_确认自动修正成功_显示修正稿与真实确认状态", async () => {
+    let record = screenplayRecord(1, "待修正剧本");
+    vi.spyOn(api.screenplay, "get").mockImplementation(async () => record);
+    const pending = deferred<ContentRecord<ScreenplayContent>>();
+    vi.spyOn(api.screenplay, "update").mockImplementation(async () => pending.promise);
+    const queryClient = client();
+    renderWritingPage(queryClient);
+    await screen.findByDisplayValue("待修正剧本");
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    expect(screen.getByRole("button", { name: "复核并自动修正中…" })).toBeDisabled();
+    expect(api.screenplay.update).toHaveBeenCalledWith("chapter-1", {
+      content_json: record.content_json, status: "confirmed", expected_revision: 1,
+    });
+    record = { ...screenplayRecord(2, "修正后的剧本"), status: "confirmed", repair_rounds: 2 };
+    pending.resolve(record);
+    await screen.findByDisplayValue("修正后的剧本");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(
+      "已自动修正并复核通过，剧本已确认（2 轮修正）",
+    ));
+    expect(queryClient.getQueryData(queryKeys.screenplay("chapter-1"))).toEqual({
+      data: record, missing: false,
+    });
+  });
+
+  test("test_确认失败已保存修正稿_刷新问题并保护本地编辑", async () => {
+    let record = screenplayRecord(1, "待修正剧本");
+    vi.spyOn(api.screenplay, "get").mockImplementation(async () => record);
+    vi.spyOn(api.screenplay, "update").mockImplementation(async () => {
+      record = { ...screenplayRecord(2, "后台修正稿"), error: "P001 缺少烧信动作" };
+      throw new ApiError("P001 缺少烧信动作", 409);
+    });
+    renderWritingPage(client());
+    const title = await screen.findByLabelText("剧本标题");
+    await screen.findByDisplayValue("待修正剧本");
+    fireEvent.change(title, { target: { value: "本地修改" } });
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    await screen.findByText("P001 缺少烧信动作");
+    expect(title).toHaveValue("本地修改");
+    expect(screen.getByText("服务端已有新版本")).toBeInTheDocument();
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  test("test_本次确认失败返回修正稿_接续新稿和修订号后可重试确认", async () => {
+    let record = screenplayRecord(1, "待确认剧本");
+    vi.spyOn(api.screenplay, "get").mockImplementation(async () => record);
+    vi.spyOn(api.screenplay, "update").mockImplementation(async (_id, body) => {
+      if (body.expected_revision !== record.revision) {
+        throw new ApiError("剧本版本已更新", 409);
+      }
+      if (record.revision === 1) {
+        record = { ...screenplayRecord(2, "后台修正稿"), error: "P001 仍有事实问题" };
+        throw new ApiError(record.error!, 409, { saved_screenplay: record });
+      }
+      record = { ...screenplayRecord(3, "后台修正稿"), status: "confirmed" };
+      return record;
+    });
+    renderWritingPage(client());
+    const title = await screen.findByLabelText("剧本标题");
+    await screen.findByDisplayValue("待确认剧本");
+    fireEvent.change(title, { target: { value: "本次已提交的编辑稿" } });
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    await screen.findByDisplayValue("后台修正稿");
+    expect(screen.queryByText("服务端已有新版本")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "重试复核并确认" }));
+    await waitFor(() => expect(api.screenplay.update).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.screenplay.update).mock.calls[1]).toEqual(["chapter-1", {
+      content_json: { title: "后台修正稿", logline: "", scenes: [] },
+      status: "confirmed", expected_revision: 2,
+    }]);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("剧本已通过复核并确认"));
+  });
+
+  test("test_确认期间继续编辑_失败修正稿不得覆盖新编辑", async () => {
+    let record = screenplayRecord(1, "待确认剧本");
+    vi.spyOn(api.screenplay, "get").mockImplementation(async () => record);
+    const pending = deferred<ContentRecord<ScreenplayContent>>();
+    vi.spyOn(api.screenplay, "update").mockImplementation(async () => {
+      await pending.promise;
+      throw new ApiError("仍有事实问题", 409, { saved_screenplay: record });
+    });
+    renderWritingPage(client());
+    const title = await screen.findByLabelText("剧本标题");
+    await screen.findByDisplayValue("待确认剧本");
+    fireEvent.change(title, { target: { value: "本次提交稿" } });
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    fireEvent.change(title, { target: { value: "请求期间的新编辑" } });
+    record = { ...screenplayRecord(2, "后台修正稿"), error: "仍有事实问题" };
+    pending.resolve(record);
+    await screen.findByText("仍有事实问题");
+    expect(title).toHaveValue("请求期间的新编辑");
+    expect(screen.getByText("服务端已有新版本")).toBeInTheDocument();
+  });
+
+  test("test_原文未保存_先保存原文再确认剧本", async () => {
+    const record = screenplayRecord(1, "待确认剧本");
+    vi.spyOn(api.screenplay, "get").mockResolvedValue(record);
+    const pending = deferred<never>();
+    vi.spyOn(api.chapters, "update").mockImplementation(async () => pending.promise);
+    vi.spyOn(api.screenplay, "update").mockResolvedValue({ ...record, status: "confirmed" });
+    renderWritingPage(client());
+    await screen.findByDisplayValue("待确认剧本");
+    fireEvent.change(screen.getByPlaceholderText("粘贴本章小说原文…"), {
+      target: { value: "修改后的原文" },
+    });
+    await userEvent.click(screen.getByRole("button", { name: "确认剧本" }));
+    expect(api.chapters.update).toHaveBeenCalledWith("chapter-1", { source_text: "修改后的原文" });
+    expect(api.screenplay.update).not.toHaveBeenCalled();
+    pending.resolve({} as never);
+    await waitFor(() => expect(api.screenplay.update).toHaveBeenCalledTimes(1));
+  });
+});
 
 describe("文字工作台服务端版本冲突", () => {
   beforeEach(() => {
@@ -402,6 +606,7 @@ describe("文字工作台延迟保存", () => {
     expect(api.screenplay.update).toHaveBeenCalledWith("chapter-1", {
       content_json: { title: "提交版本", logline: "", scenes: [] },
       status: "ready",
+      expected_revision: 1,
     });
     expect(titleInput).toHaveValue("保存期间的新编辑");
   });
@@ -468,8 +673,53 @@ describe("文字工作台延迟保存", () => {
     expect(api.screenplay.update).toHaveBeenCalledWith("chapter-1", {
       content_json: { title: "项目 A 提交剧本", logline: "", scenes: [] },
       status: "ready",
+      expected_revision: 1,
     });
     expect(projectBTitle).toHaveValue("项目 B 本地编辑");
+  });
+});
+
+describe("文字工作台纯函数（P2-5 可测性）", () => {
+  test("test_nullable_maps_404_to_missing_and_rethrows_others", async () => {
+    await expect(nullable(Promise.resolve("ok"))).resolves.toEqual({
+      data: "ok",
+      missing: false,
+    });
+    await expect(
+      nullable(Promise.reject(new ApiError("章节不存在", 404))),
+    ).resolves.toEqual({ data: null, missing: true });
+    await expect(
+      nullable(Promise.reject(new ApiError("服务端错误", 500))),
+    ).rejects.toMatchObject({ status: 500 });
+  });
+
+  test("test_is_chapter_missing_distinguishes_deleted_chapter", () => {
+    expect(
+      isChapterMissing({ data: null, missing: true }, { data: {}, missing: false }),
+    ).toBe(true);
+    expect(
+      isChapterMissing({ data: {}, missing: false }, { data: {}, missing: false }),
+    ).toBe(false);
+    expect(isChapterMissing(undefined)).toBe(false);
+  });
+
+  test("test_parse_dialogue_line_extracts_speaker_only_for_short_prefix", () => {
+    expect(parseDialogueLine("小明：你终于来了。")).toEqual({
+      speaker: "小明",
+      text: "你终于来了。",
+    });
+    expect(parseDialogueLine("没有冒号的整句")).toEqual({
+      speaker: "",
+      text: "没有冒号的整句",
+    });
+  });
+
+  test("test_compact_visual_bible_returns_null_for_empty_draft", () => {
+    expect(compactVisualBible(null)).toBeNull();
+    expect(compactVisualBible({})).toBeNull();
+    expect(
+      compactVisualBible({ line: { type: "粗笔焦墨" } }),
+    ).toEqual({ line: { type: "粗笔焦墨" } });
   });
 });
 

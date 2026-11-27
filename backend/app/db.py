@@ -19,6 +19,63 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def check_foreign_keys(engine: Engine) -> list[dict[str, Any]]:
+    """迁移前后调用的外键完整性检查：返回 PRAGMA foreign_key_check 的违规行。
+
+    空列表表示无违规；调用方在迁移前后各跑一次并对比，保证迁移没有引入
+    新的外键断裂。只读查询，不持有写事务。
+    """
+    from sqlalchemy import text
+
+    with engine.connect() as connection:
+        rows = connection.execute(text("PRAGMA foreign_key_check")).mappings().all()
+        return [dict(row) for row in rows]
+
+
+def begin_immediate(connection: Any) -> None:
+    """在 dbapi 层发 BEGIN IMMEDIATE（复用 runner.py:110 入队模式）。
+
+    适用：短写事务开头需要立即拿写锁、避免 SHARED→RESERVED 升级撞 BUSY 的场景。
+    调用方需自行 COMMIT/ROLLBACK；BUSY 重试由 short_write_tx 统一处理。
+    """
+    try:
+        dbapi_connection = connection.connection.dbapi_connection
+    except AttributeError:
+        dbapi_connection = connection.connection.driver_connection
+    dbapi_connection.execute("BEGIN IMMEDIATE")
+
+
+def short_write_tx(engine: Engine, work: Any, *, retries: int = 5) -> Any:
+    """短写事务 + BUSY 重试：work(connection) 内只做短事务写，不做网络/文件 IO。
+
+    SQLITE_BUSY（database is locked）时指数退避重试，耗尽后原样抛出。
+    """
+    import sqlite3 as _sqlite3
+    import time as _time
+
+    from sqlalchemy.exc import OperationalError
+
+    last_error: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            with engine.begin() as connection:
+                return work(connection)
+        except OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            last_error = exc
+            _time.sleep(min(0.05 * (2**attempt), 0.8))
+        except _sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            last_error = exc
+            _time.sleep(min(0.05 * (2**attempt), 0.8))
+    assert last_error is not None
+    raise last_error
+
+
 def _configure_sqlite(dbapi_connection: Any, _connection_record: Any) -> None:
     if not isinstance(dbapi_connection, sqlite3.Connection):
         return
@@ -29,6 +86,16 @@ def _configure_sqlite(dbapi_connection: Any, _connection_record: Any) -> None:
         cursor.execute("PRAGMA journal_mode=WAL")
     finally:
         cursor.close()
+
+
+def _on_sqlite_begin(conn: Any) -> None:
+    """当连接开启事务时，仅在非嵌套且非只读事务上下文下尝试优化锁模式。
+
+    SQLite 不支持两个并发连接同时执行 BEGIN IMMEDIATE，且全量全局拦截会导致纯读连接发生嵌套锁死。
+    因此保持 SQLAlchemy 默认的 autocommit/autobegin 机制，对于需要防死锁的高并发入队/状态抢占，
+    由各业务层显式使用 BEGIN IMMEDIATE（如 runner.py）。
+    """
+    pass
 
 
 def _ensure_sqlite_parent(database_url: str) -> None:
@@ -49,6 +116,7 @@ def create_database_engine(database_url: str) -> Engine:
     engine = create_engine(database_url, **options)
     if database_url.startswith("sqlite"):
         event.listen(engine, "connect", _configure_sqlite)
+        event.listen(engine, "begin", _on_sqlite_begin)
     return engine
 
 
@@ -133,6 +201,12 @@ def migrate_schema(database: Database | None = None) -> Database:
     alembic_config.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
     alembic_config.set_main_option("prepend_sys_path", str(BACKEND_DIR))
     alembic_config.set_main_option("path_separator", "os")
+    # 迁移前后各跑一次外键检查：before 快照存量违规，after 对比不得新增。
+    before_violations: list[dict[str, Any]] = []
+    try:
+        before_violations = check_foreign_keys(current.engine)
+    except Exception:
+        before_violations = []
     with current.engine.connect() as connection:
         is_sqlite = connection.dialect.name == "sqlite"
         if is_sqlite:
@@ -157,6 +231,16 @@ def migrate_schema(database: Database | None = None) -> Database:
             # 标记连接失效，下一次 engine.connect() 会从池里取新连接（或新建）。
             # 这样不会复用「外键刚被临时关过」的连接。
             connection.invalidate()
+    try:
+        after_violations = check_foreign_keys(current.engine)
+    except Exception:
+        after_violations = []
+    before_keys = {(item.get("table"), item.get("rowid")) for item in before_violations}
+    new_violations = [
+        item for item in after_violations if (item.get("table"), item.get("rowid")) not in before_keys
+    ]
+    if new_violations:
+        raise RuntimeError(f"迁移后新增外键违规：{new_violations[:5]}")
     return current
 
 

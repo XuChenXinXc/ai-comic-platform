@@ -162,6 +162,8 @@ class TextContentUpdate(ApiModel):
     content: dict[str, Any] | None = None
     content_json: dict[str, Any] | None = None
     status: ContentStatus = "ready"
+    expected_revision: int | None = Field(default=None, ge=0)
+    skip_review: bool = False
 
     @model_validator(mode="after")
     def validate_content(self) -> "TextContentUpdate":
@@ -627,6 +629,11 @@ class SubtitleItem(ApiModel):
     start_time: float = Field(ge=0)
     end_time: float = Field(gt=0)
     style_preset: SubtitleStylePreset = "default"
+    # 行级绑定（可选）：有值时 save_subtitles 按行 upsert，不触碰其他行。
+    dialogue_line_id: str | None = None
+    audio_id: str | None = None
+    provenance: dict[str, Any] | None = None
+    provenance_json: dict[str, Any] | str | None = None
 
     @model_validator(mode="after")
     def validate_time_range(self) -> "SubtitleItem":

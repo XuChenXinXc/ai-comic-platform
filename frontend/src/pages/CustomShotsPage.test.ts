@@ -5,9 +5,17 @@ import {
   draftFromFreeShot,
   applyFreeSceneDefault,
   emptyFreeShotDraft,
+  ensureFreeShotSlots,
+  FREE_PROJECT_ID_KEY,
+  FREE_PROJECT_IDS_KEY,
+  FREE_SCENE_DEFAULTED_SHOT_IDS_KEY,
+  freeShotSlotPayload,
   isTianyueVideoProvider,
   firstSceneAssetId,
   isSlotDurationValid,
+  LEGACY_STORAGE_KEY_MAP,
+  migrateFreeCreateStorageKeys,
+  missingFreeShotNumbers,
   nextFreeProjectName,
   nextShotTransition,
   runFreeProjectBootstrap,
@@ -21,6 +29,8 @@ const freeBootstrapMocks = vi.hoisted(() => ({
   projectsCreate: vi.fn(),
   chaptersList: vi.fn(),
   chaptersCreate: vi.fn(),
+  shotsList: vi.fn(),
+  shotsCreate: vi.fn(),
 }));
 
 vi.mock("../api/client", () => ({
@@ -34,6 +44,18 @@ vi.mock("../api/client", () => ({
       list: freeBootstrapMocks.chaptersList,
       create: freeBootstrapMocks.chaptersCreate,
     },
+    shots: {
+      list: freeBootstrapMocks.shotsList,
+      create: freeBootstrapMocks.shotsCreate,
+    },
+  },
+  ApiError: class ApiError extends Error {
+    status: number;
+    constructor(message: string, status: number) {
+      super(message);
+      this.name = "ApiError";
+      this.status = status;
+    }
   },
   mediaUrl: vi.fn(),
   queryKeys: {
@@ -246,10 +268,88 @@ test("test_free_shot_draft_strips_merged_asset_context", () => {
   expect(draft.sceneAssetId).toBe("scene-1");
 });
 
-test("test_free_create_project_name_is_unique", () => {
+  test("test_free_create_project_name_is_unique", () => {
   expect(nextFreeProjectName([])).toBe("自由制作");
   expect(nextFreeProjectName(["自由制作"])).toBe("自由制作 2");
   expect(nextFreeProjectName(["自由制作", "自由制作 2"])).toBe("自由制作 3");
+});
+
+describe("自由制作存储键前缀迁移", () => {
+  test("test_free_create_storage_keys_migrate_legacy_to_prefixed", () => {
+    localStorage.setItem("free-create-project-id", "proj-1");
+    localStorage.setItem("free-create-project-ids", JSON.stringify(["proj-1"]));
+    localStorage.setItem("manual-resolution", "4k");
+
+    migrateFreeCreateStorageKeys();
+
+    expect(localStorage.getItem(FREE_PROJECT_ID_KEY)).toBe("proj-1");
+    expect(localStorage.getItem("free-create-project-id")).toBeNull();
+    expect(localStorage.getItem("manual-resolution")).toBeNull();
+  });
+
+  test("test_free_create_storage_keys_do_not_overwrite_existing_prefixed", () => {
+    localStorage.setItem(FREE_PROJECT_ID_KEY, "proj-new");
+    localStorage.setItem("free-create-project-id", "proj-old");
+
+    migrateFreeCreateStorageKeys();
+
+    expect(localStorage.getItem(FREE_PROJECT_ID_KEY)).toBe("proj-new");
+    expect(localStorage.getItem("free-create-project-id")).toBeNull();
+  });
+});
+
+describe("自由制作 8 槽补齐幂等", () => {
+  beforeEach(() => {
+    freeBootstrapMocks.shotsList.mockReset();
+    freeBootstrapMocks.shotsCreate.mockReset();
+  });
+
+  function shotWithNo(no: number) {
+    return { id: `shot-${no}`, shot_no: no, source_ref: "manual" } as Shot;
+  }
+
+  test("test_missing_free_shot_numbers_detects_gaps", () => {
+    expect(missingFreeShotNumbers([])).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(
+      missingFreeShotNumbers([shotWithNo(1), shotWithNo(3)]),
+    ).toEqual([2, 4, 5, 6, 7, 8]);
+    expect(
+      missingFreeShotNumbers(
+        Array.from({ length: 8 }, (_, index) => shotWithNo(index + 1)),
+      ),
+    ).toEqual([]);
+  });
+
+  test("test_free_shot_slot_payload_uses_correct_transition", () => {
+    expect(freeShotSlotPayload(1).transition_from_prev).toBe("scene_change");
+    expect(freeShotSlotPayload(2).transition_from_prev).toBe("continuous");
+  });
+
+  test("test_ensure_free_shot_slots_creates_only_missing_and_shares_inflight", async () => {
+    freeBootstrapMocks.shotsList.mockResolvedValue([shotWithNo(1), shotWithNo(2)]);
+    const createdNos: number[] = [];
+    freeBootstrapMocks.shotsCreate.mockImplementation(async () => {
+      createdNos.push(createdNos.length);
+      return shotWithNo(3 + createdNos.length - 1);
+    });
+
+    const first = ensureFreeShotSlots("chapter-1");
+    const second = ensureFreeShotSlots("chapter-1");
+    expect(second).toBe(first);
+    await first;
+    // 已有 1、2 号，只补 3–8 号共 6 个
+    expect(freeBootstrapMocks.shotsCreate).toHaveBeenCalledTimes(6);
+  });
+
+  test("test_ensure_free_shot_slots_treats_conflict_as_existing", async () => {
+    freeBootstrapMocks.shotsList.mockResolvedValue([]);
+    freeBootstrapMocks.shotsCreate.mockRejectedValue(
+      Object.assign(new Error("分镜编号已存在"), { status: 409 }),
+    );
+
+    await expect(ensureFreeShotSlots("chapter-conflict")).resolves.toBeUndefined();
+    expect(freeBootstrapMocks.shotsCreate).toHaveBeenCalledTimes(8);
+  });
 });
 
 describe("自由制作分镜位时长校验统一", () => {
@@ -272,8 +372,12 @@ describe("自由制作分镜位时长校验统一", () => {
 describe("自由项目迁移单飞", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    localStorage.removeItem("free-create-project-id");
-    localStorage.removeItem("free-create-project-ids");
+    for (const key of Object.values(LEGACY_STORAGE_KEY_MAP)) {
+      localStorage.removeItem(key);
+    }
+    localStorage.removeItem(FREE_PROJECT_ID_KEY);
+    localStorage.removeItem(FREE_PROJECT_IDS_KEY);
+    localStorage.removeItem(FREE_SCENE_DEFAULTED_SHOT_IDS_KEY);
   });
 
   test("test_free_project_bootstrap_concurrent_calls_share_one_execution", async () => {

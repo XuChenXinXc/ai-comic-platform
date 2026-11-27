@@ -350,6 +350,20 @@ test("test_mock_full_pipeline_renders_generated_image_and_video", async ({
         ((await screenplayResponse.json()) as JobResponse).id,
       )).status,
     ).toBe("completed");
+    const screenplayRecord = await request.get(`/api/chapters/${chapterId}/screenplay`);
+    expect(screenplayRecord.status()).toBe(200);
+    const screenplay = (await screenplayRecord.json()) as {
+      content: unknown;
+      revision: number;
+    };
+    const confirmResponse = await request.put(`/api/chapters/${chapterId}/screenplay`, {
+      data: {
+        content: screenplay.content,
+        status: "confirmed",
+        expected_revision: screenplay.revision,
+      },
+    });
+    expect(confirmResponse.status()).toBe(200);
 
     const extractionResponse = await request.post(
       `/api/chapters/${chapterId}/assets/extract`,

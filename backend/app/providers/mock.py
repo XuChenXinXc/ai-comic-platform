@@ -29,10 +29,27 @@ from app.schemas import (
     ShotImagePromptOutput,
     ShotVideoPromptOptimizeOutput,
     ShotVideoPromptOutput,
+    StoryReviewOutput,
 )
 from app.services.file_service import atomic_copy, atomic_write_bytes
 
 from .base import ProviderError
+
+# ---- Mock 按 kind 分段解耦（M2 最小闭环）----
+# 本文件仍保持单一模块（避免大面积改导入），但按 kind 明确分区：
+#   [Text] MockTextProvider（含各文字 schema 的确定性 payload）
+#   [Image] MockImageProvider（本地渲染 PNG）
+#   [Video] MockVideoProvider（FFmpeg 本地合成）
+#   [TTS] MockTTSProvider（静音 MP3 占位）
+# 跨段共享仅保留 _resolve_workspace_path / _MAX_MOCK_VIDEO_DURATION_SEC。
+# 如需按文件拆分，后续可按本分段逐类搬迁并保留本模块 re-export，Mock 行为不变。
+
+__all__ = [
+    "MockTextProvider",
+    "MockImageProvider",
+    "MockVideoProvider",
+    "MockTTSProvider",
+]
 
 # Mock 视频单镜时长上限：分镜本身最长 15 秒，60 秒已足以覆盖测试与补偿场景，
 # 同时避免伪造的 task 记录触发超长 FFmpeg 渲染。
@@ -104,6 +121,13 @@ class MockTextProvider:
         )
 
     def _payload(self, schema: type[BaseModel], user_prompt: str) -> dict[str, Any]:
+        if schema is StoryReviewOutput:
+            # 离线测试使用明确的复核响应；错误检测场景由测试供应商提供具体 issues。
+            payload = json.loads(user_prompt)
+            return {
+                "checked_refs": [item["ref"] for item in payload["items"]], "issues": [],
+                "dialogue_checked_refs": payload.get("dialogue_target_refs", []),
+            }
         excerpt = " ".join(user_prompt.split())[:80] or "一段待创作的故事"
         # 这里必须用 `is` 比较类对象：schema 传入的是类本身而不是实例，
         # `match schema: case NovelAnalysisOutput()` 是类模式（isinstance 语义），
@@ -142,6 +166,7 @@ class MockTextProvider:
                         "source_refs": ["P001"],
                         "objective": "找到目标",
                         "action": "主角走入场景并观察四周。",
+                        "props": ["关键物品信物"],
                         "dialogue": [{"character": "主角", "text": "就是这里。"}],
                         "narration": [],
                         "emotion": "谨慎",
@@ -192,8 +217,8 @@ class MockTextProvider:
                 ],
                 "props": [
                     {
-                        "name": "关键物品",
-                        "description": "推动剧情的随身物品",
+                        "name": "关键物品信物",
+                        "description": "推动剧情的随身核心信物",
                         "worldview": "当代现实世界",
                         "category": "线索道具",
                         "owner": "主角",
@@ -221,6 +246,7 @@ class MockTextProvider:
         if schema is ShotExtractionOutput:
             catalog: list[dict[str, Any]] = []
             source_dialogue: list[dict[str, Any]] = []
+            source_action = "主角向前走两步并停下观察。"
             coverage_refs: list[str] = []
             coverage_marker = (
                 "本场剧情覆盖节拍（每项都必须由至少一个分镜的 "
@@ -231,7 +257,7 @@ class MockTextProvider:
                     "\n当前项目可用素材目录", 1
                 )[0]
                 try:
-                    parsed_coverage = json.loads(coverage_text)
+                    parsed_coverage, _ = json.JSONDecoder().raw_decode(coverage_text)
                     if isinstance(parsed_coverage, list):
                         coverage_refs = [
                             str(item.get("ref"))
@@ -240,10 +266,24 @@ class MockTextProvider:
                         ]
                 except json.JSONDecodeError:
                     coverage_refs = []
-            marker = "当前项目可用素材目录：\n"
+            marker = "本场可用素材目录（不含数据库 ID，只按名称选择）：\n"
             if marker in user_prompt:
                 catalog_text = (
                     user_prompt.split(marker, 1)[1]
+                    .split("\n本场剧本事实原文", 1)[0]
+                    .split("\n来源内容：", 1)[0]
+                )
+                try:
+                    parsed_catalog = json.loads(catalog_text)
+                    if isinstance(parsed_catalog, list):
+                        catalog = [item for item in parsed_catalog if isinstance(item, dict)]
+                except json.JSONDecodeError:
+                    catalog = []
+            elif "当前项目可用素材目录" in user_prompt:
+                marker_old = "当前项目可用素材目录"
+                catalog_text = (
+                    user_prompt.split(marker_old, 1)[1]
+                    .split("：\n", 1)[-1]
                     .split("\n本场剧本事实原文", 1)[0]
                     .split("\n来源内容：", 1)[0]
                 )
@@ -258,7 +298,7 @@ class MockTextProvider:
                 source_text = user_prompt.rsplit(source_marker, 1)[1]
                 source_text = source_text.split("\n上一场衔接信息", 1)[0]
                 try:
-                    source_payload = json.loads(source_text)
+                    source_payload, _ = json.JSONDecoder().raw_decode(source_text)
                     source_scene = (
                         source_payload.get("scene") if isinstance(source_payload, dict) else None
                     )
@@ -266,6 +306,8 @@ class MockTextProvider:
                         source_scene.get("dialogue"), list
                     ):
                         source_dialogue = source_scene["dialogue"]
+                    if isinstance(source_scene, dict) and source_scene.get("action"):
+                        source_action = source_scene["action"]
                 except json.JSONDecodeError:
                     source_dialogue = []
 
@@ -302,11 +344,19 @@ class MockTextProvider:
                         "character_asset_ids": [
                             catalog_id("character", "主角", "mock-character-id")
                         ],
-                        "prop_names": [],
-                        "prop_asset_ids": [],
+                        "prop_names": (
+                            ["关键物品信物"]
+                            if any(item.get("name") == "关键物品信物" for item in catalog)
+                            else []
+                        ),
+                        "prop_asset_ids": (
+                            [catalog_id("prop", "关键物品信物", "mock-prop-id")]
+                            if any(item.get("name") == "关键物品信物" for item in catalog)
+                            else []
+                        ),
                         "positions": [{"character": "主角", "position": "画面左侧"}],
                         "start_state": "主角站在入口",
-                        "action": "主角向前走两步并停下观察。",
+                        "action": source_action,
                         "expressions": [{"character": "主角", "expression": "谨慎"}],
                         "dialogue": source_dialogue,
                         "narration": "",

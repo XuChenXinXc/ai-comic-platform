@@ -17,7 +17,7 @@ from .base import (
 from .image import HttpImageProvider
 from .mock import MockImageProvider, MockTextProvider, MockTTSProvider, MockVideoProvider
 from .text import OpenAICompatibleTextProvider
-from .tts import HttpTTSProvider, OpenAITTSProvider
+from .tts import EdgeTTSProvider, HttpTTSProvider, OpenAITTSProvider
 from .video import HttpVideoProvider
 
 Provider = TextProvider | ImageProvider | VideoProvider | TTSProvider
@@ -81,3 +81,4 @@ provider_registry.register("image", "http_image", HttpImageProvider)
 provider_registry.register("video", "http_video", HttpVideoProvider)
 provider_registry.register("tts", "openai_tts", OpenAITTSProvider)
 provider_registry.register("tts", "http_tts", HttpTTSProvider)
+provider_registry.register("tts", "edge_tts", EdgeTTSProvider)

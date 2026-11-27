@@ -99,6 +99,16 @@ class Settings(BaseSettings):
             "PROVIDER_ALLOW_PRIVATE_HOSTS",
         ),
     )
+    # 显式白名单：允许连接本地/内网 Provider 的主机名清单（逗号分隔）。
+    # 为空时沿用旧语义（全局开关直接放行）；非空时全局开关仅对清单内主机生效，
+    # 其它私网目标仍被拒绝，避免一键放行变成内网探测入口。
+    provider_private_allowlist: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "APP_PROVIDER_PRIVATE_ALLOWLIST",
+            "PROVIDER_PRIVATE_ALLOWLIST",
+        ),
+    )
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
@@ -108,6 +118,18 @@ class Settings(BaseSettings):
         extra="ignore",
         populate_by_name=True,
     )
+
+    @field_validator("host", mode="after")
+    @classmethod
+    def reject_non_loopback_host(cls, value: str) -> str:
+        # P0 安全：API 无鉴权，只允许绑定回环地址，避免误配 0.0.0.0 把内网探测面暴露到局域网。
+        normalized = str(value or "").strip().lower()
+        if normalized not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(
+                "APP_HOST 只允许回环地址（127.0.0.1/localhost/::1），"
+                "不允许绑定 0.0.0.0 或局域网地址"
+            )
+        return value
 
     @field_validator("project_storage_dir", mode="before")
     @classmethod
@@ -184,6 +206,15 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    @property
+    def provider_private_allowlist_hosts(self) -> frozenset[str]:
+        # 白名单主机名小写集合，供私网放行二次确认使用。
+        return frozenset(
+            item.strip().lower()
+            for item in str(self.provider_private_allowlist or "").split(",")
+            if item.strip()
+        )
 
 
 @lru_cache

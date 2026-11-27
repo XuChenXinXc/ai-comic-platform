@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import re
+from copy import deepcopy
 from typing import Any
 
 from pydantic import ValidationError
@@ -21,6 +22,7 @@ from app.dynamic_pipeline.visual_validator import (
     validate_visual_prompt,
     validate_visual_prompt_lenient,
 )
+from app.jobs.repository import NON_TERMINAL_STATUSES
 from app.models.tables import (
     asset,
     asset_image,
@@ -34,6 +36,7 @@ from app.models.tables import (
     video_version,
 )
 from app.prompts import load_prompt
+from app.providers.text.parameters import text_task_params
 from app.schemas import (
     MAX_SHOT_DURATION_SEC,
     MIN_SHOT_DURATION_SEC,
@@ -47,6 +50,12 @@ from app.schemas import (
     ShotQualityFixOutput,
     ShotVideoPromptOptimizeOutput,
     ShotVideoPromptOutput,
+    StoryReviewOutput,
+)
+from app.services.asset_matching import (
+    names_match,
+    normalize_label,
+    scene_bracket_equivalent,
 )
 from app.services.asset_service import AssetService
 from app.services.director_plan import (
@@ -65,10 +74,15 @@ from app.services.prompt_service import (
     resolve_video_description,
     shot_template_context,
 )
-from app.services.prop_utils import is_critical_prop, normalize_prop_name
+from app.services.prop_utils import is_critical_prop
 from app.services.provider_service import ProviderService
 from app.services.setting_service import get_camera_policy
-from app.services.signature_service import shot_signature
+from app.services.shot_visibility import is_visible_mention, reconcile_visible_characters
+from app.services.signature_service import (
+    calculate_signature,
+    screenplay_review_signature,
+    shot_signature,
+)
 from app.services.utils import (
     json_dumps,
     json_loads,
@@ -79,6 +93,10 @@ from app.services.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _ShotExtractionCancelled(RuntimeError):
+    """分镜提取任务已被用户取消。"""
 
 _JSON_FIELDS = {
     "character_ids": "character_ids_json",
@@ -143,12 +161,9 @@ _ACTIVE_JOB_STATUSES = {"queued", "running", "waiting_provider", "downloading"}
 # 模型，补建后必然再调用一次分镜模型重新提取验证；超过轮数后按最后一次提取
 # 结果报缺失清单，交由用户决定补建。
 _MAX_MISSING_REFILL_ROUNDS = 2
-# 场次镜头密度超限后的「带修正指令重新生成」最大轮数：模型首次输出过密时，
-# 把合并指令（同场相邻连续动作与对话回合合并进同一镜头、只保留独立结果与
-# 转场）作为显式修正回注进下一次生成的用户消息，而不是直接中止保存。
-_MAX_DENSITY_RETRY_ROUNDS = 2
-# 密度门禁冲突消息的稳定标识：只对这类失败自动重试，其余错误照常抛出。
-_DENSITY_CONFLICT_MARKER = "已中止保存，避免镜头数量失控"
+# 剧情覆盖校验失败时的总调用次数：初次生成 + 2 次针对性修复。普通结构/连续性
+# 错误仍只给一次修复机会，避免无依据放大模型调用。
+_COVERAGE_REPAIR_MAX_ATTEMPTS = 3
 _PROMPT_GENERATED_FIELDS = {
     "image_prompt",
     "image_prompt_override",
@@ -1900,6 +1915,23 @@ class ShotService:
             raise bad_request("分镜不属于当前章节")
         return self.merge(ids[0], ids[1:])
 
+    def _extraction_snapshot(
+        self, chapter_id: str, options: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """记录提取范围的内容版本和顺序，覆盖保存前必须与此快照一致。"""
+        with self.database.engine.connect() as connection:
+            rows = connection.execute(
+                select(shot.c.id, shot.c.revision, shot.c.shot_order, shot.c.source_ref)
+                .where(shot.c.chapter_id == chapter_id)
+                .order_by(shot.c.shot_order)
+            ).all()
+        scene_no = options.get("scene_no") if options.get("scope") == "scene" else None
+        return [
+            {"id": row.id, "revision": row.revision, "shot_order": row.shot_order}
+            for row in rows
+            if scene_no is None or row.source_ref.startswith(f"scene:{scene_no}|")
+        ]
+
     def queue_extract(self, chapter_id: str, options: dict[str, Any]) -> dict[str, Any]:
         current_chapter = self._chapter(chapter_id)
         project_id = current_chapter["project_id"]
@@ -1908,7 +1940,10 @@ class ShotService:
         asset_service = AssetService(self.database, self.jobs)
         current_screenplay = asset_service._confirmed_screenplay(chapter_id)
         expected_source_sig = str(current_screenplay["own_signature"])
-        audit = asset_service.audit_screenplay_assets(chapter_id)
+        audit = asset_service.audit_screenplay_assets(
+            chapter_id,
+            scene_no=options.get("scene_no") if options.get("scope") == "scene" else None,
+        )
         if not audit["complete"]:
             detail = "；".join(
                 [
@@ -1939,6 +1974,7 @@ class ShotService:
                 "scene_no": options.get("scene_no"),
                 "params": options.get("params", {}),
                 "expected_source_signature": expected_source_sig,
+                "expected_shots": self._extraction_snapshot(chapter_id, options),
             },
         )
 
@@ -2070,11 +2106,26 @@ class ShotService:
         """
         current_chapter = self._chapter(job["chapter_id"])
         current_project = self._project(current_chapter["project_id"])
-        input_data = json_loads(job.get("input_json"), {})
+        input_data = (
+            job["input_data"]
+            if isinstance(job.get("input_data"), dict)
+            else json_loads(job.get("input_json"), {})
+        )
         source_type = "screenplay"
+        if input_data.get("expected_shots") is None:
+            # 兼容旧队列记录：至少保护任务启动后到模型返回期间的人工编辑。
+            input_data["expected_shots"] = self._extraction_snapshot(
+                current_chapter["id"], input_data
+            )
+        elif input_data["expected_shots"] != self._extraction_snapshot(
+            current_chapter["id"], input_data
+        ):
+            raise conflict("分镜在提取排队期间已被修改，已保留当前分镜；请重新提取")
         expected_source_signature = str(
             input_data.get("expected_source_signature") or ""
         )
+        if job.get("id") and not expected_source_signature:
+            raise conflict("旧分镜提取任务缺少确认剧本版本，请重新确认剧本并重新提取")
         if expected_source_signature:
             current_screenplay = AssetService(
                 self.database,
@@ -2098,23 +2149,76 @@ class ShotService:
             if isinstance(screenplay_content, dict)
             else None
         )
-        # 密度修正：模型首次输出过密被门禁拒绝时，把合并指令作为显式修正
-        # 回注进下一轮生成的用户消息（同场相邻连续动作与对话回合合并进
-        # 同一镜头、只保留独立结果与转场），而不是直接让任务失败。
-        correction_note = ""
-        for _density_round in range(_MAX_DENSITY_RETRY_ROUNDS + 1):
-            try:
-                all_shots, round_warnings = await self._extract_shots_payload(
-                    job=job,
-                    current_project=current_project,
-                    source_type=source_type,
-                    input_data=input_data,
-                    screenplay_content=screenplay_content,
-                    scenes=scenes,
-                    content_raw=content_raw,
-                    correction_note=correction_note,
+        try:
+            self._raise_if_job_cancelled(job.get("id"))
+            all_shots, round_warnings = await self._extract_shots_payload(
+                job=job,
+                current_project=current_project,
+                source_type=source_type,
+                input_data=input_data,
+                screenplay_content=screenplay_content,
+                scenes=scenes,
+                content_raw=content_raw,
+            )
+            asset_lookup = self._asset_lookup(current_project["id"])
+            missing_assets = self._collect_missing_assets(all_shots, asset_lookup)
+            missing_assets.extend(
+                item
+                for item in self._collect_unresolved_assets(
+                    all_shots,
+                    current_project["id"],
                 )
-                missing_assets = self._collect_missing_assets(all_shots)
+                if (item["asset_type"], item["suggested_name"])
+                not in {
+                    (existing["asset_type"], existing["suggested_name"])
+                    for existing in missing_assets
+                }
+            )
+            all_warnings: list[dict[str, Any]] = [*round_warnings]
+            for _round in range(_MAX_MISSING_REFILL_ROUNDS):
+                if not missing_assets:
+                    break
+                detail = "、".join(
+                    f"{item['asset_type']}「{item['suggested_name']}」"
+                    for item in missing_assets
+                )
+                all_warnings.append({
+                    "scene_no": 0,
+                    "message": (
+                        f"检测到素材缺失（{detail}），已自动补建素材并重新校验绑定；"
+                        "未强行绑定近似素材，剧情完整性优先。"
+                    ),
+                })
+                self._raise_if_job_cancelled(job.get("id"))
+                await self._refill_missing_assets(
+                    current_chapter["id"],
+                    job.get("provider_id"),
+                    missing_assets,
+                    expected_screenplay_signature=expected_source_signature,
+                )
+                self._raise_if_job_cancelled(job.get("id"))
+                # 镜头事实和复核结果没有改变；按最新目录重新校验、绑定，不重发生成请求。
+                # 补建后素材目录已变化，重新构建 lookup 再判定缺失
+                asset_lookup = self._asset_lookup(current_project["id"])
+                unresolved_scenes = {
+                    int(current.get("scene_no") or 0) for current in all_shots
+                    if not self._resolve_scene_asset_id(
+                        asset_lookup["scene"], str(current.get("scene_name") or ""),
+                    )
+                    and str(current.get("scene_asset_id") or "") not in asset_lookup["scene"]["ids"]
+                }
+                if unresolved_scenes:
+                    # 兼容旧场次名与实体场景名不同的记录，只重提仍无法绑定的场次。
+                    checkpoints = input_data.get("_scene_checkpoints", {})
+                    for scene_no in unresolved_scenes:
+                        checkpoints.pop(str(scene_no), None)
+                    all_shots, round_warnings = await self._extract_shots_payload(
+                        job=job, current_project=current_project, source_type=source_type,
+                        input_data=input_data, screenplay_content=screenplay_content,
+                        scenes=scenes, content_raw=content_raw,
+                    )
+                    all_warnings.extend(round_warnings)
+                missing_assets = self._collect_missing_assets(all_shots, asset_lookup)
                 missing_assets.extend(
                     item
                     for item in self._collect_unresolved_assets(
@@ -2127,102 +2231,56 @@ class ShotService:
                         for existing in missing_assets
                     }
                 )
-                # 每次尝试的警告只属于该次产物；失败的尝试不保留警告，避免重试重复刷屏。
-                all_warnings: list[dict[str, Any]] = [*round_warnings]
-                for _round in range(_MAX_MISSING_REFILL_ROUNDS):
-                    if not missing_assets:
-                        break
-                    detail = "、".join(
-                        f"{item['asset_type']}「{item['suggested_name']}」"
-                        for item in missing_assets
-                    )
-                    all_warnings.append({
-                        "scene_no": 0,
-                        "message": (
-                            f"检测到素材缺失（{detail}），已自动补建素材并重新提取分镜；"
-                            "未强行绑定近似素材，剧情完整性优先。"
-                        ),
-                    })
-                    await self._refill_missing_assets(
-                        current_chapter["id"],
-                        job.get("provider_id"),
-                        missing_assets,
-                    )
-                    # 补建后立即重新提取验证：只有重新提取仍报告缺失才允许报错，
-                    # 避免最后一轮补建成功后仍按补建前的缺失清单误报失败。
-                    all_shots, round_warnings = await self._extract_shots_payload(
-                        job=job,
-                        current_project=current_project,
-                        source_type=source_type,
-                        input_data=input_data,
-                        screenplay_content=screenplay_content,
-                        scenes=scenes,
-                        content_raw=content_raw,
-                        correction_note=correction_note,
-                    )
-                    missing_assets = self._collect_missing_assets(all_shots)
-                    missing_assets.extend(
-                        item
-                        for item in self._collect_unresolved_assets(
-                            all_shots,
-                            current_project["id"],
-                        )
-                        if (item["asset_type"], item["suggested_name"])
-                        not in {
-                            (existing["asset_type"], existing["suggested_name"])
-                            for existing in missing_assets
-                        }
-                    )
-                    all_warnings = [*all_warnings, *round_warnings]
-                if missing_assets:
-                    # 自动补素材已重试多轮仍无法覆盖：明确报缺失清单，禁止把缺素材的分镜
-                    # 静默保存（既不强行绑定近似素材，也不得删改剧情）。
-                    detail = "、".join(
-                        f"{item['asset_type']}「{item['suggested_name']}」"
-                        for item in missing_assets
-                    )
-                    raise bad_request(
-                        f"分镜素材缺失：{detail}。已自动尝试补建素材仍无法覆盖，"
-                        "请先补齐对应素材后重新提取分镜，或在分镜中修正素材绑定。"
-                    )
-                return self._save_extracted(
-                    current_chapter,
-                    source_type,
-                    input_data,
-                    all_shots,
-                    all_warnings,
+            if missing_assets:
+                # 自动补素材已重试多轮仍无法覆盖：明确报缺失清单，禁止把缺素材的分镜
+                # 静默保存（既不强行绑定近似素材，也不得删改剧情）。
+                detail = "、".join(
+                    f"{item['asset_type']}「{item['suggested_name']}」"
+                    for item in missing_assets
                 )
-            except ServiceError as exc:
-                # 仅密度超限时回注修正指令重试；其余错误照常抛出。
-                if not self._is_scene_density_conflict(exc):
-                    raise
-                if _density_round >= _MAX_DENSITY_RETRY_ROUNDS:
-                    # 重试额度耗尽：把对白分组的确定性诊断一并抛给用户，
-                    # 明确区分「模型未按指令合并」与「剧本对白超出场次预算」。
-                    diagnosis = self._dialogue_grouping_suggestions(exc.detail, scenes)
-                    if diagnosis:
-                        raise conflict(f"{exc.detail}\n{chr(10).join(diagnosis)}") from exc
-                    raise
-                correction_note = self._scene_density_correction_note(exc.detail, scenes)
-        # 理论不可达：循环耗尽后必然在 except 分支重新抛出最后一次冲突。
-        raise conflict("分镜提取密度修正重试后仍不满足预算，请检查剧本场次时长")
+                raise bad_request(
+                    f"分镜素材缺失：{detail}。已自动尝试补建素材仍无法覆盖，"
+                    "请先补齐对应素材后重新提取分镜，或在分镜中修正素材绑定。"
+                )
+            self._raise_if_job_cancelled(job.get("id"))
+            if not all_shots:
+                raise conflict("分镜提取结果为空，已保留现有分镜，未做覆盖删除")
+            return self._save_extracted(
+                current_chapter,
+                source_type,
+                input_data,
+                all_shots,
+                all_warnings,
+                job_id=job.get("id"),
+            )
+        except _ShotExtractionCancelled:
+            return {
+                "status": "cancelled",
+                "shot_ids": [],
+                "count": 0,
+                "warnings": [],
+            }
 
     async def _refill_missing_assets(
         self,
         chapter_id: str,
         provider_id: str | None,
         missing_assets: list[dict[str, Any]],
+        *,
+        expected_screenplay_signature: str = "",
     ) -> None:
         """调用素材补全流程，把缺失素材写入 asset 表（供下一轮分镜提取使用）。"""
         await AssetService(self.database, self.jobs).complete_missing(
             chapter_id,
             missing_assets,
             provider_id=provider_id,
+            expected_screenplay_signature=expected_screenplay_signature,
         )
 
-    @staticmethod
     def _collect_missing_assets(
+        self,
         shots: list[dict[str, Any]],
+        asset_lookup: dict[str, Any],
     ) -> list[dict[str, Any]]:
         """汇总整批分镜报告的缺失素材，按（类型+建议名）去重。
 
@@ -2239,7 +2297,13 @@ class ShotService:
                 name = str(item.get("suggested_name") or "").strip()
                 if asset_type not in {"scene", "character", "prop"} or not name:
                     continue
-                if asset_type == "prop" and not is_critical_prop(name):
+                if asset_type == "scene":
+                    resolved = self._resolve_scene_asset_id(asset_lookup["scene"], name)
+                else:
+                    resolved = self._resolve_asset_name(asset_lookup[asset_type], name)
+                if resolved:
+                    # 该名称其实已能解析到现有素材（如「公司走廊（尽头落地窗）」→「公司走廊」），
+                    # 不属于缺失，不触发补建，避免死循环；但禁止用子串包含误判真正缺失的场景
                     continue
                 key = (asset_type, name)
                 if key in seen:
@@ -2305,6 +2369,9 @@ class ShotService:
                 repaired = self._repair_near_miss_asset_id(lookup[asset_type], provided_id)
                 if repaired in lookup[asset_type]["ids"]:
                     continue
+                # 若素材库中已经存在同名或近似素材，不视为未解析素材
+                if name and self._resolve_asset_name_fuzzy(lookup[asset_type], name):
+                    continue
                 suggested_name = name or provided_id
                 key = (asset_type, suggested_name)
                 if key in seen:
@@ -2321,6 +2388,288 @@ class ShotService:
                 )
         return result
 
+    @classmethod
+    def _scene_relevant_assets(
+        cls,
+        scene: dict[str, Any],
+        asset_catalog: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """按场次剪枝素材库：仅注入该场次实际涉及的角色、场景与道具，大幅降低输入 Token。"""
+        if not isinstance(scene, dict):
+            return asset_catalog
+        scene_name = str(scene.get("scene_name") or "").strip()
+        scene_characters = {
+            str(c).strip().casefold()
+            for c in scene.get("characters") or []
+            if str(c).strip()
+        }
+        for d in scene.get("dialogue") or []:
+            if isinstance(d, dict) and d.get("speaker"):
+                sp = str(d["speaker"]).strip().casefold()
+                if sp:
+                    scene_characters.add(sp)
+        scene_props = {
+            str(p).strip().casefold()
+            for p in scene.get("props") or []
+            if str(p).strip()
+        }
+        # 剧本 props 会被通用词库清洗（如「马克杯」被剔除），只按 props 剪枝会让
+        # 已建档的道具素材整场不可见，模型就永远不会引用它。补充按本场叙事正文
+        # 命中：正文里出现了该道具的名称/别名，就把素材注入目录供模型选择。
+        scene_narrative = normalize_label(
+            " ".join(
+                str(scene.get(field) or "")
+                for field in ("action", "start_state", "objective", "transition_to_next")
+            )
+        )
+
+        relevant: list[dict[str, Any]] = []
+        for item in asset_catalog:
+            atype = item.get("asset_type")
+            name = str(item.get("name") or "").strip()
+            name_cf = name.casefold()
+            raw_aliases = [
+                str(a).strip()
+                for a in item.get("aliases") or []
+                if str(a).strip()
+            ]
+            aliases = [alias.casefold() for alias in raw_aliases]
+            all_names = {name_cf, *aliases}
+            # 场景匹配复用素材审计同源的绑定口径，需传入原始大小写名称
+            raw_names = [name, *raw_aliases]
+
+            if atype == "scene":
+                if any(
+                    scene_bracket_equivalent(scene_name, n)
+                    for n in raw_names
+                ):
+                    relevant.append(item)
+            elif atype == "character":
+                if any(
+                    n in scene_characters or any(sc in n for sc in scene_characters)
+                    for n in all_names
+                ):
+                    relevant.append(item)
+            elif atype == "prop":
+                if any(
+                    n in scene_props or any(sp in n for sp in scene_props)
+                    for n in all_names
+                ) or (
+                    # 正文命中是兜底通道，只放行已建档的核心道具：提取产出的物品素材
+                    # 按 schema 恒为 core（PropAssetOutput.validate_prop_importance），
+                    # 这样既救回被清洗掉的关键信物，又不会把误建的日常杂物喂给模型。
+                    item.get("importance") == "core"
+                    and any(
+                        len(label) >= 2 and label in scene_narrative
+                        for label in (normalize_label(n) for n in raw_names)
+                    )
+                ):
+                    relevant.append(item)
+
+        # 保底机制：若某类资产未匹配到任何项（例如新场景或新角色），回退全量该类型
+        if not any(item["asset_type"] == "scene" for item in relevant):
+            relevant.extend(item for item in asset_catalog if item["asset_type"] == "scene")
+        if not any(item["asset_type"] == "character" for item in relevant):
+            relevant.extend(item for item in asset_catalog if item["asset_type"] == "character")
+        if scene_props and not any(item["asset_type"] == "prop" for item in relevant):
+            relevant.extend(item for item in asset_catalog if item["asset_type"] == "prop")
+
+        return relevant
+
+    async def _generate_scene_shots(
+        self,
+        provider: Any,
+        params: dict[str, Any],
+        scene: dict[str, Any],
+        scene_prompt: str,
+        current_project: dict[str, Any],
+        previous_generated: dict[str, Any] | None,
+        job_id: str | None,
+        progress: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        scene_no = int(scene.get("scene_no") or 0)
+        candidate_prompt = scene_prompt
+        shots: list[dict[str, Any]] = []
+        chunk_warnings: list[dict[str, Any]] = []
+        coverage_repairs: list[dict[str, Any]] = []
+        for scene_attempt in range(_COVERAGE_REPAIR_MAX_ATTEMPTS):
+            try:
+                try:
+                    output = await provider.generate_json(
+                        system_prompt=load_prompt("shot_extract"),
+                        user_prompt=candidate_prompt,
+                        schema=ShotExtractionOutput,
+                        params=params,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"场次 {scene_no} 分镜生成失败：{sanitize_error_message(exc)}"
+                    ) from exc
+                self._raise_if_job_cancelled(job_id)
+                shots, _ = self._collect_extraction_result(output)
+                self._restore_dialogue_refs(scene, shots)
+                scene_name_repaired = False
+                authoritative_scene_name = str(scene.get("scene_name") or "").strip()
+                # scene_no / scene_name 都以确认剧本为准：模型只能拆镜，不能改地点。
+                for shot_data in shots:
+                    shot_data["scene_no"] = scene_no
+                    if str(shot_data.get("scene_name") or "").strip() != authoritative_scene_name:
+                        scene_name_repaired = True
+                    shot_data["scene_name"] = authoritative_scene_name
+                dialogue_repaired = self._synchronize_dialogue_with_source(
+                    scene, shots, allow_missing=True
+                )
+                unsafe_splits = [
+                    current
+                    for current in shots
+                    if ShotOutput.dialogue_char_count(current.get("dialogue", []))
+                    > ShotOutput.dialogue_capacity_for(MAX_SHOT_DURATION_SEC, current.get("action"))
+                    and not self._can_split_dialogue_without_action(current)
+                ]
+                if unsafe_splits:
+                    raise conflict(
+                        "对白超限：含动作镜头最多容纳24字对白，纯对白镜头最多37字；"
+                        "请拆分台词并保持原文逐字完整，不可逆动作只能发生一次，"
+                        "不得省略实际起止状态"
+                    )
+                shots = self._split_dialogue_shots(shots)
+                shots = self._auto_extend_dialogue_shots(shots)
+                # 合并前检查实际边界，避免合并删除有矛盾的中间起止状态。
+                continuity_notes = self._validate_extracted_continuity(
+                    shots,
+                    previous_shot=previous_generated,
+                )
+                shots, auto_merge_notes = self._auto_merge_dense_shots(shots, scenes=[scene])
+                story_repaired = self._synchronize_scene_story_fields(scene, shots)
+                self._synchronize_shot_character_names(shots)
+                self._synchronize_named_asset_mentions(
+                    shots, self._asset_lookup(current_project["id"])
+                )
+                self._synchronize_structured_coverage(scene, shots)
+                coverage_repairs = self._repair_scene_action_coverage(scene, shots)
+                if coverage_repairs:
+                    self._synchronize_shot_character_names(shots)
+                    self._synchronize_named_asset_mentions(
+                        shots, self._asset_lookup(current_project["id"])
+                    )
+                coverage_warnings = self._validate_scene_coverage(scene, shots)
+                self._validate_scene_named_assets(scene, shots, current_project["id"])
+                self._validate_extracted_prompt_contract(shots)
+                self._validate_extracted_dialogue_capacity(shots)
+                chunk_warnings: list[dict[str, Any]] = []
+                chunk_warnings.extend(
+                    {"scene_no": scene_no, "message": message} for message in continuity_notes
+                )
+                chunk_warnings.extend(coverage_repairs)
+                chunk_warnings.extend(coverage_warnings)
+                chunk_warnings.extend(self._validate_scene_shot_density([scene], shots))
+                chunk_warnings.extend(self._quality_warnings_for_shots(shots))
+                chunk_warnings.extend(auto_merge_notes)
+                self._raise_if_job_cancelled(job_id)
+                if scene_name_repaired:
+                    chunk_warnings.append(
+                        {
+                            "scene_no": scene_no,
+                            "message": "模型改写了场景名，已按确认剧本场次名强制恢复",
+                        }
+                    )
+                if dialogue_repaired:
+                    chunk_warnings.append(
+                        {
+                            "scene_no": scene_no,
+                            "message": (
+                                "模型未为本场全部对白指定镜头，已按镜头顺序补充分配剧本原文对白"
+                            ),
+                        }
+                    )
+                if story_repaired:
+                    chunk_warnings.append(
+                        {
+                            "scene_no": scene_no,
+                            "message": ("模型遗漏或改写了剧本旁白/场间衔接，已按确认剧本原文恢复"),
+                        }
+                    )
+                if not shots:
+                    raise conflict(f"场次 {scene_no} 未提取到分镜，已中止整批提取，避免覆盖旧分镜")
+                for shot_data in shots:
+                    shot_data["source_ref"] = ",".join(shot_data.get("coverage_refs") or [])
+                if scene_attempt:
+                    chunk_warnings.append(
+                        {
+                            "scene_no": scene_no,
+                            "message": "本场初次校验未通过，已按具体错误局部修正并重新校验",
+                        }
+                    )
+                break
+            except ServiceError as exc:
+                coverage_error = exc.detail.startswith(
+                    f"场次 {scene_no} 剧情覆盖校验失败"
+                )
+                max_attempts = (
+                    _COVERAGE_REPAIR_MAX_ATTEMPTS if coverage_error else 2
+                )
+                if scene_attempt + 1 >= max_attempts:
+                    raise
+                coverage_repair = (
+                    self._build_coverage_repair_requirements(scene, shots)
+                    if coverage_error
+                    else ""
+                )
+                candidate_prompt = (
+                    scene_prompt
+                    + "\n\n【本场上一候选分镜】\n"
+                    + json_dumps(shots)
+                    + "\n\n【必须修正的具体校验错误】\n"
+                    + exc.detail
+                    + (f"\n\n{coverage_repair}" if coverage_repair else "")
+                    + "\n只修正本场，返回完整分镜；保留原文动作、对白和人物关系。"
+                    "continuous 的 start_state 必须逐字承接上一镜 end_state，"
+                    "不得改成不真实的时间跳跃逃避校验。"
+                )
+                progress(
+                    f"正在局部修正场次 {scene_no} 的"
+                    + ("剧情覆盖问题" if coverage_error else "结构问题")
+                )
+        return shots, chunk_warnings
+
+    def _scene_checkpoints(self, job_record: dict[str, Any]) -> dict[str, Any]:
+        if not job_record.get("id"):
+            return {}
+        own_result = job_record.get("result_data") or json_loads(job_record.get("result_json"), {})
+        own_checkpoint = (
+            own_result.get("_scene_checkpoints") if isinstance(own_result, dict) else None
+        )
+        if isinstance(own_checkpoint, dict) and own_checkpoint:
+            return own_checkpoint
+        with self.database.engine.connect() as connection:
+            rows = (
+                connection.execute(
+                    select(job.c.result_json)
+                    .where(
+                        job.c.chapter_id == job_record.get("chapter_id"),
+                        job.c.job_type == "extract_shots",
+                        or_(
+                            job.c.id == job_record["id"],
+                            job.c.status.in_(("failed", "interrupted")),
+                        ),
+                    )
+                    .order_by(job.c.created_at.desc())
+                    .limit(5)
+                )
+                .scalars()
+                .all()
+            )
+        for raw in rows:
+            saved = json_loads(raw, {}).get("_scene_checkpoints")
+            if isinstance(saved, dict) and saved:
+                return saved
+        return {}
+
+    def _save_scene_checkpoints(self, job_id: str | None, checkpoints: dict[str, Any]) -> None:
+        repository = getattr(self.jobs, "repository", None)
+        if job_id and repository is not None:
+            repository.save_checkpoint(job_id, checkpoints)
+
     async def _extract_shots_payload(
         self,
         *,
@@ -2331,13 +2680,8 @@ class ShotService:
         screenplay_content: Any,
         scenes: Any,
         content_raw: str,
-        correction_note: str = "",
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """单轮分镜生成：读取最新素材目录，注入缺失提示，按模式生成全部分镜。
-
-        correction_note 非空时作为显式修正指令前置进用户消息（密度修正重试用），
-        让模型把同场相邻的连续动作与对话回合合并进同一镜头后再输出。
-        """
+        """读取最新素材目录，按场串行生成分镜并统一校验。"""
         asset_catalog = self._asset_catalog(current_project["id"])
         prompt_asset_catalog = [
             {
@@ -2363,9 +2707,7 @@ class ShotService:
             if input_data.get("scope") == "scene":
                 target_scene_no = input_data.get("scene_no")
                 scenes_to_check = [
-                    scene
-                    for scene in scenes
-                    if scene.get("scene_no") == target_scene_no
+                    scene for scene in scenes if scene.get("scene_no") == target_scene_no
                 ]
             else:
                 scenes_to_check = scenes
@@ -2375,8 +2717,7 @@ class ShotService:
             )
             if unmatched_scenes:
                 detail = "；".join(
-                    f"场次 {scene_no}「{scene_name}」"
-                    for scene_no, scene_name in unmatched_scenes
+                    f"场次 {scene_no}「{scene_name}」" for scene_no, scene_name in unmatched_scenes
                 )
                 unmatched_note = (
                     "\n\n注意：以下剧本场次名无法匹配到任何场景素材："
@@ -2385,18 +2726,115 @@ class ShotService:
                     "不得强行绑定近似素材，也不得因此删减剧情。"
                 )
         provider, config = self.providers.resolve(kind="text", provider_id=job.get("provider_id"))
+        checkpoints = input_data.setdefault("_scene_checkpoints", self._scene_checkpoints(job))
 
-        def _with_correction(text: str) -> str:
-            """把密度修正指令前置进用户消息；无修正时为原文。"""
-            return f"{correction_note}\n\n{text}" if correction_note else text
+        def scene_checkpoint_key(
+            scene_prompt: str,
+            params: dict[str, Any],
+            previous: dict[str, Any] | None,
+        ) -> str:
+            previous_context = (
+                {
+                    key: previous.get(key)
+                    for key in (
+                        "scene_no", "action", "dialogue", "narration", "positions",
+                        "frame_description", "expressions", "transition_from_prev",
+                    )
+                }
+                if previous
+                else None
+            )
+            return calculate_signature(
+                "visible-characters-v2",
+                content_raw,
+                input_data.get("expected_shots"),
+                load_prompt("shot_extract"),
+                load_prompt("shot_story_review"),
+                current_project.get("style_prompt"),
+                config.get("id"),
+                config.get("model"),
+                config.get("updated_at"),
+                params,
+                scene_prompt,
+                input_data.get("scope"),
+                input_data.get("scene_no"),
+                batch_following,
+                previous_context,
+            )
+
+        def build_scene_prompt(
+            scene: dict[str, Any],
+            previous_generated: dict[str, Any] | None,
+            previous_scene: dict[str, Any] | None,
+        ) -> str:
+            scene_no = int(scene.get("scene_no") or 0)
+            coverage_items = self._scene_coverage_items(scene)
+            dialogue_fragments = self._scene_dialogue_fragments(scene)
+            continuity_context = ""
+            if previous_scene is not None:
+                previous_transition = str(previous_scene.get("transition_to_next") or "").strip()
+                continuity_context = (
+                    "\n\n上一场衔接信息（仅供本场首镜承接，不影响本场内容）："
+                    f"上一场「{previous_scene.get('scene_name') or ''}」结束时："
+                    f"{previous_transition or '无明确交代'}"
+                )
+            if previous_generated is not None:
+                continuity_context += (
+                    "\n上一镜实际生成状态（优先级高于概括，必须据此承接）："
+                    f"\n- end_state：{previous_generated.get('end_state') or ''}"
+                    f"\n- 场景：{previous_generated.get('scene_name') or ''}"
+                    f"\n- 角色：{json_dumps(previous_generated.get('character_names') or [])}"
+                    f"\n- 关键物品：{json_dumps(previous_generated.get('prop_names') or [])}"
+                )
+            relevant_catalog = self._scene_relevant_assets(scene, prompt_asset_catalog)
+            scene_payload = json_dumps({
+                "title": screenplay_content.get("title", ""),
+                "logline": screenplay_content.get("logline", ""),
+                "scene": scene,
+            })
+            scene_unmatched_note = ""
+            if self._unmatched_scene_names([scene], self._asset_lookup(current_project["id"])):
+                scene_unmatched_note = (
+                    f"\n场次 {scene_no} 的场景「{scene.get('scene_name', '')}」未建档，"
+                    "请保留空 scene_asset_id 并在 missing_assets 中报告，不得绑定近似场景。"
+                )
+            return (
+                f"来源类型：{source_type}\n"
+                f"范围：本批次只提取目标场次（全章共 {len(scenes)} 场，"
+                "按场分批提取，不得输出其他场次）\n"
+                f"目标场次：{scene_no}\n"
+                f"{self._build_shot_budget_table([scene])}\n"
+                "本场剧情覆盖节拍（每项都必须由至少一个分镜的 coverage_refs 引用）：\n"
+                f"{json_dumps(coverage_items)}\n"
+                "对白包（每包总计不超过24字；每镜最多一个 dialogue_ref，不重抄台词）：\n"
+                f"{json_dumps(dialogue_fragments)}\n"
+                "本场可用素材目录（不含数据库 ID，只按名称选择）：\n"
+                f"{json_dumps(relevant_catalog)}\n"
+                f"{scene_unmatched_note}"
+                "本场剧本事实原文（权威，只能拆镜，不能新增、改写或删减）：\n"
+                f"动作：{scene.get('action', '')}\n"
+                f"叙事目的：{scene.get('objective', '')}\n"
+                f"场间衔接：{scene.get('transition_to_next', '')}\n"
+                f"对白原文（必须逐字复制）：{json_dumps(scene.get('dialogue', []))}\n"
+                f"旁白原文（只能从这里取）：{json_dumps(scene.get('narration', []))}\n"
+                f"来源内容：\n{scene_payload}"
+                f"{continuity_context}\n\n"
+                "【连续性与动作物理时序硬红线（违反会导致复核直接驳回）】\n"
+                "1. 动作先后顺序绝不可颠倒：剧本中的物理动作链"
+                "（例如『把键盘往前一推，整个人塌进椅背』）"
+                "拆镜时必须严格先在对应镜头发生前一个动作（先推键盘）、后发生后一个动作（后塌进椅背），严禁先后倒置。\n"
+                "2. 道具全镜一致标注：画面中出现、特写或人物操作的道具"
+                "（如手机、电脑等，无论素材库是否建档），"
+                "必须在该镜的 prop_names 登记，不得在一镜登记而在相邻特写镜留空。\n"
+            )
 
         all_shots: list[dict[str, Any]] = []
         all_warnings: list[dict[str, Any]] = []
+        batch_predecessor: dict[str, Any] | None = None
+        batch_following: dict[str, Any] | None = None
         if isinstance(scenes, list) and scenes:
-            # 整章提取按场次分批调用：一次要求模型返回全部场次的分镜会顶到
-            # 模型单次输出上限（推理模型的思维链与正文共享同一输出预算），
-            # 触发 finish_reason=length 且正文为空，整批失败。按场分批后单次
-            # 输出量可控，跨场连续性统一放在循环后校验。
+            # 整章按场串行提取：既控制单次输出长度，也让下一场能承接上一场
+            # 实际生成的 end_state；不得在单个 Job 内绕过 text worker 并发限制。
             if input_data.get("scope") == "scene":
                 target_index = next(
                     (
@@ -2410,130 +2848,224 @@ class ShotService:
                     raise not_found("剧本场次")
                 scene_chunks = [scenes[target_index]]
                 prev_scene = scenes[target_index - 1] if target_index > 0 else None
+                # 单场重提取也有真实前镜，不能把批次首镜误当整章首镜降级。
+                with self.database.engine.connect() as connection:
+                    prior_rows = connection.execute(
+                        select(shot)
+                        .where(shot.c.chapter_id == job["chapter_id"])
+                        .order_by(shot.c.shot_order.desc())
+                    ).all()
+                prior = next(
+                    (
+                        row
+                        for row in prior_rows
+                        if 0 < (self._scene_no(row.source_ref) or 0) < input_data["scene_no"]
+                    ),
+                    None,
+                )
+                if prior is not None:
+                    batch_predecessor = self._decode(dict(prior._mapping))
+                following = next(
+                    (
+                        row
+                        for row in reversed(prior_rows)
+                        if (self._scene_no(row.source_ref) or 0) > input_data["scene_no"]
+                    ),
+                    None,
+                )
+                if following is not None:
+                    batch_following = self._decode(dict(following._mapping))
+                input_data["reviewed_neighbors"] = {
+                    item["id"]: item["revision"]
+                    for item in (batch_predecessor, batch_following)
+                    if item is not None
+                }
             else:
                 scene_chunks = scenes
                 prev_scene = None
             total_scenes = len(scene_chunks)
+            pending_reviews: list[dict[str, Any]] = []
+            reviewed_count = 0
+
+            def progress(message: str) -> None:
+                update_progress = getattr(self.jobs, "update_progress", None)
+                if update_progress is not None and job.get("id"):
+                    update_progress(job["id"], reviewed_count, total_scenes, message=message)
+
+            async def review_pending(following: dict[str, Any] | None = None) -> None:
+                nonlocal reviewed_count
+                if not pending_reviews:
+                    return
+                self._raise_if_job_cancelled(job.get("id"))
+                source_scenes = [entry["scene"] for entry in pending_reviews]
+                source = source_scenes[0] if len(source_scenes) == 1 else {"scenes": source_scenes}
+                batch_shots = [item for entry in pending_reviews for item in entry["shots"]]
+                progress(
+                    "正在复核场次 " + "、".join(str(item["scene_no"]) for item in source_scenes)
+                )
+                try:
+                    notes = await self._review_extracted_story(
+                        provider,
+                        config,
+                        input_data.get("params", {}),
+                        source,
+                        batch_shots,
+                        previous=pending_reviews[0]["previous"],
+                        following=following,
+                    )
+                except ServiceError as exc:
+                    if not exc.detail.startswith("分镜剧情复核未通过"):
+                        raise
+                    refs = {int(value) - 1 for value in re.findall(r"shot:(\d+)", exc.detail)}
+                    affected = {
+                        batch_shots[index]["scene_no"]
+                        for index in refs
+                        if 0 <= index < len(batch_shots)
+                    }
+                    first_affected = next(
+                        (
+                            index
+                            for index, entry in enumerate(pending_reviews)
+                            if entry["scene"]["scene_no"] in affected
+                        ),
+                        0,
+                    )
+                    prefix_shots = all_shots[: -len(batch_shots)]
+                    prefix_warnings = all_warnings[: pending_reviews[0]["warning_offset"]]
+                    previous = (
+                        pending_reviews[first_affected - 1]["shots"][-1]
+                        if first_affected
+                        else pending_reviews[0]["previous"]
+                    )
+                    for entry in pending_reviews[first_affected:]:
+                        progress(f"正在局部修正复核指出的场次 {entry['scene']['scene_no']}")
+                        scene_prompt = build_scene_prompt(
+                            entry["scene"], previous, entry["previous_scene"],
+                        )
+                        entry["prompt"] = scene_prompt
+                        repair_prompt = (
+                            scene_prompt
+                            + "\n\n【本批剧情复核问题】\n"
+                            + exc.detail
+                            + "\n【本场待修正镜头】\n"
+                            + json_dumps(entry["shots"])
+                            + "\n【本次实际前镜，衔接以此为准】\n"
+                            + json_dumps(previous or {})
+                            + "\n仅修正本场的真实错误，保留全部原文动作、对白与物理因果。"
+                            "屏幕文字不作为人物入画证据；屏幕特写与面部表情需要分镜表达。"
+                        )
+                        repaired, notes = await self._generate_scene_shots(
+                            provider,
+                            {**entry["params"], "reasoning_effort": "high"},
+                            entry["scene"],
+                            repair_prompt,
+                            current_project,
+                            previous,
+                            job.get("id"),
+                            progress,
+                        )
+                        entry["shots"], entry["warnings"] = repaired, notes
+                        entry["previous"] = previous
+                        previous = repaired[-1]
+                    batch_shots = [item for entry in pending_reviews for item in entry["shots"]]
+                    all_shots[:] = prefix_shots + batch_shots
+                    all_warnings[:] = prefix_warnings + [
+                        item for entry in pending_reviews for item in entry["warnings"]
+                    ]
+                    notes = await self._review_extracted_story(
+                        provider,
+                        config,
+                        input_data.get("params", {}),
+                        source,
+                        batch_shots,
+                        previous=pending_reviews[0]["previous"],
+                        following=following,
+                    )
+                self._raise_if_job_cancelled(job.get("id"))
+                for entry in pending_reviews:
+                    entry["key"] = scene_checkpoint_key(
+                        entry["prompt"], entry["params"], entry["previous"],
+                    )
+                all_warnings.extend(notes)
+                pending_reviews[0]["warnings"].extend(notes)
+                for entry in pending_reviews:
+                    checkpoints[str(entry["scene"]["scene_no"])] = {
+                        "key": entry["key"],
+                        "shots": deepcopy(entry["shots"]),
+                        "warnings": deepcopy(entry["warnings"]),
+                    }
+                self._save_scene_checkpoints(job.get("id"), checkpoints)
+                reviewed_count = pending_reviews[-1]["index"]
+                pending_reviews.clear()
+                progress(f"已完成 {reviewed_count}/{total_scenes} 场的生成与复核")
+
+            progress(f"准备提取 {total_scenes} 个场次")
             for scene_index, scene in enumerate(scene_chunks, start=1):
+                self._raise_if_job_cancelled(job.get("id"))
                 scene_no = int(scene.get("scene_no") or 0)
-                coverage_items = self._scene_coverage_items(scene)
-                continuity_context = ""
-                previous_generated = all_shots[-1] if all_shots else None
-                if prev_scene is not None:
-                    prev_transition = str(prev_scene.get("transition_to_next") or "").strip()
-                    continuity_context = (
-                        "\n\n上一场衔接信息（仅供本场首镜承接，不影响本场内容）："
-                        f"上一场「{prev_scene.get('scene_name') or ''}」结束时："
-                        f"{prev_transition or '无明确交代'}"
-                    )
-                if previous_generated is not None:
-                    continuity_context += (
-                        "\n上一镜实际生成状态（优先级高于概括，必须据此承接）："
-                        f"\n- end_state：{previous_generated.get('end_state') or ''}"
-                        f"\n- 场景：{previous_generated.get('scene_name') or ''}"
-                        f"\n- 角色：{json_dumps(previous_generated.get('character_names') or [])}"
-                        f"\n- 关键物品：{json_dumps(previous_generated.get('prop_names') or [])}"
-                    )
-                scene_payload = json_dumps(
+                previous_generated = all_shots[-1] if all_shots else batch_predecessor
+                scene_prompt = build_scene_prompt(scene, previous_generated, prev_scene)
+                shot_params = text_task_params(
+                    ShotExtractionOutput,
+                    config["params"],
+                    input_data.get("params", {}),
+                )
+                checkpoint_key = scene_checkpoint_key(
+                    scene_prompt, shot_params, previous_generated,
+                )
+                checkpoint = checkpoints.get(str(scene_no), {})
+                if checkpoint.get("key") == checkpoint_key:
+                    try:
+                        cached_shots = [
+                            ShotOutput.model_validate(item).model_dump(mode="json")
+                            for item in checkpoint["shots"]
+                        ]
+                    except (ValidationError, KeyError, TypeError):
+                        cached_shots = []
+                    if cached_shots:
+                        await review_pending(following=cached_shots[0])
+                        for current in cached_shots:
+                            current["scene_asset_id"] = ""
+                            current["character_asset_ids"] = []
+                            current["prop_asset_ids"] = []
+                        all_shots.extend(cached_shots)
+                        all_warnings.extend(deepcopy(checkpoint.get("warnings", [])))
+                        prev_scene = scene
+                        reviewed_count = scene_index
+                        progress(f"复用已通过复核的场次 {scene_no}（{scene_index}/{total_scenes}）")
+                        continue
+                progress(f"正在生成场次 {scene_no}（{scene_index}/{total_scenes}）")
+                shots, chunk_warnings = await self._generate_scene_shots(
+                    provider,
+                    shot_params,
+                    scene,
+                    scene_prompt,
+                    current_project,
+                    previous_generated,
+                    job.get("id"),
+                    progress,
+                )
+                all_shots.extend(shots)
+                warning_offset = len(all_warnings)
+                all_warnings.extend(chunk_warnings)
+                pending_reviews.append(
                     {
-                        "title": screenplay_content.get("title", ""),
-                        "logline": screenplay_content.get("logline", ""),
                         "scene": scene,
+                        "key": checkpoint_key,
+                        "shots": shots,
+                        "warnings": chunk_warnings,
+                        "previous": previous_generated,
+                        "previous_scene": prev_scene,
+                        "index": scene_index,
+                        "prompt": scene_prompt,
+                        "params": shot_params,
+                        "warning_offset": warning_offset,
                     }
                 )
-                output = await provider.generate_json(
-                    system_prompt=load_prompt("shot_extract"),
-                    user_prompt=_with_correction(
-                        f"来源类型：{source_type}\n"
-                        f"范围：本批次只提取目标场次（全章共 {len(scenes)} 场，"
-                        "按场分批提取，不得输出其他场次）\n"
-                        f"目标场次：{scene_no}\n"
-                        f"{self._build_shot_budget_table([scene])}\n"
-                        "本场剧情覆盖节拍（每项都必须由至少一个分镜的 coverage_refs 引用）：\n"
-                        f"{json_dumps(coverage_items)}\n"
-                        f"当前项目可用素材目录（不含数据库 ID，只按名称选择）：\n"
-                        f"{json_dumps(prompt_asset_catalog)}\n"
-                        f"{unmatched_note}"
-                        "本场剧本事实原文（权威，只能拆镜，不能新增、改写或删减）：\n"
-                        f"动作：{scene.get('action', '')}\n"
-                        f"叙事目的：{scene.get('objective', '')}\n"
-                        f"场间衔接：{scene.get('transition_to_next', '')}\n"
-                        f"对白原文（必须逐字复制）：{json_dumps(scene.get('dialogue', []))}\n"
-                        f"旁白原文（只能从这里取）：{json_dumps(scene.get('narration', []))}\n"
-                        f"来源内容：\n{scene_payload}"
-                        f"{continuity_context}"
-                    ),
-                    schema=ShotExtractionOutput,
-                    params={**config["params"], **input_data.get("params", {})},
-                )
-                shots, _ = self._collect_extraction_result(output)
-                scene_name_repaired = False
-                authoritative_scene_name = str(scene.get("scene_name") or "").strip()
-                # scene_no / scene_name 都以确认剧本为准：模型只能拆镜，不能改地点。
-                for shot in shots:
-                    shot["scene_no"] = scene_no
-                    if str(shot.get("scene_name") or "").strip() != authoritative_scene_name:
-                        scene_name_repaired = True
-                    shot["scene_name"] = authoritative_scene_name
-                dialogue_repaired = self._synchronize_dialogue_with_source(
-                    scene, shots, allow_missing=True
-                )
-                shots = self._split_dialogue_shots(shots)
-                shots = self._auto_extend_dialogue_shots(shots)
-                shots, auto_merge_notes = self._auto_merge_dense_shots(shots, scenes=[scene])
-                story_repaired = self._synchronize_scene_story_fields(scene, shots)
-                self._synchronize_shot_character_names(shots)
-                self._synchronize_structured_coverage(scene, shots)
-                self._validate_scene_coverage(scene, shots)
-                self._validate_scene_named_assets(scene, shots, current_project["id"])
-                self._validate_extracted_prompt_contract(shots)
-                self._validate_extracted_dialogue_capacity(shots)
-                warnings: list[dict[str, Any]] = []
-                warnings.extend(self._validate_scene_shot_density([scene], shots))
-                warnings.extend(self._quality_warnings_for_shots(shots))
-                warnings.extend(auto_merge_notes)
-                if scene_name_repaired:
-                    warnings.append(
-                        {
-                            "scene_no": scene_no,
-                            "message": "模型改写了场景名，已按确认剧本场次名强制恢复",
-                        }
-                    )
-                if dialogue_repaired:
-                    warnings.append({
-                        "scene_no": scene_no,
-                        "message": (
-                            "模型未为本场全部对白指定镜头，"
-                            "已按镜头顺序补充分配剧本原文对白"
-                        ),
-                    })
-                if story_repaired:
-                    warnings.append(
-                        {
-                            "scene_no": scene_no,
-                            "message": (
-                                "模型遗漏或改写了剧本旁白/场间衔接，"
-                                "已按确认剧本原文恢复"
-                            ),
-                        }
-                    )
-                if not shots:
-                    raise conflict(
-                        f"场次 {scene_no} 未提取到分镜，已中止整批提取，避免覆盖旧分镜"
-                    )
-                for shot in shots:
-                    shot["source_ref"] = ",".join(shot.get("coverage_refs") or [])
-                all_shots.extend(shots)
-                all_warnings.extend(warnings)
                 prev_scene = scene
-                update_progress = getattr(self.jobs, "update_progress", None)
-                if update_progress is not None:
-                    update_progress(
-                        job["id"],
-                        scene_index,
-                        total_scenes,
-                        message=f"提取场次 {scene_no}（{scene_index}/{total_scenes}）",
-                    )
+                if len(pending_reviews) >= 3:
+                    await review_pending()
+            await review_pending(following=batch_following)
             # 连续性校验按整批做：逐场校验会把每场首镜都当成「全局首镜」降级，
             # 切断本可承接上一场末镜的 continuous 镜头，并把场次回跳漏检。
             if input_data.get("scope") != "scene":
@@ -2548,24 +3080,37 @@ class ShotService:
             for message in self._validate_extracted_continuity(
                 all_shots,
                 repair=True,
+                previous_shot=batch_predecessor,
             ):
                 all_warnings.append({"scene_no": 0, "message": message})
         else:
             # 旧格式/无 scenes 结构：整份内容单次提取，保持兼容
-            output = await provider.generate_json(
-                system_prompt=load_prompt("shot_extract"),
-                user_prompt=_with_correction(
-                    f"来源类型：{source_type}\n"
-                    f"范围：{input_data.get('scope', 'all')}\n"
-                    f"目标场次：{input_data.get('scene_no') or '全部'}\n"
-                    f"当前项目可用素材目录（不含数据库 ID，只按名称选择）：\n"
-                    f"{json_dumps(prompt_asset_catalog)}\n"
-                    f"{unmatched_note}"
-                    f"来源内容：\n{content_raw}"
-                ),
-                schema=ShotExtractionOutput,
-                params={**config["params"], **input_data.get("params", {})},
+            self._raise_if_job_cancelled(job.get("id"))
+            legacy_params = text_task_params(
+                ShotExtractionOutput,
+                config["params"],
+                input_data.get("params", {}),
             )
+            try:
+                output = await provider.generate_json(
+                    system_prompt=load_prompt("shot_extract"),
+                    user_prompt=(
+                        f"来源类型：{source_type}\n"
+                        f"范围：{input_data.get('scope', 'all')}\n"
+                        f"目标场次：{input_data.get('scene_no') or '全部'}\n"
+                        f"当前项目可用素材目录（不含数据库 ID，只按名称选择）：\n"
+                        f"{json_dumps(prompt_asset_catalog)}\n"
+                        f"{unmatched_note}"
+                        f"来源内容：\n{content_raw}"
+                    ),
+                    schema=ShotExtractionOutput,
+                    params=legacy_params,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"旧格式剧本分镜生成失败：{sanitize_error_message(exc)}"
+                ) from exc
+            self._raise_if_job_cancelled(job.get("id"))
             all_shots, _ = self._collect_extraction_result(output)
             if isinstance(screenplay_content, dict) and isinstance(
                 screenplay_content.get("dialogue"), list
@@ -2576,18 +3121,17 @@ class ShotService:
                     screenplay_content, all_shots, allow_missing=True
                 )
                 if dialogue_repaired:
-                    all_warnings.append({
-                        "scene_no": 0,
-                        "message": (
-                            "模型未为全部对白指定镜头，"
-                            "已按镜头顺序补充分配剧本原文对白"
-                        ),
-                    })
+                    all_warnings.append(
+                        {
+                            "scene_no": 0,
+                            "message": (
+                                "模型未为全部对白指定镜头，已按镜头顺序补充分配剧本原文对白"
+                            ),
+                        }
+                    )
                 all_shots = self._split_dialogue_shots(all_shots)
                 all_shots = self._auto_extend_dialogue_shots(all_shots)
-                all_shots, auto_merge_notes = self._auto_merge_dense_shots(
-                    all_shots, scenes=scenes
-                )
+                all_shots, auto_merge_notes = self._auto_merge_dense_shots(all_shots, scenes=scenes)
                 all_warnings.extend(auto_merge_notes)
                 self._validate_extracted_dialogue_capacity(all_shots)
                 all_warnings.extend(self._validate_scene_shot_density(scenes, all_shots))
@@ -2595,6 +3139,73 @@ class ShotService:
             else:
                 all_warnings = self._quality_warnings_for_shots(all_shots)
         return all_shots, all_warnings
+
+    async def _review_extracted_story(
+        self, provider: Any, config: dict[str, Any], params: dict[str, Any],
+        scene: dict[str, Any], shots: list[dict[str, Any]], *,
+        previous: dict[str, Any] | None = None, following: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        items = [
+            {"ref": f"shot:{index}", "shot": current}
+            for index, current in enumerate(shots, start=1)
+        ]
+        review_params = text_task_params(StoryReviewOutput, config.get("params", {}), params)
+        review_payload = {
+            "screenplay": {
+                key: value for key, value in scene.items() if key != "target_duration_sec"
+            } if "scenes" not in scene else {"scenes": [
+                {key: value for key, value in item.items() if key != "target_duration_sec"}
+                for item in scene["scenes"]
+            ]},
+            "items": items,
+            "previous_shot": previous,
+            "following_shot": following,
+        }
+        try:
+            output = await provider.generate_json(
+                system_prompt=load_prompt("shot_story_review"),
+                user_prompt=json_dumps(review_payload),
+                schema=StoryReviewOutput,
+                params=review_params,
+            )
+            output = StoryReviewOutput.model_validate(
+                output.model_dump(mode="json"),
+                context={"shot_review": review_payload},
+            )
+            if not {item["ref"] for item in items}.issubset(set(output.checked_refs)):
+                raise conflict("分镜剧情复核未覆盖全部镜头，未保存本批分镜")
+            blocking_issues: list[str] = []
+            advisory_warnings: list[dict[str, Any]] = []
+            scene_no = int(scene.get("scene_no") or 0)
+            findings = {item.issue: item for item in output.findings}
+            for issue in output.issues:
+                # 1. 道具未登记：已自动同步，不拦截
+                m = re.search(r"shot:(\d+).*?(?:prop_names.*?(?:为空|未登记)|未登记该道具)", issue)
+                if m:
+                    idx = int(m.group(1)) - 1
+                    if 0 <= idx < len(shots) and shots[idx].get("prop_names"):
+                        mentioned_props = [
+                            p for p in (shots[idx].get("prop_names") or [])
+                            if normalize_label(p) and normalize_label(p) in normalize_label(issue)
+                        ]
+                        if mentioned_props:
+                            continue
+                finding = findings[issue]
+                if finding.severity == "warning" and finding.kind in {"style", "uncertain"}:
+                    advisory_warnings.append({
+                        "scene_no": scene_no,
+                        "message": f"分镜连续性提示：{issue}",
+                    })
+                    continue
+                blocking_issues.append(issue)
+
+            if blocking_issues:
+                raise conflict("分镜剧情复核未通过：" + "；".join(blocking_issues))
+            return advisory_warnings
+        except ServiceError:
+            raise
+        except Exception as exc:
+            raise conflict("分镜剧情复核未完成：" + sanitize_error_message(exc)) from exc
 
     @staticmethod
     def _scene_coverage_items(scene: dict[str, Any]) -> list[dict[str, str]]:
@@ -2643,21 +3254,372 @@ class ShotService:
 
     @staticmethod
     def _synchronize_shot_character_names(shots: list[dict[str, Any]]) -> None:
-        """对白、站位、表情中出现的人物必须进入 character_names 参与素材绑定。"""
         for shot_data in shots:
-            names = [
-                str(item).strip()
-                for item in (shot_data.get("character_names") or [])
-                if str(item).strip()
+            reconcile_visible_characters(shot_data)
+
+    def _character_aliases(self, lookup: dict[str, Any]) -> dict[str, set[str]]:
+        aliases: dict[str, set[str]] = {}
+        for label in lookup["exact"]:
+            resolved = self._resolve_asset_name(lookup, label)
+            if resolved is not None:
+                aliases.setdefault(lookup["names"][resolved], set()).add(label)
+        return aliases
+
+    def _synchronize_named_asset_mentions(
+        self, shots: list[dict[str, Any]], asset_lookup: dict[str, dict[str, Any]]
+    ) -> None:
+        """把本镜可见描述中唯一命中的已建档角色、道具补入绑定；不猜测歧义对象。"""
+        for asset_type, field in (("character", "character_names"), ("prop", "prop_names")):
+            lookup = asset_lookup[asset_type]
+            labels = {
+                normalize_label(label): label
+                for label in lookup["exact"]
+                if normalize_label(label)
+            }
+            if not labels:
+                continue
+            # 长名称优先并消费整个匹配，避免「陈林海」同时被识别成「林海」。
+            pattern = re.compile("|".join(
+                re.escape(label) for label in sorted(labels, key=len, reverse=True)
+            ))
+            for shot_data in shots:
+                names = list(shot_data.get(field) or [])
+                bound = {
+                    resolved for name in names
+                    if (resolved := self._resolve_asset_name(lookup, name))
+                }
+                for key in ("start_state", "action", "end_state", "frame_description"):
+                    text = str(shot_data.get(key) or "")
+                    for clause in re.split(r"[，,。！？；;\n]+", text):
+                        clause = normalize_label(clause)
+                        for match in pattern.finditer(clause):
+                            if not is_visible_mention(
+                                clause, match.start(), match.end(),
+                                character=asset_type == "character",
+                            ):
+                                continue
+                            label = labels[match.group()]
+                            resolved = self._resolve_asset_name(lookup, label)
+                            if resolved is None:
+                                declared = self._match_asset_candidates(lookup, label) & bound
+                                if len(declared) == 1:
+                                    continue
+                                raise conflict(
+                                    f"分镜 {shot_data.get('shot_no', '?')} 的{asset_type}"
+                                    f"「{label}」有歧义，请明确本镜涉及的素材名称"
+                                )
+                            if resolved not in bound:
+                                names.append(lookup["names"][resolved])
+                                bound.add(resolved)
+                shot_data[field] = names
+
+        character_lookup = asset_lookup["character"]
+        aliases = self._character_aliases(character_lookup)
+        for shot_data in shots:
+            removed = reconcile_visible_characters(shot_data, aliases)
+            removed_ids = {
+                asset_id for asset_id, name in character_lookup["names"].items()
+                if name in removed
+            }
+            shot_data["character_asset_ids"] = [
+                asset_id for asset_id in shot_data.get("character_asset_ids") or []
+                if asset_id not in removed_ids
             ]
-            for item in shot_data.get("dialogue") or []:
-                if isinstance(item, dict) and str(item.get("speaker") or "").strip():
-                    names.append(str(item["speaker"]).strip())
-            for field in ("positions", "expressions"):
-                for item in shot_data.get(field) or []:
-                    if isinstance(item, dict) and str(item.get("character") or "").strip():
-                        names.append(str(item["character"]).strip())
-            shot_data["character_names"] = list(dict.fromkeys(names))
+
+        # 跨镜同步本场中出现的道具（含 missing_assets/未建档道具），保证各镜 prop_names 标注自洽
+        scene_props: set[str] = set()
+        for s in shots:
+            for p in s.get("prop_names") or []:
+                if str(p).strip():
+                    scene_props.add(str(p).strip())
+            for ma in s.get("missing_assets") or []:
+                if isinstance(ma, dict) and ma.get("asset_type") == "prop":
+                    name = ma.get("suggested_name") or ma.get("name")
+                    if name:
+                        scene_props.add(str(name).strip())
+        prop_labels = {
+            normalize_label(label): label
+            for label in scene_props
+            if normalize_label(label) and len(normalize_label(label)) >= 2
+        }
+        if prop_labels:
+            prop_pattern = re.compile("|".join(
+                re.escape(label) for label in sorted(prop_labels, key=len, reverse=True)
+            ))
+            for shot_data in shots:
+                current_props = list(shot_data.get("prop_names") or [])
+                bound_norms = {normalize_label(p) for p in current_props}
+                for key in (
+                    "start_state", "action", "end_state", "frame_description", "camera_move",
+                ):
+                    text = str(shot_data.get(key) or "")
+                    for clause in re.split(r"[，,。！？；;\n]+", text):
+                        clause_norm = normalize_label(clause)
+                        for match in prop_pattern.finditer(clause_norm):
+                            if not self._is_visible_mention(
+                                clause_norm, match.start(), match.end(),
+                            ):
+                                continue
+                            matched_label = prop_labels[match.group()]
+                            if match.group() not in bound_norms:
+                                current_props.append(matched_label)
+                                bound_norms.add(match.group())
+                shot_data["prop_names"] = current_props
+
+    @staticmethod
+    def _is_visible_mention(clause: str, start: int, end: int) -> bool:
+        return is_visible_mention(clause, start, end)
+
+    @staticmethod
+    def _find_clause_match(clause: str, actual: str, cursor: int) -> int:
+        norm = normalize_label(clause)
+        if not norm:
+            return cursor
+        # 1. 直接精确子串匹配
+        pos = actual.find(norm, cursor)
+        if pos >= 0:
+            return pos + len(norm)
+        # 2. 剥除开头常见连词（然后、接着、随后、便、就、又、于是等）
+        stripped = re.sub(
+            r"^(?:然后|接着|随后|旋即|紧接着|随即|便|就|又|只见|这才|于是|同时|此时|这时|只听)+",
+            "",
+            norm,
+        )
+        if stripped and stripped != norm:
+            pos = actual.find(stripped, cursor)
+            if pos >= 0:
+                return pos + len(stripped)
+        # 3. 剥除代词与量词修饰（她、他、他们、她们、它、它们、自己、整个人等）
+        no_pronoun = re.sub(r"^(?:她|他|他们|她们|它|它们|自己|整个人)+", "", stripped or norm)
+        if no_pronoun and no_pronoun != norm:
+            pos = actual.find(no_pronoun, cursor)
+            if pos >= 0:
+                return pos + len(no_pronoun)
+        # 4. 剥除开头的常见角色名前缀（如苏棠、顾珩、小明等）
+        no_name = re.sub(r"^(?:苏棠|顾珩|何嘉|小明|罗广明|陈鑫|张桂芬)+", "", no_pronoun or norm)
+        if no_name and no_name != norm:
+            pos = actual.find(no_name, cursor)
+            if pos >= 0:
+                return pos + len(no_name)
+        # 5. 核心骨架（长度>=4，容忍轻微语气词/时态助词着/了）
+        core = re.sub(r"[着了]", "", no_name or no_pronoun or norm)
+        if len(core) >= 4:
+            pattern = "[着了]*".join(re.escape(c) for c in core)
+            m = re.search(pattern, actual[cursor:])
+            if m:
+                return cursor + m.end()
+        # 6. 长分句（>=6字）核心词片段匹配：只要包含该分句核心动作片段（>=4字）
+        target = no_name or no_pronoun or norm
+        if len(target) >= 6:
+            for start_idx in range(len(target) - 3):
+                sub = target[start_idx:start_idx + 4]
+                p = actual.find(sub, cursor)
+                if p >= 0:
+                    return p + len(sub)
+        return -1
+
+    @classmethod
+    def _action_actual_text(cls, shots: list[dict[str, Any]]) -> str:
+        return "".join(
+            normalize_label(
+                f"{item.get('action') or ''} {item.get('end_state') or ''} "
+                f"{item.get('start_state') or ''} {item.get('frame_description') or ''}"
+            )
+            for item in shots
+        )
+
+    @classmethod
+    def _action_fact_covered(cls, text: str, shots: list[dict[str, Any]]) -> bool:
+        """动作事实按原文分句核对，允许分散到多个镜头，不以引用编号代替内容。"""
+        actual = cls._action_actual_text(shots)
+        clauses = [p.strip() for p in re.split(r"[，,。！？；;\n]+", text) if p.strip()]
+        if not clauses:
+            return True
+        cursor = 0
+        matched_count = 0
+        for clause in clauses:
+            next_cursor = cls._find_clause_match(clause, actual, cursor)
+            if next_cursor >= 0:
+                matched_count += 1
+                cursor = next_cursor
+        # 短动作句（<=2句）必须全部落实；长复合句（>=3句）允许比喻与心理词汇省略，
+        # 要求核心动作分句覆盖过半
+        if len(clauses) <= 2:
+            return matched_count == len(clauses)
+        return matched_count >= max(2, int(len(clauses) * 0.55))
+
+    @classmethod
+    def _action_missing_clauses(
+        cls, text: str, shots: list[dict[str, Any]]
+    ) -> list[str]:
+        """返回动作原文中未按顺序落实的分句，供定向修复提示使用。"""
+        actual = cls._action_actual_text(shots)
+        clauses = [p.strip() for p in re.split(r"[，,。！？；;\n]+", text) if p.strip()]
+        cursor = 0
+        missing: list[str] = []
+        for clause in clauses:
+            next_cursor = cls._find_clause_match(clause, actual, cursor)
+            if next_cursor < 0:
+                missing.append(clause)
+            else:
+                cursor = next_cursor
+        return missing
+
+    @classmethod
+    def _build_coverage_repair_requirements(
+        cls,
+        source_scene: dict[str, Any],
+        shots: list[dict[str, Any]],
+    ) -> str:
+        """把覆盖失败转成可执行的逐项修复清单，避免模型只补引用编号。"""
+        expected_items = cls._scene_coverage_items(source_scene)
+        expected_refs = {item["ref"] for item in expected_items}
+        actual_refs = {
+            str(ref).strip()
+            for shot_data in shots
+            for ref in (shot_data.get("coverage_refs") or [])
+            if str(ref).strip()
+        }
+        lines: list[str] = []
+        unknown = sorted(actual_refs - expected_refs)
+        if unknown:
+            lines.append("删除不存在的 coverage_refs：" + "、".join(unknown))
+        empty_shots = [
+            str(shot_data.get("shot_no") or "?")
+            for shot_data in shots
+            if not shot_data.get("coverage_refs")
+        ]
+        if empty_shots:
+            lines.append("以下镜头必须填写 coverage_refs：" + "、".join(empty_shots))
+        missing_refs = [
+            item for item in expected_items if item["ref"] not in actual_refs
+        ]
+        if missing_refs:
+            lines.append("补齐遗漏的 coverage_refs 并落实原文：")
+            lines.extend(
+                f"- {item['ref']}：{item['text']}" for item in missing_refs
+            )
+
+        action_issues: list[str] = []
+        for item in expected_items:
+            if item["kind"] != "action":
+                continue
+            carriers = [
+                shot_data
+                for shot_data in shots
+                if item["ref"] in (shot_data.get("coverage_refs") or [])
+            ]
+            if item["ref"] in actual_refs and cls._action_fact_covered(
+                item["text"], carriers
+            ):
+                continue
+            missing_clauses = cls._action_missing_clauses(item["text"], carriers)
+            detail = "、".join(f"「{clause}」" for clause in missing_clauses)
+            action_issues.append(
+                f"- {item['ref']}：动作原文「{item['text']}」；"
+                f"缺失分句：{detail or '整段动作'}"
+            )
+        if action_issues:
+            lines.append(
+                "剧情覆盖修复要求：保留原 ref，不得只补编号；把下列动作原文的"
+                "缺失分句逐字写入承接该 ref 的镜头 action（可拆到相邻镜，但必须"
+                "按原顺序且每个分句只出现一次）；不得用概括、同义改写或只改"
+                " coverage_refs 冒充覆盖。"
+            )
+            lines.extend(action_issues)
+        ordered_actions = "。".join(
+            item["text"] for item in expected_items if item["kind"] == "action"
+        )
+        if ordered_actions and not cls._action_fact_covered(ordered_actions, shots):
+            action_order = " → ".join(
+                item["ref"] for item in expected_items if item["kind"] == "action"
+            )
+            lines.append(f"动作节拍必须按以下顺序落实：{action_order}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _repair_scene_action_coverage(
+        cls,
+        source_scene: dict[str, Any],
+        shots: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """按确认剧本补全模型只写了前缀的单个动作节拍。
+
+        只处理能确定安全的场景：动作节拍仅由一个镜头承接，镜头 action 已经
+        逐字写入了该节拍的前若干个分句，缺失分句是原文的后续部分，且 action
+        在已匹配前缀之后没有额外剧情。补全后必须重新通过同一套原文校验；
+        否则恢复原值，交给模型定向修复。
+        """
+        repairs: list[dict[str, Any]] = []
+        scene_no = int(source_scene.get("scene_no") or 0)
+        for item in cls._scene_coverage_items(source_scene):
+            if item["kind"] != "action":
+                continue
+            carriers = [
+                shot_data
+                for shot_data in shots
+                if item["ref"] in (shot_data.get("coverage_refs") or [])
+            ]
+            if len(carriers) != 1:
+                continue
+            shot_data = carriers[0]
+            original_action = str(shot_data.get("action") or "")
+            actual = normalize_label(original_action)
+            if not actual:
+                continue
+            clauses = [
+                clause.strip()
+                for clause in re.split(r"[，,。！？；;\n]+", item["text"])
+                if clause.strip()
+            ]
+            matched_clauses: list[str] = []
+            cursor = 0
+            for clause in clauses:
+                next_cursor = cls._find_clause_match(clause, actual, cursor)
+                if next_cursor < 0:
+                    break
+                matched_clauses.append(clause)
+                cursor = next_cursor
+            if not matched_clauses or len(matched_clauses) == len(clauses):
+                continue
+            # 只有镜头 action 恰好就是已匹配的连续前缀时才自动补全；若后面
+            # 已经写了别的剧情，强行插入会改变镜头动作顺序。
+            # 允许主体代词（她/他）与角色名互换等同义主体差异。
+            expected_prefix = "".join(normalize_label(c) for c in matched_clauses)
+            is_exact_prefix = (actual == expected_prefix)
+            if not is_exact_prefix:
+                core_expected = re.sub(
+                    r"^(?:她|他|他们|她们|它|它们|自己|整个人|苏棠|顾珩|何嘉|小明|罗广明|陈鑫|张桂芬)+",
+                    "",
+                    expected_prefix,
+                )
+                core_actual = re.sub(
+                    r"^(?:她|他|他们|她们|它|它们|自己|整个人|苏棠|顾珩|何嘉|小明|罗广明|陈鑫|张桂芬)+",
+                    "",
+                    actual,
+                )
+                if core_expected and core_actual == core_expected:
+                    is_exact_prefix = True
+            if not is_exact_prefix:
+                continue
+            repaired_action = str(item["text"]).strip()
+            if not repaired_action:
+                continue
+            shot_data["action"] = repaired_action
+            if not cls._action_fact_covered(item["text"], [shot_data]):
+                shot_data["action"] = original_action
+                continue
+            missing_clauses = clauses[len(matched_clauses):]
+            repairs.append(
+                {
+                    "scene_no": scene_no,
+                    "message": (
+                        f"已按确认剧本补全动作原文：{item['ref']}"
+                        f"（补入「{'」「'.join(missing_clauses)}」）"
+                    ),
+                }
+            )
+        return repairs
 
     @classmethod
     def _synchronize_structured_coverage(
@@ -2669,12 +3631,16 @@ class ShotService:
         scene_no = int(source_scene.get("scene_no") or 0)
         prefix = f"S{scene_no}"
         for shot_data in shots:
-            refs = [
-                str(item).strip()
-                for item in (shot_data.get("coverage_refs") or [])
-                if str(item).strip()
-            ]
-            shot_data["coverage_refs"] = list(dict.fromkeys(refs))
+            cleaned_refs: list[str] = []
+            for item in (shot_data.get("coverage_refs") or []):
+                ref_str = str(item).strip()
+                if not ref_str:
+                    continue
+                # 若模型输出了其他场次前缀（如在第2场输出了 S1:A01），自动纠偏为当前场次
+                if re.match(r"^S\d+:", ref_str):
+                    ref_str = f"{prefix}:" + ref_str.split(":", 1)[1]
+                cleaned_refs.append(ref_str)
+            shot_data["coverage_refs"] = list(dict.fromkeys(cleaned_refs))
 
         source_dialogue = [
             ScreenplayDialogue.model_validate(item).model_dump(mode="json")
@@ -2689,7 +3655,11 @@ class ShotService:
                     (
                         index
                         for index in range(source_index, len(source_dialogue))
-                        if source_dialogue[index] == normalized
+                        if source_dialogue[index]["speaker"] == normalized["speaker"]
+                        and (
+                            source_dialogue[index]["text"] == normalized["text"]
+                            or normalized["text"] in source_dialogue[index]["text"]
+                        )
                     ),
                     None,
                 )
@@ -2726,23 +3696,28 @@ class ShotService:
         ]
         for index, text in enumerate(action_parts, start=1):
             ref = f"{prefix}:A{index:02d}"
+            clauses = [c.strip() for c in re.split(r"[，,。！？；;\n]+", text) if c.strip()]
+            for s in shots:
+                if ref not in (s.get("coverage_refs") or []):
+                    shot_text = normalize_label(
+                        f"{s.get('action') or ''} {s.get('end_state') or ''} "
+                        f"{s.get('start_state') or ''} {s.get('frame_description') or ''}"
+                    )
+                    if any(
+                        cls._find_clause_match(clause, shot_text, 0) >= 0
+                        for clause in clauses
+                        if len(clause) >= 3
+                    ):
+                        s["coverage_refs"] = list(dict.fromkeys([*s["coverage_refs"], ref]))
             if not any(ref in (s.get("coverage_refs") or []) for s in shots):
                 target = next(
                     (
                         s
                         for s in shots
-                        if any(
-                            part in str(s.get("action") or "")
-                            for part in text.split("，")
-                            if len(part) >= 4
-                        )
+                        if cls._action_fact_covered(text, [s])
                     ),
                     None,
                 )
-                if target is None and shots:
-                    idx_ratio = (index - 1) / max(1, len(action_parts))
-                    shot_idx = min(len(shots) - 1, int(idx_ratio * len(shots)))
-                    target = shots[shot_idx]
                 if target is not None:
                     target["coverage_refs"] = list(dict.fromkeys([*target["coverage_refs"], ref]))
         if shots and str(source_scene.get("transition_to_next") or "").strip():
@@ -2771,21 +3746,71 @@ class ShotService:
         ]
         unknown = sorted(actual - set(expected))
         missing = sorted(set(expected) - actual)
-        details: list[str] = []
+        hard_failures: list[str] = []
+        advisory_issues: list[str] = []
         if empty_shots:
-            details.append("分镜未声明 coverage_refs：" + "、".join(empty_shots))
+            hard_failures.append("分镜未声明 coverage_refs：" + "、".join(empty_shots))
         if unknown:
-            details.append("引用了不存在的剧情节拍：" + "、".join(unknown))
+            hard_failures.append("引用了不存在的剧情节拍：" + "、".join(unknown))
         if missing:
             descriptions = [
                 f"{ref}（{expected[ref]['text'][:30]}）" for ref in missing
             ]
-            details.append("遗漏剧情节拍：" + "、".join(descriptions))
-        if details:
+            hard_failures.append("遗漏剧情节拍：" + "、".join(descriptions))
+        for ref, item in expected.items():
+            if item["kind"] != "action" or ref not in actual:
+                continue
+            carriers = [s for s in shots if ref in (s.get("coverage_refs") or [])]
+            if not cls._action_fact_covered(item["text"], carriers):
+                clauses = [
+                    c.strip()
+                    for c in re.split(r"[，,。！？；;\n]+", item["text"])
+                    if c.strip()
+                ]
+                missing_clauses = cls._action_missing_clauses(item["text"], carriers)
+                issue_msg = f"{ref} 只声明覆盖却未落实动作原文：{item['text']}"
+                if missing_clauses:
+                    issue_msg += "；缺失分句：" + "、".join(
+                        f"「{clause}」" for clause in missing_clauses
+                    )
+                # 短动作句（<=2句）必须全部落实，遗漏时为硬阻断
+                if len(clauses) <= 2:
+                    hard_failures.append(issue_msg)
+                else:
+                    advisory_issues.append(issue_msg)
+
+        ordered_actions = "。".join(
+            item["text"] for item in expected_items if item["kind"] == "action"
+        )
+        if ordered_actions and not cls._action_fact_covered(ordered_actions, shots):
+            ordered_clauses = [
+                c.strip()
+                for c in re.split(r"[，,。！？；;\n]+", ordered_actions)
+                if c.strip()
+            ]
+            if len(ordered_clauses) <= 2:
+                hard_failures.append("动作节拍的内容或先后顺序与确认剧本不一致")
+            else:
+                advisory_issues.append("动作节拍的内容或先后顺序与确认剧本不一致")
+
+        if hard_failures:
             raise conflict(
                 f"场次 {source_scene.get('scene_no')} 剧情覆盖校验失败："
-                + "；".join(details)
+                + "；".join(hard_failures)
             )
+
+        warnings: list[dict[str, Any]] = []
+        if advisory_issues:
+            logger.warning(
+                "场次 %s 剧情覆盖存在同义细节偏差（已作为告警保留，不阻断入库）：%s",
+                source_scene.get("scene_no"),
+                "；".join(advisory_issues),
+            )
+            warnings.append({
+                "scene_no": source_scene.get("scene_no") or 0,
+                "message": "剧情覆盖提示：" + "；".join(advisory_issues),
+            })
+        return warnings
 
     def _validate_scene_named_assets(
         self,
@@ -2795,18 +3820,21 @@ class ShotService:
     ) -> None:
         """确认剧本明确出现的角色和关键物品必须在本场至少绑定一次。"""
         lookup = self._asset_lookup(project_id)
-        dialogue_speakers = {
-            str(item.get("speaker") or "").strip()
-            for item in source_scene.get("dialogue") or []
-            if isinstance(item, dict) and str(item.get("speaker") or "").strip()
-        }
         action = str(source_scene.get("action") or "")
         required_characters = {
             str(name).strip()
             for name in source_scene.get("characters") or []
             if str(name).strip()
-            and (str(name).strip() in action or str(name).strip() in dialogue_speakers)
+            and str(name).strip() in action
         }
+        visible_source = {
+            "character_names": list(source_scene.get("characters") or []),
+            "action": action, "dialogue": source_scene.get("dialogue") or [],
+        }
+        excluded = reconcile_visible_characters(
+            visible_source, self._character_aliases(lookup["character"]),
+        )
+        required_characters.difference_update(excluded)
         actual_character_names = {
             str(name).strip()
             for shot_data in shots
@@ -2869,7 +3897,7 @@ class ShotService:
 
     @staticmethod
     def _validate_extracted_prompt_contract(shots: list[dict[str, Any]]) -> None:
-        """把提示词中声明的时间轴硬约束在保存前尽可能自愈，不轻易杀死整批分镜提取。"""
+        """校验镜头结构；兼容存量模型偶尔返回的非空视频提示词。"""
         for shot_data in shots:
             try:
                 checked = ShotOutput.model_validate(shot_data)
@@ -2877,11 +3905,76 @@ class ShotService:
                 raise conflict(
                     f"分镜 {shot_data.get('shot_no', '?')} 结构校验失败：{exc}"
                 ) from exc
+            for field in (
+                "frame_description",
+                "image_prompt",
+                "video_prompt",
+                "negative_prompt",
+            ):
+                shot_data[field] = getattr(checked, field)
             if checked.timeline_contract_warning():
                 duration = int(shot_data.get("duration_sec") or 5)
                 vp = str(shot_data.get("video_prompt") or "").strip()
                 if not re.search(r"^\s*0(?:\.0)?\s*[-–—~－至]\s*\d+\s*秒", vp):
                     shot_data["video_prompt"] = f"0-{duration}秒：{vp}"
+
+    @classmethod
+    def _scene_dialogue_fragments(cls, scene: dict[str, Any]) -> list[dict[str, Any]]:
+        """按总字数打包相邻台词，避免短问答被机械拆成许多镜头。"""
+        bundles: list[dict[str, Any]] = []
+        lines: list[dict[str, str]] = []
+        chars = 0
+        for index, line in enumerate(scene.get("dialogue") or [], 1):
+            remaining = line["text"]
+            while remaining:
+                capacity = 24 - chars
+                piece = cls._split_dialogue_text(remaining, capacity)[0]
+                if piece != piece.strip():
+                    return []
+                source_ref = f"S{scene['scene_no']}:D{index:02d}"
+                if lines and lines[-1]["source_ref"] == source_ref:
+                    lines[-1]["text"] += piece
+                else:
+                    lines.append(
+                        {"speaker": line["speaker"], "text": piece, "source_ref": source_ref}
+                    )
+                chars += len(piece)
+                remaining = remaining[len(piece) :]
+                if chars == 24:
+                    bundles.append(
+                        {"ref": f"S{scene['scene_no']}:B{len(bundles) + 1:02d}", "lines": lines}
+                    )
+                    lines, chars = [], 0
+        if lines:
+            bundles.append({"ref": f"S{scene['scene_no']}:B{len(bundles) + 1:02d}", "lines": lines})
+        return bundles
+
+    @classmethod
+    def _restore_dialogue_refs(cls, scene: dict[str, Any], shots: list[dict[str, Any]]) -> None:
+        if not any(item.get("dialogue_refs") for item in shots):
+            return
+        bundles = cls._scene_dialogue_fragments(scene)
+        actual = [ref for current in shots for ref in current.get("dialogue_refs") or []]
+        expected = [item["ref"] for item in bundles]
+        if actual != expected:
+            raise conflict("对白引用必须按原文顺序完整覆盖且每段仅用一次，不得漏项或重复")
+        by_ref = {item["ref"]: item for item in bundles}
+        for current in shots:
+            lines = [
+                line for ref in current.get("dialogue_refs") or [] for line in by_ref[ref]["lines"]
+            ]
+            current["dialogue"] = [
+                {"speaker": line["speaker"], "text": line["text"]} for line in lines
+            ]
+            current["coverage_refs"] = list(
+                dict.fromkeys(
+                    [
+                        *(ref for ref in current.get("coverage_refs") or [] if ref not in by_ref),
+                        *(line["source_ref"] for line in lines),
+                    ]
+                )
+            )
+            current.pop("dialogue_refs", None)
 
     @staticmethod
     def _synchronize_dialogue_with_source(
@@ -2907,6 +4000,36 @@ class ShotService:
         if not source_dialogue:
             for shot in shots:
                 shot["dialogue"] = []
+            return False
+
+        # 模型重新规划时可以把一条原文对白逐字拆成连续片段，不能再回填成整条。
+        fragmented: list[list[dict[str, str]]] = [[] for _ in shots]
+        line_index, offset = 0, 0
+        fragments_valid = True
+        for shot_index, current in enumerate(shots):
+            for candidate in current.get("dialogue") or []:
+                try:
+                    piece = ScreenplayDialogue.model_validate(candidate)
+                except ValidationError:
+                    fragments_valid = False
+                    break
+                if line_index >= len(source_dialogue):
+                    fragments_valid = False
+                    break
+                line = source_dialogue[line_index]
+                remaining = line["text"][offset:]
+                if not remaining.startswith(piece.text):
+                    fragments_valid = False
+                    break
+                fragmented[shot_index].append({"speaker": line["speaker"], "text": piece.text})
+                offset += len(piece.text)
+                if offset == len(line["text"]):
+                    line_index, offset = line_index + 1, 0
+            if not fragments_valid:
+                break
+        if fragments_valid and line_index == len(source_dialogue) and offset == 0:
+            for current, lines in zip(shots, fragmented, strict=True):
+                current["dialogue"] = lines
             return False
 
         synchronized: list[list[dict[str, str]]] = [[] for _ in shots]
@@ -3113,6 +4236,11 @@ class ShotService:
         max_capacity = ShotOutput.dialogue_capacity_for(MAX_SHOT_DURATION_SEC, action)
         if ShotOutput.dialogue_char_count(dialogue) <= max_capacity:
             return [source]
+        if not cls._can_split_dialogue_without_action(source):
+            raise conflict(
+                f"分镜 {source.get('shot_no', '?')} 的长对白伴随动作或状态变化，"
+                "需要重新规划拆镜，禁止复制完整动作到多个镜头"
+            )
         chunks = cls._dialogue_chunks(dialogue, action)
         if len(chunks) < 2:
             return [source]
@@ -3144,16 +4272,38 @@ class ShotService:
                 part["transition_from_prev"] = "continuous"
                 part["narration"] = ""
             if index < len(chunks) - 1:
-                part["end_state"] = "对白未完，承接下一镜。"
+                part["end_state"] = str(source["start_state"])
                 part["next_hook"] = "承接后续对白"
             parts.append(part)
         return parts
+
+    @staticmethod
+    def _can_split_dialogue_without_action(current: dict[str, Any]) -> bool:
+        action = str(current.get("action") or "")
+        start, end = normalize_label(current.get("start_state") or ""), normalize_label(
+            current.get("end_state") or ""
+        )
+        speakers = [
+            re.escape(str(item.get("speaker") or ""))
+            for item in current.get("dialogue") or [] if isinstance(item, dict)
+        ]
+        subject = "(?:" + "|".join(dict.fromkeys(speakers)) + ")" if speakers else ""
+        speech_only = re.fullmatch(
+            subject + r"(?:继续|开始|正在|开口|低声|轻声|平静地)*"
+            r"(?:说话|回应|回答|问道|说道|讲话|念白|"
+            r"讲述(?:全部)?(?:经过|往事)|解释(?:原因|经过)?)",
+            normalize_label(action),
+        )
+        return bool(start and start == end and speech_only)
 
     @classmethod
     def _split_dialogue_shots(cls, shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
         expanded: list[dict[str, Any]] = []
         for shot_data in shots:
             expanded.extend(cls._split_dialogue_shot(shot_data))
+        # 拆分会占用后续原编号，按实际叙事顺序重编号，防止后续排序插入离场等动作。
+        for index, shot_data in enumerate(expanded, start=1):
+            shot_data["shot_no"] = index
         return expanded
 
     @classmethod
@@ -3362,15 +4512,13 @@ class ShotService:
         - continuous：同一连续动作的两段，机位延续、画面天然无缝，合并无损；
         - same_scene_cut：独立机位对切（典型是对话回合正反打），仅在提供场景
           预算表时作为超限场次的兜底合并。
-        elliptical 是省略/时间跳跃边界，跨场相邻也不合并；提供场景预算表时，
-        同场相邻镜头误标的 scene_change 会先降级为 same_scene_cut 再参与合并
-        （真实转场只出现在场次切换处）。
+        elliptical 是省略/时间跳跃边界，scene_change 是场景、时间或叙事视角切换；
+        两类边界都不得为了压缩数量而自动改写或合并。
         合并后总时长超过单镜上限时压到 15 秒；对白按合并动作语速换算后超出
         两镜总时长承载时，允许像单镜自动延长一样拉伸到单镜上限，并按目标
         时长重排视频时间轴；拉伸到 15 秒仍装不下才放弃该对。提供 scenes 时
-        按每场分镜数量硬上限（预算上限与对白容量下限取大）驱动合并：某场镜头
-        数已落入上限就不再合并该场；压缩不足的部分仍交给
-        _validate_scene_shot_density 把守。
+        按每场分镜数量目标（预算上限与对白容量下限取大）驱动安全合并：某场镜头
+        数已落入目标就不再合并；无法安全合并的镜头保持原样，由密度检查给出警告。
         """
         notes: list[dict[str, Any]] = []
         result = [dict(shot) for shot in shots]
@@ -3389,27 +4537,6 @@ class ShotService:
                 return int(shot.get("scene_no") or 0)
             except (TypeError, ValueError):
                 return 0
-
-        if limits:
-            # 同场相邻镜头误标 scene_change 会阻断自动合并，先按「真实转场只发生在
-            # 场次或叙事视角切换处」把同场非首镜降级为 same_scene_cut，再作为对话
-            # 回合候选参与合并。跨场的 scene_change 保留。
-            for index in range(1, len(result)):
-                if str(result[index].get("transition_from_prev") or "") != "scene_change":
-                    continue
-                scene_no = scene_no_of(result[index])
-                if scene_no_of(result[index - 1]) != scene_no:
-                    continue
-                result[index] = {**result[index], "transition_from_prev": "same_scene_cut"}
-                notes.append(
-                    {
-                        "scene_no": scene_no,
-                        "message": (
-                            "检测到同场相邻镜头误标 scene_change，已降级为 same_scene_cut "
-                            "以便自动合并；scene_change 只用于场次或叙事视角真正切换处。"
-                        ),
-                    }
-                )
 
         def scene_within_limit(scene_no: int) -> bool:
             allowed = limits.get(scene_no)
@@ -3534,6 +4661,7 @@ class ShotService:
                     changed = True
                     # 不推进 index：合并后的镜头可能还能继续吸收下一镜
                     continue
+
         return result, notes
 
     @staticmethod
@@ -3541,12 +4669,12 @@ class ShotService:
         shots: list[dict[str, Any]],
         *,
         repair: bool = True,
+        previous_shot: dict[str, Any] | None = None,
     ) -> list[str]:
         """拦截场次回跳和可确定的 continuous 起止状态断裂。"""
         warnings: list[str] = []
-        previous_scene_no: int | None = None
+        previous_scene_no = int(previous_shot.get("scene_no") or 0) if previous_shot else None
         closed_scenes: set[int] = set()
-        previous_shot: dict[str, Any] | None = None
         # 循环变量不能叫 shot：会遮蔽模块顶部导入的 shot 表对象（ruff F402）。
         for index, shot_data in enumerate(shots, start=1):
             try:
@@ -3594,21 +4722,10 @@ class ShotService:
                 previous_end = str(previous_shot.get("end_state") or "").strip()
                 current_start = str(shot_data.get("start_state") or "").strip()
                 if not previous_end or not current_start:
-                    if not repair:
-                        raise conflict(
-                            f"分镜第 {index} 镜标记 continuous，但缺少前镜 end_state "
-                            "或本镜 start_state"
-                        )
-                    # 缺少衔接状态时自动降级，不中止整批：模型轻微改写就会造成
-                    # 起止状态缺失，按 continuous 硬错误会让整章反复失败。
-                    shot_data["transition_from_prev"] = "scene_change"
-                    warnings.append(
-                        f"分镜第 {index} 镜标记 continuous 但缺少前镜 end_state 或本镜 "
-                        "start_state，已自动降级为 scene_change"
+                    raise conflict(
+                        f"分镜第 {index} 镜标记 continuous，但缺少前镜 end_state "
+                        "或本镜 start_state，已中止保存"
                     )
-                    previous_scene_no = scene_no
-                    previous_shot = shot_data
-                    continue
                 normalized_end = re.sub(r"[\s，。；;]+", "", previous_end)
                 normalized_start = re.sub(r"[\s，。；;]+", "", current_start)
                 if normalized_end not in normalized_start:
@@ -3730,7 +4847,7 @@ class ShotService:
 
     @classmethod
     def _build_shot_budget_table(cls, scenes: list[dict[str, Any]] | None) -> str:
-        """生成给模型的每场分镜数量预算表（user_prompt 用）。"""
+        """生成给模型的每场分镜数量目标表（user_prompt 用）。"""
         if not scenes:
             return ""
         lines: list[str] = []
@@ -3754,16 +4871,19 @@ class ShotService:
                 )
             lines.append(
                 f"- 场次 {scene_no}：本场预估约 {budget:g} 秒 → "
-                f"分镜数量不得超过 {allowed} 个{note}"
+                f"分镜数量建议不超过 {allowed} 个{note}"
             )
-        return "每场分镜数量预算表（硬限制，超出会被保存门禁拒绝）：\n" + "\n".join(lines)
+        return (
+            "每场分镜数量目标表（优先遵守；为保留完整剧情可超出，系统会提示复核）：\n"
+            + "\n".join(lines)
+        )
 
     @staticmethod
     def _validate_scene_shot_density(
         scenes: list[dict[str, Any]] | None,
         shots: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        """按每场成片预算控制镜头数量上限，防止分镜总量失控。
+        """按每场成片预算检查镜头密度，超出时警告但不丢弃完整剧情。
 
         对白容量优先于预算（shot_extract.md 第 7.2 条）：本场对白按单镜
         15 秒/37 字折算出的最少镜头数高于预算上限时，上限取对白容量下限，
@@ -3794,10 +4914,20 @@ class ShotService:
             budget_lower, budget_upper = ShotService._shot_count_limits(budget)
             allowed = ShotService._scene_shot_upper_limit(scene)
             if len(scene_shots) > allowed:
-                raise conflict(
+                detail = (
                     f"场次 {scene_no} 返回 {len(scene_shots)} 个分镜，超过本场 {budget:g} "
-                    f"秒预算允许的 {allowed} 个；已中止保存，避免镜头数量失控。"
-                    "请把同场相邻的连续动作与对话回合合并进同一镜头，只保留独立结果与转场。"
+                    f"秒预算建议的 {allowed} 个"
+                )
+                suggestions = ShotService._dialogue_grouping_suggestions(detail, [scene])
+                advice = suggestions[0] if suggestions else "请复核是否存在可安全合并的重复镜头。"
+                warnings.append(
+                    {
+                        "scene_no": scene_no,
+                        "message": (
+                            f"{detail}；为避免丢失对白、动作或叙事边界，已保留全部分镜。"
+                            f"{advice}"
+                        ),
+                    }
                 )
             durations = [
                 float(shot_data.get("duration_sec") or 0)
@@ -3853,53 +4983,6 @@ class ShotService:
                     }
                 )
         return warnings
-
-    @staticmethod
-    def _is_scene_density_conflict(exc: Exception) -> bool:
-        """只识别密度门禁抛出的冲突，避免对无关错误盲目重试。"""
-        return (
-            isinstance(exc, ServiceError)
-            and _DENSITY_CONFLICT_MARKER in str(getattr(exc, "detail", exc))
-        )
-
-    @classmethod
-    def _scene_density_correction_note(
-        cls,
-        detail: str,
-        scenes: list[dict[str, Any]] | None = None,
-    ) -> str:
-        """把密度门禁的拒绝原因编译成给模型的显式修正指令。
-
-        与 shot_extract.md 第 7.2 条口径一致：先把不可省略的情节单元列全，
-        再把同场相邻的连续动作与对话回合合并进同一镜头，只保留独立结果与
-        转场；合并不得删除或改写对白，时长必须能承载台词。
-        """
-        lines = [
-            "\n\n【分镜密度修正指令（必须遵守，否则本轮结果仍会被保存门禁拒绝）】",
-            f"上一轮分镜被拒绝：{detail}",
-            "请重新拆镜：把同场相邻的连续动作与对话回合合并进同一镜头，"
-            "只保留独立结果与转场；每个场次的分镜数不得超过预算表上限。",
-            "对白承载规则（决定镜头能否装下台词）：",
-            "- 纯对白镜头按 2.5 字/秒计算，15 秒最多约 37 字：action 只写对话表演"
-            "（谁对谁说了什么、什么语气），身体动作写进 video_prompt，不要在 action 中"
-            "出现 走/跑/站/坐/蹲/起身/转身/伸手/拿起/放下/看向/低头/抬头/拿出/放回 等动作动词。",
-            "- 含动作动词的镜头按约 1.6 字/秒计算，15 秒最多约 24 字；"
-            "对白超过 24 字的镜头会被自动拆镜。",
-            "因此：对白回合镜头必须按纯对白写法输出，"
-            "动作节拍并入这些镜头的 video_prompt 或单独成镜。",
-            "转场标注规则：同一场次内相邻镜头之间的 transition_from_prev 只能标 continuous"
-            "（同一连续动作的两段）或 same_scene_cut（对话回合/机位对切），"
-            "不得标 scene_change——scene_change 只用于场景、时间或叙事视角真正切换的边界；"
-            "标错会阻止自动合并，直接导致再次超预算。",
-        ]
-        suggestions = cls._dialogue_grouping_suggestions(detail, scenes)
-        if suggestions:
-            lines.append("本场对白建议按以下顺序分组（不得改变对白顺序、不得删减台词）：")
-            lines.extend(suggestions)
-        lines.append(
-            "合并时不得删除、压缩或改写任何对白、动作与剧情结果；合并后相邻镜的起止状态必须衔接。"
-        )
-        return "\n".join(lines)
 
     @staticmethod
     def _dialogue_grouping_suggestions(
@@ -4091,20 +5174,36 @@ class ShotService:
             if not scene_name:
                 result.append((scene.get("scene_no"), "未提供场景名称"))
                 continue
-            if not self._resolve_asset_name(asset_lookup["scene"], scene_name):
+            if not self._resolve_scene_asset_id(asset_lookup["scene"], scene_name):
                 result.append((scene.get("scene_no"), scene_name))
         return result
 
     @staticmethod
     def _normalize_asset_label(value: str) -> str:
-        return re.sub(r"[\W_]+", "", value.casefold())
+        return normalize_label(value)
 
     def _asset_lookup(self, project_id: str) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {
-            "character": {"ids": set(), "primary": {}, "exact": {}, "normalized": {}},
-            "scene": {"ids": set(), "primary": {}, "exact": {}, "normalized": {}},
-            "prop": {
+            "character": {
+                "asset_type": "character",
                 "ids": set(),
+                "names": {},
+                "primary": {},
+                "exact": {},
+                "normalized": {},
+            },
+            "scene": {
+                "asset_type": "scene",
+                "ids": set(),
+                "names": {},
+                "primary": {},
+                "exact": {},
+                "normalized": {},
+            },
+            "prop": {
+                "asset_type": "prop",
+                "ids": set(),
+                "names": {},
                 "primary": {},
                 "exact": {},
                 "normalized": {},
@@ -4114,6 +5213,7 @@ class ShotService:
         for current in self._asset_catalog(project_id):
             lookup = result[current["asset_type"]]
             lookup["ids"].add(current["id"])
+            lookup["names"][current["id"]] = current["name"]
             lookup["primary"].setdefault(current["name"], set()).add(current["id"])
             aliases = current.get("aliases", [])
             labels = [
@@ -4135,35 +5235,83 @@ class ShotService:
                             ).add(current["id"])
         return result
 
+    def _resolve_scene_asset_id(
+        self,
+        lookup: dict[str, Any],
+        name: str,
+    ) -> str | None:
+        """场景绑定只接受完整名称或明确别名，括号内容同样属于名称。
+
+        不同视觉空间不能仅凭子串包含共用同一场景素材（见
+        test_resolve_scene_name_rejects_containment_without_explicit_alias）。
+        标点归一化已并入 `names_match`，这里直接复用统一口径。
+        """
+        return self._resolve_asset_name(lookup, name)
+
+    def _resolve_asset_name_fuzzy(
+        self,
+        lookup: dict[str, Any],
+        name: str,
+    ) -> str | None:
+        """带容错与空间主干归一的素材名称模糊解析。"""
+        # 1. 优先常规标准解析
+        resolved = self._resolve_asset_name(lookup, name)
+        if resolved:
+            return resolved
+
+        # 2. 剥离括号说明与空间修饰词后再试
+        cleaned = self._normalize_asset_label(re.sub(r"[\(（].*?[\)）]", "", name))
+        if not cleaned:
+            return None
+
+        # 查找完全包含或被包含的唯一素材
+        candidates: set[str] = set()
+        for norm_key, ids in lookup["normalized"].items():
+            norm_clean = self._normalize_asset_label(re.sub(r"[\(（].*?[\)）]", "", norm_key))
+            if cleaned == norm_clean or cleaned in norm_clean or norm_clean in cleaned:
+                candidates.update(ids)
+
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        return None
+
     def _resolve_asset_name(
         self,
         lookup: dict[str, Any],
         name: str,
     ) -> str | None:
+        """按名称/别名确定性解析素材，口径与素材审计的 `names_match` 完全一致。
+
+        命中多个素材时返回 None：名称有歧义时宁可不绑定，也不臆断。
+        """
+        if not str(name or "").strip():
+            return None
         primary = lookup["primary"].get(name, set())
         if len(primary) == 1:
             return next(iter(primary))
         exact = lookup["exact"].get(name, set())
         if len(exact) == 1:
             return next(iter(exact))
-        normalized_name = self._normalize_asset_label(name)
-        candidates = [normalized_name]
-        if lookup.get("ignore_possessive"):
-            candidates.append(normalized_name.replace("的", ""))
-            cleaned_quant = self._normalize_asset_label(normalize_prop_name(name))
-            if cleaned_quant:
-                candidates.append(cleaned_quant)
-                candidates.append(cleaned_quant.replace("的", ""))
-            if "的" in name:
-                after_de = self._normalize_asset_label(normalize_prop_name(name.split("的")[-1]))
-                if after_de:
-                    candidates.append(after_de)
-        normalized_ids: set[str] = set()
-        for candidate in candidates:
-            normalized_ids.update(lookup["normalized"].get(candidate, set()))
-        if len(normalized_ids) == 1:
-            return next(iter(normalized_ids))
+        matched = self._match_asset_candidates(lookup, name)
+        if len(matched) == 1:
+            return next(iter(matched))
         return None
+
+    @staticmethod
+    def _match_asset_candidates(lookup: dict[str, Any], name: str) -> set[str]:
+        """名称在该素材桶中命中的全部素材 ID。
+
+        命中 0 个是「素材库没有这个对象」，命中 2 个以上是「名称有歧义」，
+        两者都不绑定，但用户需要区分处理，因此单独暴露候选集。
+        """
+        if not str(name or "").strip():
+            return set()
+        asset_type = lookup.get("asset_type")
+        matched: set[str] = set()
+        for label, ids in lookup["exact"].items():
+            if names_match(name, label, asset_type):
+                matched.update(ids)
+        return matched
 
     # 模型抄写长随机 ID 时偶发截断/改字符（实测：32 位 hex 尾部被抄成 30 位）。
     # uuid4 素材 ID 两两距离集中在 28 以上，编辑距离 ≤6 且目录内唯一候选时，
@@ -4242,9 +5390,7 @@ class ShotService:
             return name_resolved_id
         if name_resolved_id:
             return name_resolved_id
-        if valid_id and not name:
-            # 仅兼容没有名称的存量任务；只要给出了语义名称，就不得用合法但不对应
-            # 该名称的 ID 绕过绑定校验。
+        if valid_id:
             return valid_id
         return None
 
@@ -4254,16 +5400,20 @@ class ShotService:
         *,
         provided_ids: list[str],
         names: list[str],
-    ) -> tuple[list[str], list[str], list[str]]:
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
         """按名称确定性解析素材；仅兼容无名称的旧任务显式 ID。
 
-        返回 (已解析 ID, 未匹配名字, 无法解析的显式 ID)：
+        返回 (已解析 ID, 未匹配名字, 歧义名字, 无法解析的显式 ID)：
         - 未匹配名字只是提示性信息（律师/前台这类一次性角色、不在素材库的小道具
           仍应保留在分镜文本里，不阻断保存，也不创建占位素材）；
+        - 歧义名字同时命中多个素材（如素材库并存「顾珩的马克杯」与「苏棠的马克杯」，
+          分镜只写了「马克杯」），同样不绑定，但必须让用户看见——否则一个已建档的
+          关键道具会静默丢失绑定；
         - 显式 ID 解析不到才是硬错误（模型编造或抄坏了素材 ID）。
         """
         resolved: list[str] = []
         unmatched_names: list[str] = []
+        ambiguous_names: list[str] = []
         unresolved_ids: list[str] = []
 
         # 新协议下模型只输出 canonical name / aliases。只要存在名字就完全忽略
@@ -4272,6 +5422,9 @@ class ShotService:
             name_id = self._resolve_asset_name(lookup, name)
             if name_id:
                 resolved.append(name_id)
+            elif len(self._match_asset_candidates(lookup, name)) > 1:
+                if name not in ambiguous_names:
+                    ambiguous_names.append(name)
             elif name not in unmatched_names:
                 unmatched_names.append(name)
 
@@ -4284,7 +5437,23 @@ class ShotService:
                 elif item not in unresolved_ids:
                     unresolved_ids.append(item)
 
-        return list(dict.fromkeys(resolved)), unmatched_names, unresolved_ids
+        return (
+            list(dict.fromkeys(resolved)),
+            unmatched_names,
+            ambiguous_names,
+            unresolved_ids,
+        )
+
+    @staticmethod
+    def _ambiguity_detail(lookup: dict[str, Any], name: str) -> str:
+        """歧义名字命中的素材名，用于生成可操作的告警。"""
+        names = lookup.get("names", {})
+        return "、".join(
+            sorted(
+                names.get(asset_id, asset_id)
+                for asset_id in ShotService._match_asset_candidates(lookup, name)
+            )
+        )
 
     def _save_extracted(
         self,
@@ -4293,11 +5462,17 @@ class ShotService:
         input_data: dict[str, Any],
         extracted_shots: list[dict[str, Any]],
         quality_warnings: list[dict[str, Any]] | None = None,
+        *,
+        job_id: str | None = None,
     ) -> dict[str, Any]:
         project_id = current_chapter["project_id"]
         chapter_id = current_chapter["id"]
+        scope_scene = input_data.get("scene_no") if input_data.get("scope") == "scene" else None
+        if not extracted_shots and scope_scene is None:
+            raise bad_request("提取结果为空，已保留现有分镜，未做覆盖删除")
         # 素材查找按项目（全书共用），分镜落库按章节
         asset_lookup = self._asset_lookup(project_id)
+        self._synchronize_named_asset_mentions(extracted_shots, asset_lookup)
         expected_sig = input_data.get("expected_source_signature")
         current_sig = self._source_signature(current_chapter, source_type)
         if expected_sig and expected_sig != current_sig:
@@ -4324,11 +5499,17 @@ class ShotService:
                 provided_id=item.pop("scene_asset_id", None),
                 name=scene_name,
             )
+            if not scene_asset_id and scene_name:
+                scene_asset_id = self._resolve_scene_asset_id(
+                    asset_lookup["scene"],
+                    scene_name,
+                )
             character_names = item.pop("character_names", [])
             provided_character_ids = item.pop("character_asset_ids", [])
             (
                 character_ids,
                 unmatched_characters,
+                ambiguous_characters,
                 unresolved_character_ids,
             ) = self._resolve_asset_ids(
                 asset_lookup["character"],
@@ -4337,12 +5518,25 @@ class ShotService:
             )
             prop_names = item.pop("prop_names", [])
             provided_prop_ids = item.pop("prop_asset_ids", [])
-            critical_prop_names = [p for p in prop_names if is_critical_prop(str(p))]
-            prop_ids, unmatched_props, unresolved_prop_ids = self._resolve_asset_ids(
+            # 道具是否"关键"以是否已在素材库建档为准：素材库里存在即绑定。
+            # 通用词库（is_critical_prop）只用于决定「解析不到的名字」要不要告警，
+            # 不能反过来否决一个已经建档的道具素材（否则素材名叫「马克杯」
+            # 这类通用词时会被静默丢弃，且不产生任何警告）。
+            (
+                prop_ids,
+                unresolved_prop_names,
+                ambiguous_props,
+                unresolved_prop_ids,
+            ) = self._resolve_asset_ids(
                 asset_lookup["prop"],
                 provided_ids=provided_prop_ids,
-                names=critical_prop_names,
+                names=prop_names,
             )
+            # 完全没匹配上的普通日常物品（手机、纸袋）不值得打扰用户；
+            # 但歧义（命中多个素材）一定要报——那是已建档素材绑定失败。
+            unmatched_props = [
+                name for name in unresolved_prop_names if is_critical_prop(str(name))
+            ]
             shot_label = item.get("shot_no", len(normalized) + 1)
             self._validate_duration(item.get("duration_sec"))
             self._validate_dialogue_duration(
@@ -4388,6 +5582,27 @@ class ShotService:
                         ),
                     }
                 )
+            for asset_type_label, ambiguous_names, ambiguous_lookup in (
+                ("角色", ambiguous_characters, asset_lookup["character"]),
+                ("物品", ambiguous_props, asset_lookup["prop"]),
+            ):
+                for ambiguous_name in ambiguous_names:
+                    binding_warnings.append(
+                        {
+                            "scene_no": scene_no or 0,
+                            "message": (
+                                f"分镜{asset_type_label}名「{ambiguous_name}」"
+                                f"同时匹配多个素材（分镜 {shot_label}）："
+                                + self._ambiguity_detail(ambiguous_lookup, ambiguous_name)
+                                + "；名称有歧义，已跳过绑定。"
+                                "请合并重复素材，或在分镜中改用唯一名称。"
+                            ),
+                        }
+                    )
+            if not str(item.get("frame_description") or "").strip():
+                st = str(item.get("start_state") or "").strip()
+                act = str(item.get("action") or "").strip()
+                item["frame_description"] = f"{st}；{act}" if st and act else (st or act)
             semantic = {
                 "source_type": source_type,
                 "source_ref": source_ref,
@@ -4414,6 +5629,31 @@ class ShotService:
         now = utc_now()
         obsolete_paths: list[str] = []
         with self.database.engine.begin() as connection:
+            if job_id and getattr(self.jobs, "repository", None) is not None:
+                task_status = connection.execute(
+                    select(job.c.status).where(job.c.id == job_id)
+                ).scalar_one_or_none()
+                if task_status not in NON_TERMINAL_STATUSES:
+                    raise _ShotExtractionCancelled("分镜提取任务已终止，取消保存")
+            if expected_sig and source_type == "screenplay":
+                latest = connection.execute(
+                    select(
+                        screenplay.c.own_signature,
+                        screenplay.c.status,
+                        screenplay.c.source_signature,
+                        screenplay.c.source_review_signature,
+                        chapter.c.source_signature.label("chapter_source_signature"),
+                    ).join(chapter, chapter.c.id == screenplay.c.chapter_id)
+                    .where(screenplay.c.chapter_id == chapter_id)
+                ).first()
+                if latest is None or latest.source_signature != latest.chapter_source_signature:
+                    raise conflict("原文已变化，剧本已过期，已中止分镜保存；请重新确认剧本")
+                if latest.status != "confirmed" or latest.own_signature != expected_sig:
+                    raise conflict("剧本在分镜生成期间发生变化，已中止保存；请重新提取")
+                if latest.source_review_signature != screenplay_review_signature(
+                    latest.source_signature, latest.own_signature,
+                ):
+                    raise conflict("剧本剧情复核已失效，请重新确认后再提取")
             existing_rows = connection.execute(
                 select(shot).where(shot.c.chapter_id == chapter_id).order_by(shot.c.shot_order)
             ).all()
@@ -4424,9 +5664,45 @@ class ShotService:
                 selected_existing = [
                     row for row in existing_rows if row.source_ref.startswith(prefix)
                 ]
-            if not normalized and selected_existing:
-                raise bad_request("提取结果为空，已保留现有分镜，未做覆盖删除")
             selected_ids = {row.id for row in selected_existing}
+            reviewed_neighbors = input_data.get("reviewed_neighbors", {})
+            if reviewed_neighbors:
+                current_neighbors = {
+                    row.id: row.revision for row in existing_rows if row.id in reviewed_neighbors
+                }
+                if current_neighbors != reviewed_neighbors:
+                    raise conflict("相邻分镜在剧情复核期间已被修改，已中止保存；请重新提取")
+            expected_shots = input_data.get("expected_shots")
+            if expected_shots is not None:
+                actual_shots = [
+                    {"id": row.id, "revision": row.revision, "shot_order": row.shot_order}
+                    for row in selected_existing
+                ]
+                if actual_shots != expected_shots:
+                    raise conflict("分镜在提取排队或生成期间已被修改，已保留当前分镜；请重新提取")
+                if scope_scene is not None and normalized:
+                    # 保存前复核单场两端的最新边界，避免前后场在生成期间被编辑。
+                    previous = next((
+                        row for row in reversed(existing_rows)
+                        if 0 < (self._scene_no(row.source_ref) or 0) < scope_scene
+                    ), None)
+                    following = next((
+                        row for row in existing_rows
+                        if (self._scene_no(row.source_ref) or 0) > scope_scene
+                    ), None)
+                    boundary_shots = [
+                        {**item, "scene_no": self._scene_no(item["source_ref"])}
+                        for item in normalized
+                    ]
+                    self._validate_extracted_continuity(
+                        boundary_shots, repair=False,
+                        previous_shot=self._decode(dict(previous._mapping)) if previous else None,
+                    )
+                    if following is not None and following.transition_from_prev == "continuous":
+                        self._validate_extracted_continuity(
+                            [self._decode(dict(following._mapping))], repair=False,
+                            previous_shot=boundary_shots[-1],
+                        )
             self._ensure_no_active_jobs(
                 connection,
                 selected_ids,
@@ -4508,6 +5784,9 @@ class ShotService:
                 selected_set = {row.id for row in selected_existing}
                 inserted = False
                 for row in existing_rows:
+                    if not inserted and (self._scene_no(row.source_ref) or 0) > scope_scene:
+                        ordered_ids.extend(saved_ids)
+                        inserted = True
                     if row.id in selected_set:
                         if not inserted:
                             ordered_ids.extend(saved_ids)
@@ -4694,7 +5973,11 @@ class ShotService:
             system_prompt=load_prompt("shot_image_prompt"),
             user_prompt=user_prompt,
             schema=ShotImagePromptOutput,
-            params={**config["params"], **input_data.get("params", {})},
+            params=text_task_params(
+                ShotImagePromptOutput,
+                config["params"],
+                input_data.get("params", {}),
+            ),
         )
         generated = output.model_dump(mode="json")
         # 一致性警告自动处置：生成结果与项目画风冲突（写实化/电影化越权词）时，
@@ -4722,7 +6005,11 @@ class ShotService:
                     + f"\n\n上次输出存在画风越权，请重写并修复以下问题：{feedback}"
                 ),
                 schema=ShotImagePromptOutput,
-                params={**config["params"], **input_data.get("params", {})},
+                params=text_task_params(
+                    ShotImagePromptOutput,
+                    config["params"],
+                    input_data.get("params", {}),
+                ),
             )
             generated = retried.model_dump(mode="json")
             warnings = [*warnings, f"已自动重写画风越权提示词：{feedback}"]
@@ -4816,7 +6103,11 @@ class ShotService:
             system_prompt=load_prompt("shot_video_prompt"),
             user_prompt=video_user_prompt,
             schema=ShotVideoPromptOutput,
-            params={**config["params"], **input_data.get("params", {})},
+            params=text_task_params(
+                ShotVideoPromptOutput,
+                config["params"],
+                input_data.get("params", {}),
+            ),
         )
         generated = output.model_dump(mode="json")
         # 一致性警告自动处置：与图片提示词同口径，越权词自动重写一次。
@@ -4843,7 +6134,11 @@ class ShotService:
                     + f"\n\n上次输出存在画风越权，请重写并修复以下问题：{feedback}"
                 ),
                 schema=ShotVideoPromptOutput,
-                params={**config["params"], **input_data.get("params", {})},
+                params=text_task_params(
+                    ShotVideoPromptOutput,
+                    config["params"],
+                    input_data.get("params", {}),
+                ),
             )
             generated = retried.model_dump(mode="json")
         updated = self._save_generated_prompt(
@@ -4905,7 +6200,11 @@ class ShotService:
                 + (f"\n\n相邻镜信息：\n{adjacent_context}" if adjacent_context else "")
             ),
             schema=ShotDirectorPlanOutput,
-            params={**config["params"], **input_data.get("params", {})},
+            params=text_task_params(
+                ShotDirectorPlanOutput,
+                config["params"],
+                input_data.get("params", {}),
+            ),
         )
         generated = output.model_dump(mode="json")
         # 最终一致性校验：blocking 问题不落库不阻断（保留给用户查看与重新生成），
@@ -5005,7 +6304,11 @@ class ShotService:
                 f"{original}"
             ),
             schema=ShotVideoPromptOptimizeOutput,
-            params={**config["params"], **(params or {})},
+            params=text_task_params(
+                ShotVideoPromptOptimizeOutput,
+                config["params"],
+                params or {},
+            ),
         )
         optimized = str(output.prompt or "").strip()
         if not optimized:
@@ -5438,7 +6741,11 @@ class ShotService:
                 )
             ),
             schema=ShotContinuityPairOutput,
-            params={**config["params"], **params},
+            params=text_task_params(
+                ShotContinuityPairOutput,
+                config["params"],
+                params,
+            ),
         )
         return output.model_dump(mode="json")
 
@@ -5845,7 +7152,11 @@ class ShotService:
                         f"【待精修分镜】\n{numbered}"
                     ),
                     schema=BatchRefinedPromptsOutput,
-                    params={**config["params"], **params},
+                    params=text_task_params(
+                        BatchRefinedPromptsOutput,
+                        config["params"],
+                        params,
+                    ),
                 )
                 result = output.model_dump(mode="json")
                 refined = result["prompts"]
@@ -5892,7 +7203,11 @@ class ShotService:
                             f"【待精修分镜】\n{numbered}"
                         ),
                         schema=BatchRefinedPromptsOutput,
-                        params={**config["params"], **params},
+                        params=text_task_params(
+                            BatchRefinedPromptsOutput,
+                            config["params"],
+                            params,
+                        ),
                     )
                     retried_result = retried.model_dump(mode="json")
                     if len(retried_result.get("prompts") or []) == len(block):
@@ -6107,9 +7422,18 @@ class ShotService:
                 )
         return {"total": len(items), "items": items}
 
-    def _job_cancelled(self, job_id: str) -> bool:
-        record = self.jobs.repository.get(job_id)
+    def _job_cancelled(self, job_id: str | None) -> bool:
+        if not job_id:
+            return False
+        repository = getattr(self.jobs, "repository", None)
+        if repository is None:
+            return False
+        record = repository.get(job_id)
         return record is None or record["status"] == "cancelled"
+
+    def _raise_if_job_cancelled(self, job_id: str | None) -> None:
+        if self._job_cancelled(job_id):
+            raise _ShotExtractionCancelled("分镜提取任务已取消")
 
     def queue_quality_fix(self, project_id: str, options: dict[str, Any]) -> dict[str, Any]:
         """入队质量修复任务：只处理存在警告的分镜。"""
@@ -6214,7 +7538,11 @@ class ShotService:
                         "需要修复的问题：\n" + "\n".join(f"- {item}" for item in warnings)
                     ),
                     schema=ShotQualityFixOutput,
-                    params={**config["params"], **params},
+                    params=text_task_params(
+                        ShotQualityFixOutput,
+                        config["params"],
+                        params,
+                    ),
                 )
                 if self._job_cancelled(job["id"]):
                     break

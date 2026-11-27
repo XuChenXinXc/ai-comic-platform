@@ -25,7 +25,7 @@ from app.services.natural_video_prompt import (
 
 logger = logging.getLogger(__name__)
 
-STYLE_ANCHOR = "统一画风锚定（最高优先级）：全片所有画面严格采用下列画风要求"
+STYLE_ANCHOR = "统一画风来源声明：全片所有画面采用下列画风要求（以结构化视觉规范为准）"
 VISUAL_PROMPT_TEMPLATE_VERSION = "visual-prompt-v3.1"
 # 角色设定板面部特写数量兜底：表情组缺失或为空时按此数量排版。
 _DEFAULT_EXPRESSION_COUNT = 3
@@ -171,6 +171,9 @@ def style_anchor(
 ) -> str:
     # 结构化画风约束：显式视觉圣经覆盖 + 画风原文关键词自动推导（二维/水墨类）。
     # 只渲染已设置字段；写实/3D 画风推导为空时不改变既有输出。
+    # P1 提示词真相源冻结：唯一编译出口是 dynamic_pipeline 的 VisualStyleSpec
+    # 渲染（compile_visual_bible/render_visual_style_spec）；本函数只做旧链路
+    # 的兼容拼接，不改旧文本，诊断统一走 visual_validator 只读校验。
     structured = render_visual_style_spec(
         compile_visual_bible(style_prompt, visual_bible)
     )
@@ -188,6 +191,45 @@ def style_anchor(
             f"画面比例：{aspect_ratio}。",
         ]
     )
+
+
+def style_anchor_diagnostics(
+    prompt: str,
+    *,
+    style_prompt: str = "",
+    visual_bible: dict[str, Any] | None = None,
+    path: str = "style_anchor",
+) -> list[dict[str, Any]]:
+    """旧链路只读校验出口：对已拼好的旧文本做 visual_validator 诊断。
+
+    不改旧文本、只暴露诊断（blocking/warning 由调用方决定是否阻断）；
+    冻结出口的诊断口径与 dynamic_pipeline 一致。
+    """
+    from app.dynamic_pipeline.visual_validator import validate_visual_prompt_lenient
+
+    try:
+        style_spec = compile_visual_bible(style_prompt, visual_bible)
+        validator_style = {
+            "style_prompt": str(style_prompt or ""),
+            **style_spec.model_dump(),
+        }
+        return [
+            {
+                "code": item["code"],
+                "severity": item["level"],
+                "message": item["message"],
+                "path": item.get("path") or path,
+                "details": item.get("details") or {},
+            }
+            for item in validate_visual_prompt_lenient(
+                prompt,
+                style=validator_style,
+                path=path,
+            )
+        ]
+    except Exception:
+        logger.exception("旧提示词画风只读校验失败")
+        return []
 
 
 def apply_content_safety(prompt: str) -> str:
@@ -718,7 +760,7 @@ def _scene_setting_sheet(
     anchors = "、".join(environment_keywords)
     paragraphs = [
         f"《{name}・完整场景设定稿》",
-        "【最高优先级：无人纯背景空镜】\n"
+        "【空镜要求：无人纯背景空镜】\n"
         "这是供后续分镜复用的纯环境场景资产，不是剧情分镜。所有视图必须为空场景，"
         "禁止出现人物、人群、路人、行人、人影、人形、剪影、倒影或镜面中的人物以及人体局部。\n"
         "下方资料中出现的任何人物姓名、人物动作、角色站位、人物视角或人物持有物，"

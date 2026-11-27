@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../api/client";
@@ -19,12 +20,20 @@ const chapter = {
 } as Chapter;
 
 function renderCompositionPage() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
   return render(
-    <MemoryRouter initialEntries={["/composition/project-1"]}>
-      <Routes>
-        <Route path="/composition/:projectId" element={<CompositionPage />} />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/composition/project-1"]}>
+        <Routes>
+          <Route path="/composition/:projectId" element={<CompositionPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -53,5 +62,44 @@ describe("视频合成初始化", () => {
     renderCompositionPage();
 
     expect(await screen.findByRole("alert")).toHaveTextContent("合成状态不可用");
+  });
+
+  test("test_composition_export_srt_calls_api_and_downloads_blob", async () => {
+    vi.spyOn(api.chapters, "list").mockResolvedValue([chapter]);
+    vi.spyOn(api.audio, "listBGMs").mockResolvedValue([]);
+    vi.spyOn(api.composition, "getChapterComposition").mockResolvedValue(null);
+    const exportSpy = vi
+      .spyOn(api.composition, "exportChapterSRT")
+      .mockResolvedValue(new Blob(["1\n00:00:00,000 --> 00:00:01,000\n你好"], { type: "text/plain" }));
+    // jsdom 无 URL.createObjectURL：先补桩再 spy，避免 spyOn 不存在属性抛错。
+    if (typeof URL.createObjectURL !== "function") {
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        writable: true,
+        value: vi.fn(() => "blob:mock-srt"),
+      });
+    }
+    if (typeof URL.revokeObjectURL !== "function") {
+      Object.defineProperty(URL, "revokeObjectURL", {
+        configurable: true,
+        writable: true,
+        value: vi.fn(),
+      });
+    }
+    const createObjectURLSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:mock-srt");
+    const revokeSpy = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    renderCompositionPage();
+
+    const exportButton = await screen.findByRole("button", { name: "导出字幕 SRT" });
+    fireEvent.click(exportButton);
+
+    await screen.findByRole("button", { name: "导出字幕 SRT" });
+    expect(exportSpy).toHaveBeenCalledWith("chapter-1");
+    createObjectURLSpy.mockRestore();
+    revokeSpy.mockRestore();
   });
 });

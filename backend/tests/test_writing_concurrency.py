@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,7 @@ from sqlalchemy import insert
 from app.db import Database
 from app.models.tables import asset, novel_analysis
 from app.prompts import load_prompt
-from app.schemas import NovelAnalysisOutput, ScreenplayOutput
+from app.schemas import NovelAnalysisOutput, ScreenplayOutput, StoryReviewOutput
 from app.services.chapter_service import ChapterService
 from app.services.errors import ServiceError
 from app.services.file_service import FileService
@@ -48,6 +49,9 @@ class SequencedTextProvider:
             return NovelAnalysisOutput.model_validate(_analysis_content("本次自动分析"))
         if values["schema"] is ScreenplayOutput:
             return ScreenplayOutput.model_validate(_screenplay_content("本次自动剧本"))
+        if values["schema"] is StoryReviewOutput:
+            items = json.loads(values["user_prompt"])["items"]
+            return StoryReviewOutput(checked_refs=[item["ref"] for item in items], issues=[])
         raise AssertionError("出现未预期的写作 Schema")
 
 
@@ -243,6 +247,7 @@ def test_screenplay_generation_runs_analysis_before_screenplay(
     assert [call["schema"] for call in provider.calls] == [
         NovelAnalysisOutput,
         ScreenplayOutput,
+        StoryReviewOutput,
     ]
     assert provider.calls[0]["system_prompt"] == load_prompt("novel_analysis")
     assert provider.calls[1]["system_prompt"] == load_prompt("screenplay")
@@ -451,9 +456,11 @@ def test_screenplay_generation_passes_existing_scene_asset_names_to_model(
     assert "已有场景素材名称" in screenplay_prompt
     assert "烧烤店" in screenplay_prompt
     assert "路边烧烤" in screenplay_prompt
-    # 角色素材不应出现在剧本的场景名清单里
-    scene_names_json = screenplay_prompt.split("已有场景素材名称（scene_name 必须优先复用，不得改写）：")[1].split("\n")[0]
-    assert "林雪" not in scene_names_json
+    # 角色素材不应出现在剧本的场景名清单里：取「场景清单」到下一个清单项之间的片段，
+    # 不绑定具体措辞，避免提示词文案微调就误报失败。
+    scene_section = screenplay_prompt.split("已有场景素材名称")[1].split("- 核心关键道具清单")[0]
+    assert "烧烤店" in scene_section
+    assert "林雪" not in scene_section
     assert "林雪" in screenplay_prompt
 
 
@@ -615,17 +622,27 @@ def test_screenplay_confirm_with_unknown_source_ref_is_rejected(
     writing_service: tuple[
         Database, WritingService, RecordingJobService, dict[str, Any], dict[str, Any]
     ],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """确认剧本不得用编造编号伪装原文覆盖。"""
     _database, service, _jobs, _project, chapter = writing_service
     content = _screenplay_content("错误编号")
     content["scenes"][0]["source_refs"] = ["P999"]
 
+    class UnrepairedProvider:
+        async def generate_json(self, **values):
+            if values["schema"] is StoryReviewOutput:
+                return StoryReviewOutput(checked_refs=["P001"], issues=[])
+            return ScreenplayOutput.model_validate(content)
+
+    monkeypatch.setattr(service, "_provider", lambda _id: (UnrepairedProvider(), {"params": {}}))
+
     with pytest.raises(ServiceError, match="剧本不能确认"):
         service.update_screenplay(
             chapter["id"],
             {"content": content, "status": "confirmed"},
         )
+    assert service.get_screenplay(chapter["id"])["status"] != "confirmed"
 
 
 def test_stale_screenplay_job_reverts_advanced_analysis_revision(

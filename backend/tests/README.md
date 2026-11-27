@@ -29,13 +29,10 @@ ffprobe -version
 # https://ffmpeg.org/download.html
 ```
 
-**Linux/Mac:**
+**Linux:**
 ```bash
 # Ubuntu/Debian
 sudo apt-get install ffmpeg
-
-# macOS
-brew install ffmpeg
 
 # 验证安装
 ffmpeg -version

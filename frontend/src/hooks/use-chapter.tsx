@@ -73,10 +73,21 @@ export function ChapterProvider({ children }: { children: ReactNode }) {
     setActiveChapterId(readStored(activeProjectId));
   }, [activeProjectId]);
 
-  // 章节列表变化后校正选中项：仅在数据已就绪时清空/回落，
-  // 避免加载中（isLoading 期间列表为空）覆盖用户已选项。
+  // 章节列表变化后校正选中项：仅在当前项目的数据已就绪且归属一致时校正/回落，
+  // 避免加载中或旧项目数据残留时将新项目的章节错位重置为旧项目的首章并污染 localStorage。
   useEffect(() => {
-    if (chaptersQuery.isLoading) return;
+    if (!activeProjectId) {
+      if (activeChapterId) setActiveChapterId("");
+      return;
+    }
+    // 数据正在加载或正在重新请求（isFetching 且可能残留上个项目数据）时挂起校正
+    if (chaptersQuery.isLoading || chaptersQuery.isPending) return;
+
+    // 确保当前章节数据确实归属于当前选中的项目（避免切项目瞬间的竞态残留）
+    if (chapters.length > 0 && chapters[0].project_id !== activeProjectId) {
+      return;
+    }
+
     if (!chapters.length) {
       if (activeChapterId) setActiveChapterId("");
       return;
@@ -84,11 +95,18 @@ export function ChapterProvider({ children }: { children: ReactNode }) {
     if (!chapters.some((item) => item.id === activeChapterId)) {
       setActiveChapterId(chapters[0].id);
     }
-  }, [activeChapterId, chapters, chaptersQuery.isLoading]);
+  }, [activeChapterId, activeProjectId, chapters, chaptersQuery.isLoading, chaptersQuery.isPending]);
 
   useEffect(() => {
-    writeStored(activeProjectId, activeChapterId);
-  }, [activeProjectId, activeChapterId]);
+    if (!activeProjectId) return;
+    // 只有当当前活跃章节确实属于当前项目，或者为空串时，才写回 localStorage
+    if (
+      !activeChapterId ||
+      chapters.some((item) => item.id === activeChapterId && item.project_id === activeProjectId)
+    ) {
+      writeStored(activeProjectId, activeChapterId);
+    }
+  }, [activeProjectId, activeChapterId, chapters]);
 
   const value = useMemo<ChapterContextValue>(
     () => ({

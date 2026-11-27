@@ -1,10 +1,11 @@
 class ServiceError(Exception):
     """可安全返回给 API 调用方的业务异常。"""
 
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(self, status_code: int, detail: str, *, data: dict | None = None) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.data = data or {}
 
 
 def bad_request(detail: str) -> ServiceError:

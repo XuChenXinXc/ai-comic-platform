@@ -473,13 +473,18 @@ def test_shot_expression_common_aliases_are_normalized() -> None:
     ]
 
 
-@pytest.mark.parametrize("field", ["image_prompt", "video_prompt", "negative_prompt"])
-def test_shot_with_blank_generation_prompt_is_rejected(field: str) -> None:
+@pytest.mark.parametrize(
+    "field",
+    ["frame_description", "image_prompt", "video_prompt", "negative_prompt"],
+)
+def test_shot_with_blank_compiler_field_is_normalized(field: str) -> None:
+    """提取只生成镜头结构，最终提示词由后置编译器统一生成。"""
     payload = _valid_shot()
     payload[field] = "   "
 
-    with pytest.raises(ValidationError):
-        ShotOutput.model_validate(payload)
+    result = ShotOutput.model_validate(payload)
+
+    assert result.model_dump(mode="json")[field] == ""
 
 
 @pytest.mark.parametrize(

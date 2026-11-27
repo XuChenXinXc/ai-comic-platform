@@ -346,34 +346,54 @@ class JobRunner:
             self._fail_dependency_blocked_job(record, child_message)
 
     def _enqueue_ready_dependents(self, completed_job_id: str) -> None:
-        """上游完成后只唤醒依赖全部 completed 的 queued Job。
-
-        重构为 collect+commit 模式：
-        - Phase 1（持锁）：一次性 ``list_non_terminal`` 收集所有可能受
-          ``completed_job_id`` 影响的 queued Job，按依赖关系分到两个
-          候选列表（``ready_ids`` / ``error_records``），**不调用
-          ``enqueue``、不写库**。
-        - Phase 2（无锁）：对 ``ready_ids`` 循环 ``enqueue``，对
-          ``error_records`` 循环 ``_fail_dependency_blocked_job`` 并继续
-          传播。
-        持锁时间从 O(写库 × N) 降到 O(读全表 + 内存分类)。
+        """上游完成后唤醒依赖该任务的下游 Job。
+        
+        若下游此前因上游依赖失败被级联打上 failed 标记，上游重试成功后将其重新复活为 queued。
         """
         # Phase 1: collect candidates under lock, no write transactions.
         with self._lock:
             ready_ids: list[str] = []
+            revived_records: list[dict[str, Any]] = []
             error_records: list[tuple[dict[str, Any], str]] = []
-            for record in self.repository.list_non_terminal():
-                if record.get("status") != "queued":
-                    continue
+            # 扫描所有相关任务，包括 queued 以及曾因依赖失败被标记为 failed 的任务
+            with self.repository.engine.connect() as conn:
+                from sqlalchemy import select
+
+                from app.models.tables import job
+
+                all_candidate_rows = conn.execute(
+                    select(job).where(job.c.status.in_(("queued", "failed")))
+                ).all()
+                all_candidates = [dict(row._mapping) for row in all_candidate_rows]
+
+            for record in all_candidates:
                 if completed_job_id not in self._dependency_ids(record):
                     continue
                 dependency_state, dependency_error = self._dependency_state(record)
                 if dependency_error is not None:
-                    error_records.append((record, dependency_error))
+                    if record.get("status") == "queued":
+                        error_records.append((record, dependency_error))
                 elif dependency_state == "ready":
-                    ready_ids.append(str(record["id"]))
+                    err_msg = str(record.get("error") or "")
+                    if record.get("status") == "failed" and "任务依赖" in err_msg:
+                        revived_records.append(record)
+                    elif record.get("status") == "queued":
+                        ready_ids.append(str(record["id"]))
 
         # Phase 2: commit without holding the runner lock.
+        for record in revived_records:
+            try:
+                child_id = str(record["id"])
+                # 将因依赖失败的下游重置为 queued 并入队调度
+                self.repository.requeue_for_recovery(
+                    child_id,
+                    expected_status="failed",
+                    message="上游依赖已重新执行成功，恢复排队",
+                )
+                self.enqueue(child_id)
+            except Exception:
+                continue
+
         for child_id in ready_ids:
             try:
                 self.enqueue(child_id)

@@ -27,7 +27,7 @@ import {
   Tabs,
   Textarea,
 } from "../components/ui";
-import { formatError, parseJson, prettyJson } from "../lib/utils";
+import { formatError, parseJson, prettyJson, validateProviderForm } from "../lib/utils";
 import type {
   ApiProvider,
   ProviderInput,
@@ -119,10 +119,20 @@ export function ProvidersPage() {
   };
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      editing === "new"
+    mutationFn: () => {
+      // 表单层前置 422 校验（不改后端契约）：拦截明显非法的数值/空名称，
+      // 避免把后端 422 留到运行时才暴露。
+      const frontError = validateProviderForm({
+        name: form.name,
+        timeout_sec: form.timeout_sec,
+        max_retries: form.max_retries,
+        paramsError,
+      });
+      if (frontError) throw new Error(frontError);
+      return editing === "new"
         ? api.providers.create(form)
-        : api.providers.update((editing as ApiProvider).id, form),
+        : api.providers.update((editing as ApiProvider).id, form);
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       toast.success(editing === "new" ? "接口已添加" : "接口配置已保存");
@@ -474,7 +484,7 @@ export function ProvidersPage() {
               }
             />
             <p className="mt-1.5 text-xs text-muted">
-              直接填写密钥。保存后不会再次显示；编辑时留空表示保留已保存的 Key。
+              直接填写密钥（保存后不会再次显示；编辑时留空保留已有 Key）。非 Windows 环境请优先通过系统环境变量（如 TEXT_API_KEY）配置。
             </p>
           </div>
           <div>

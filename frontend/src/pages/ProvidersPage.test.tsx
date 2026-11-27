@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { api } from "../api/client";
+import { ApiError, api } from "../api/client";
 import type { ApiProvider } from "../types/api";
 import { ProvidersPage } from "./ProvidersPage";
 
@@ -97,5 +97,38 @@ describe("Provider 编辑与状态展示", () => {
 
     // 停用状态用普通徽标展示，不再向状态枚举组件传中文
     expect(await screen.findByText("已停用")).toBeInTheDocument();
+  });
+
+  test("test_provider_save_with_invalid_timeout_shows_front_validation_error", async () => {
+    const user = userEvent.setup();
+    const createSpy = vi.spyOn(api.providers, "create");
+    const { toast } = await import("sonner");
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "添加接口" }));
+    const timeoutInput = screen.getByLabelText("超时（秒）");
+    await user.clear(timeoutInput);
+    await user.type(timeoutInput, "0");
+    await user.click(screen.getByRole("button", { name: "保存接口" }));
+
+    // 表单层前置 422 校验：非法超时直接 toast，不落到后端请求。
+    expect(createSpy).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.error)).toHaveBeenCalledWith(
+      expect.stringContaining("超时必须是不小于 1 的数字"),
+    );
+  });
+
+  test("test_provider_save_with_valid_form_sends_create_request", async () => {
+    const user = userEvent.setup();
+    const createSpy = vi
+      .spyOn(api.providers, "create")
+      .mockRejectedValue(new ApiError("请求失败（422）", 422));
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: "添加接口" }));
+    await user.click(screen.getByRole("button", { name: "保存接口" }));
+
+    // 合法表单才落到后端请求；422 仍由后端返回并经 toast 展示。
+    expect(createSpy).toHaveBeenCalledTimes(1);
   });
 });

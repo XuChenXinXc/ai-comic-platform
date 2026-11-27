@@ -527,6 +527,12 @@ def _dedupe_composition_clauses(comp: str, ref: str) -> str:
 
 def _camera_sentence(camera_move: Any) -> str:
     raw = str(camera_move or "").strip()
+    pov_markers = ("pov", "第一人称", "主观视角", "主观镜头")
+    if any(marker in raw.lower() for marker in pov_markers):
+        return (
+            f"镜头为{raw}；以该主观视角持续观察，"
+            "锁定主观镜头机位，无中途机位切换、无无故变焦，头部微幅自然转动。"
+        )
     fixed_markers = ("固定", "不动", "静止", "机位不动", "无运镜")
     move_markers = ("推近", "推进", "横移", "摇镜", "跟随", "缓推", "移动", "升降", "环绕")
     follow_markers = ("跟拍", "跟随", "跟移")
@@ -945,7 +951,7 @@ def render_natural_video_prompt(
     elif medium == "photoreal":
         tail_lines.append(
             "光线与阴影随人物与镜头运动保持真实光学规律一致，"
-            "光源方向与明暗关系不漂移、不跳变。"
+            "物理快门动态模糊自然，光源方向与明暗关系不漂移、不跳变。"
         )
     intentional_flicker = any(
         kw in str(action_flow)

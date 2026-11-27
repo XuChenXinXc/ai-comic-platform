@@ -352,6 +352,24 @@ def test_set_provider_task_does_not_overwrite_cancelled_job(tmp_path: Path) -> N
     database.dispose()
 
 
+def test_cancelled_job_progress_update_keeps_terminal_message(tmp_path: Path) -> None:
+    database, repository = _repository(tmp_path)
+    record = _create(repository)
+    cancelled = repository.cancel(record["id"])
+
+    updated = repository.update_progress(
+        record["id"],
+        12,
+        total=12,
+        message="已完成场次 12（12/12）",
+    )
+
+    assert updated["status"] == "cancelled"
+    assert updated["message"] == "任务已取消"
+    assert updated["progress_current"] == cancelled["progress_current"]
+    database.dispose()
+
+
 def test_job_service_get_with_provider_secret_result_hides_sensitive_diagnostics(
     tmp_path: Path,
 ) -> None:

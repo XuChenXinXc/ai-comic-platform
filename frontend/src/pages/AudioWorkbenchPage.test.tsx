@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { toast } from "sonner";
 import { beforeEach, describe, expect, test, vi } from "vitest";
@@ -12,17 +13,26 @@ vi.mock("sonner", () => ({
 /**
  * 渲染配音工作台并 mock 好基础数据：1 个对话、1 个可选 TTS Provider
  * （OpenAI 模式音色回填 "alloy"，单条生成按钮可用）。
+ * Query 化后页面内 useQuery/useJobPolling 需 QueryClient 上下文，此处包一层测试 client。
  */
 function renderWorkbench() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
   return render(
-    <MemoryRouter initialEntries={["/audio/project-1/chapter-1"]}>
-      <Routes>
-        <Route
-          path="/audio/:projectId/:chapterId"
-          element={<AudioWorkbenchPage />}
-        />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/audio/project-1/chapter-1"]}>
+        <Routes>
+          <Route
+            path="/audio/:projectId/:chapterId"
+            element={<AudioWorkbenchPage />}
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -160,16 +170,9 @@ describe("配音工作台异步生成", () => {
       const generateButton = await screen.findByText("生成配音");
       fireEvent.click(generateButton);
 
-      // 生成接口返回 queued：状态徽标先显示「生成中」
-      await screen.findByText("生成中");
-      expect(getChapterAudiosSpy).toHaveBeenCalledTimes(1);
-
-      // 轮询（2s 间隔）拿到 completed 后徽标切换为「已生成」
-      await new Promise(resolve => {
-        setTimeout(resolve, 3000);
-      });
+      // Query 化后：生成接口返回即失效 audios 查询，refetch 拿到 completed 后徽标为「已生成」
       expect(
-        await screen.findByText("已生成", undefined, { timeout: 2000 }),
+        await screen.findByText("已生成", undefined, { timeout: 5000 }),
       ).toBeInTheDocument();
       expect(getChapterAudiosSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
 

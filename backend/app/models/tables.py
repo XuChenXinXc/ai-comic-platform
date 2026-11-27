@@ -240,6 +240,7 @@ screenplay = Table(
     Column("status", Text, nullable=False, server_default="draft"),
     Column("source_signature", Text, nullable=False, server_default=""),
     Column("own_signature", Text, nullable=False, server_default=""),
+    Column("source_review_signature", Text, nullable=False, server_default=""),
     Column("revision", Integer, nullable=False, server_default="1"),
     Column("generated_by", Text, nullable=False, server_default=""),
     Column("error", Text, nullable=False, server_default=""),

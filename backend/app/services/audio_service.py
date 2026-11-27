@@ -37,6 +37,17 @@ from app.services.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _dialogue_line_condition(line_id: str | None):
+    """dialogue_line_id 等值条件：NULL 槽用 is_(None)，行级槽用 ==。
+
+    legacy 单镜音频 dialogue_line_id 为 NULL，行级音频为具体行 ID；
+    所有 is_current 翻转/查询/提权都必须带此条件，否则一镜多行会互相覆盖。
+    """
+    if line_id is None:
+        return shot_audio.c.dialogue_line_id.is_(None)
+    return shot_audio.c.dialogue_line_id == line_id
+
+
 class AudioService:
     def __init__(
         self,
@@ -211,12 +222,16 @@ class AudioService:
         voice_id: str,
         *,
         tts_provider_id: str | None = None,
+        dialogue_line_id: str | None = None,
     ) -> dict[str, Any]:
         """为单个分镜生成配音
 
         支持两种模式：
         1. Edge TTS：voice_id 以 "edge-tts:" 开头，如 "edge-tts:zh-CN-XiaoxiaoNeural"
         2. Provider TTS：使用配置的 TTS Provider
+
+        dialogue_line_id 为 None 时走 legacy 单镜槽；传入行 ID 时只翻转该行槽位，
+        legacy 入口与行级入口不混用（一镜多对白不互相覆盖）。
         """
         # 第一步：事务外完成 TTS 网络调用与文件生成，
         # 避免 SQLite 写事务跨越网络往返导致 database is locked。
@@ -258,7 +273,7 @@ class AudioService:
             tts_provider, provider_runtime = self.providers.resolve_tts_provider(
                 resolved_provider_id
             )
-            if provider_runtime["adapter"] not in {"openai_tts", "http_tts"}:
+            if provider_runtime["adapter"] not in {"openai_tts", "http_tts", "edge_tts"}:
                 raise bad_request(f"不支持的 TTS adapter：{provider_runtime['adapter']}")
             if not provider_runtime.get("api_key"):
                 raise bad_request("TTS Provider 未配置 API Key")
@@ -284,11 +299,14 @@ class AudioService:
         audio_dir = project_path / "分镜配音"
         audio_dir.mkdir(parents=True, exist_ok=True)
 
-        # 短事务读取当前最大版本号（仅读取，不做网络/文件 IO）
+        # 短事务读取当前行槽最大版本号（仅读取，不做网络/文件 IO）
         with self.database.engine.connect() as connection:
             max_version = connection.execute(
                 select(shot_audio.c.version_no)
-                .where(shot_audio.c.shot_id == shot_id)
+                .where(
+                    shot_audio.c.shot_id == shot_id,
+                    _dialogue_line_condition(dialogue_line_id),
+                )
                 .order_by(shot_audio.c.version_no.desc())
             ).first()
         version_no = (max_version[0] + 1) if max_version else 1
@@ -307,14 +325,17 @@ class AudioService:
             audio_path.unlink(missing_ok=True)
             raise
 
-        # 第三步：短事务内只做版本切换与行插入
+        # 第三步：短事务内只做本行槽版本切换与行插入
         now = utc_now()
         try:
             with self.database.engine.begin() as connection:
-                # 取消当前版本
+                # 只取消同槽位当前版本（行级/legacy 互不干扰）
                 connection.execute(
                     update(shot_audio)
-                    .where(shot_audio.c.shot_id == shot_id)
+                    .where(
+                        shot_audio.c.shot_id == shot_id,
+                        _dialogue_line_condition(dialogue_line_id),
+                    )
                     .values(is_current=0)
                 )
                 # 插入数据库
@@ -322,6 +343,7 @@ class AudioService:
                     insert(shot_audio).values(
                         id=audio_id,
                         shot_id=shot_id,
+                        dialogue_line_id=dialogue_line_id,
                         dialogue_text=dialogue_text,
                         speaker_name="",
                         voice_id=voice_id,
@@ -342,7 +364,7 @@ class AudioService:
             audio_path.unlink(missing_ok=True)
             raise conflict("配音版本号冲突，请重试") from None
 
-        return self.get_shot_audio(shot_id)
+        return self.get_shot_audio(shot_id, dialogue_line_id=dialogue_line_id)
 
     async def _generate_with_edge_tts(self, text: str, voice: str) -> bytes:
         """使用 Edge TTS 生成音频"""
@@ -369,12 +391,16 @@ class AudioService:
             # 清理临时文件
             temp_path.unlink(missing_ok=True)
 
-    def get_shot_audio(self, shot_id: str) -> dict[str, Any] | None:
-        """获取分镜的当前配音"""
+    def get_shot_audio(
+        self, shot_id: str, *, dialogue_line_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """获取分镜的当前配音（按行槽查询，默认 legacy 单镜槽）。"""
         with self.database.engine.connect() as connection:
             record = connection.execute(
                 select(shot_audio).where(
-                    shot_audio.c.shot_id == shot_id, shot_audio.c.is_current == 1
+                    shot_audio.c.shot_id == shot_id,
+                    _dialogue_line_condition(dialogue_line_id),
+                    shot_audio.c.is_current == 1,
                 )
             ).first()
 
@@ -395,7 +421,7 @@ class AudioService:
         return [row_dict(r) for r in records]
 
     def list_chapter_audios(self, chapter_id: str) -> list[dict[str, Any]]:
-        """列出章节内所有分镜的当前配音。"""
+        """列出章节内所有分镜的当前配音（legacy 单镜槽，不含行级音频）。"""
         with self.database.engine.connect() as connection:
             rows = connection.execute(
                 select(
@@ -411,7 +437,8 @@ class AudioService:
                 .outerjoin(
                     shot_audio,
                     (shot_audio.c.shot_id == shot.c.id)
-                    & (shot_audio.c.is_current == 1),
+                    & (shot_audio.c.is_current == 1)
+                    & (shot_audio.c.dialogue_line_id.is_(None)),
                 )
                 .where(shot.c.chapter_id == chapter_id)
                 .order_by(shot.c.shot_no)
@@ -437,8 +464,23 @@ class AudioService:
             for row in rows
         ]
 
+    def list_line_audios(self, shot_id: str) -> list[dict[str, Any]]:
+        """列出行级配音：每条对白的当前版本（一镜多行各一行，不互相覆盖）。"""
+        with self.database.engine.connect() as connection:
+            records = connection.execute(
+                select(shot_audio)
+                .where(
+                    shot_audio.c.shot_id == shot_id,
+                    shot_audio.c.dialogue_line_id.is_not(None),
+                    shot_audio.c.is_current == 1,
+                )
+                .order_by(shot_audio.c.line_order, shot_audio.c.version_no.desc())
+            ).fetchall()
+
+        return [row_dict(r) for r in records]
+
     def delete_shot_audio(self, audio_id: str) -> None:
-        """删除一个配音版本；删除当前版本后自动提升最新版本为当前。"""
+        """删除一个配音版本；删除当前版本后在同槽内提升最新版本为当前。"""
         project_id = ""
         with self.database.engine.begin() as connection:
             record = connection.execute(
@@ -449,6 +491,7 @@ class AudioService:
             shot_id = record.shot_id
             file_path = record.file_path
             was_current = record.is_current == 1
+            line_id = record.dialogue_line_id
             shot_row = connection.execute(
                 select(shot.c.project_id).where(shot.c.id == shot_id)
             ).first()
@@ -456,9 +499,14 @@ class AudioService:
                 project_id = shot_row.project_id
             connection.execute(delete(shot_audio).where(shot_audio.c.id == audio_id))
             if was_current:
+                # 只在被删记录的同槽（同 dialogue_line_id）内提权，
+                # 不把其他行的版本提为当前。
                 latest = connection.execute(
                     select(shot_audio.c.id)
-                    .where(shot_audio.c.shot_id == shot_id)
+                    .where(
+                        shot_audio.c.shot_id == shot_id,
+                        _dialogue_line_condition(line_id),
+                    )
                     .order_by(shot_audio.c.version_no.desc())
                     .limit(1)
                 ).first()

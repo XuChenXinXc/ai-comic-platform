@@ -4,7 +4,6 @@ import base64
 import binascii
 import logging
 import os
-import sys
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
@@ -36,10 +35,18 @@ class SecretBackend(ABC):
 
 
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
-# DPAPI 附加熵。注意：熵硬编码在源码中、并非秘密，只能作为「防止同用户下
-# 碰巧拿到密文但与平台无关的进程直接解密」的弱隔离；真正的主防护是 DPAPI
-# 的当前用户作用域（换用户或换机器都无法解密）。不要把它当作额外的密钥强度。
-_DPAPI_ENTROPY = b"ai-comic-platform/api-key/v1"
+# DPAPI 附加熵：优先从环境变量读取（容器/多实例可用钥匙串或环境下发），
+# 未配置时回退历史硬编码值以兼容存量密文。
+# TODO(P0-密钥)：存量“无熵/旧熵”密文重加密完成后，删除硬编码回退，只允许
+# 从环境变量或系统钥匙串读取熵；Linux 上直接 API Key 仍不可用（见 _get_backend）。
+def _dpapi_entropy() -> bytes:
+    configured = (os.getenv("APP_DPAPI_ENTROPY") or "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    return b"ai-comic-platform/api-key/v1"
+
+
+_DPAPI_ENTROPY = _dpapi_entropy()
 
 
 class WindowsDPAPIBackend(SecretBackend):
@@ -47,7 +54,7 @@ class WindowsDPAPIBackend(SecretBackend):
 
     ``ctypes.wintypes`` 只能在 Windows 导入（``VARIANT_BOOL._type_ = "v"`` 仅在
     Windows 编译），因此 ctypes 相关的导入与结构体定义全部推迟到实例化时，
-    避免 macOS/Linux 上 import 本模块即失败。
+    避免非 Windows 平台 import 本模块即失败。
     """
 
     def __init__(self) -> None:
@@ -106,7 +113,7 @@ class WindowsDPAPIBackend(SecretBackend):
     def encrypt(self, plaintext: str) -> str:
         ctypes = self._ctypes
         input_blob, _input_buffer = self._input_blob(plaintext.encode("utf-8"))
-        entropy_blob, _entropy_buffer = self._input_blob(_DPAPI_ENTROPY)
+        entropy_blob, _entropy_buffer = self._input_blob(_dpapi_entropy())
         output_blob = self._blob_type()
         if not self._crypt32.CryptProtectData(
             ctypes.byref(input_blob),
@@ -159,13 +166,17 @@ class WindowsDPAPIBackend(SecretBackend):
             encrypted = base64.b64decode(ciphertext.encode("ascii"), validate=True)
         except (UnicodeEncodeError, binascii.Error) as exc:
             raise SecretServiceError("DPAPI 密文格式无效") from exc
-        # 兼容回退：早期版本保存的密文没有附加熵（_DPAPI_ENTROPY 是后加的），
-        # 这些旧密文只能用「无熵」方式解开。该回退确实降低了熵的隔离强度——
-        # 但熵本就硬编码在源码中、不是秘密，主防护仍是 DPAPI 的用户作用域，
-        # 因此保留兼容不等于引入实际弱点。
+        # 兼容回退：早期版本保存的密文没有附加熵（附加熵是后加的），
+        # 这些旧密文只能用「无熵」方式解开。解密按「当前环境熵 → 历史硬编码熵 →
+        # 无熵」顺序尝试，环境未配熵时前两者相同，不影响存量密文。
         # 移除条件：确认所有存量数据库都不再有「无熵可解、带熵失败」的密钥
         # （可在迁移中标记/重加密），即可删除这里的 None 回退分支。
-        for entropy in (_DPAPI_ENTROPY, None):
+        current_entropy = _dpapi_entropy()
+        candidates: list[bytes | None] = [current_entropy]
+        if current_entropy != _DPAPI_ENTROPY:
+            candidates.append(_DPAPI_ENTROPY)
+        candidates.append(None)
+        for entropy in candidates:
             plaintext = self._try_unprotect(encrypted, entropy)
             if plaintext is not None:
                 if entropy is None:
@@ -174,68 +185,15 @@ class WindowsDPAPIBackend(SecretBackend):
         raise self._last_error("DPAPI 解密失败")
 
 
-class MacOSKeychainBackend(SecretBackend):
-    """macOS Keychain 实现。"""
-
-    SERVICE_NAME = "ai-comic-platform"
-    REFERENCE_PREFIX = "keychain:"
-
-    def __init__(self) -> None:
-        if sys.platform != "darwin":
-            raise SecretServiceError("Keychain 仅支持 macOS")
-
-    def encrypt(self, plaintext: str) -> str:
-        import uuid
-
-        import keyring
-
-        account = f"api-key-{uuid.uuid4().hex}"
-        try:
-            keyring.set_password(self.SERVICE_NAME, account, plaintext)
-        except keyring.errors.KeyringError as exc:
-            raise SecretServiceError(f"macOS Keychain 保存失败：{exc}") from exc
-        return f"{self.REFERENCE_PREFIX}{account}"
-
-    def decrypt(self, ciphertext: str) -> str:
-        import keyring
-
-        if not ciphertext.startswith(self.REFERENCE_PREFIX):
-            raise SecretServiceError(
-                "无法解密该 API Key：由 Windows DPAPI 保存的密钥需在 macOS 重新填写"
-            )
-        account = ciphertext.removeprefix(self.REFERENCE_PREFIX)
-        try:
-            password = keyring.get_password(self.SERVICE_NAME, account)
-        except keyring.errors.KeyringError as exc:
-            raise SecretServiceError(f"macOS Keychain 读取失败：{exc}") from exc
-        if password is None:
-            raise SecretServiceError(f"macOS Keychain 中未找到密钥：{account}")
-        return password
-
-    def delete(self, ciphertext: str) -> None:
-        """B-L8：删除 Keychain 中的 account 条目，避免替换密钥后留下孤儿。
-
-        仅处理 ``keychain:`` 引用；条目不存在视为已删除，失败只记录日志
-        （清理失败不应阻塞新密钥的写入）。
-        """
-        if not ciphertext.startswith(self.REFERENCE_PREFIX):
-            return
-        account = ciphertext.removeprefix(self.REFERENCE_PREFIX)
-        import keyring
-
-        try:
-            keyring.delete_password(self.SERVICE_NAME, account)
-        except keyring.errors.KeyringError:
-            logger.warning("macOS Keychain 条目删除失败（可能已不存在）：%s", account)
-
-
 def _get_backend() -> SecretBackend:
     """按当前平台选择密钥存储后端。"""
     if os.name == "nt":
         return WindowsDPAPIBackend()
-    if sys.platform == "darwin":
-        return MacOSKeychainBackend()
-    raise SecretServiceError(f"当前平台不支持直接 API Key：{sys.platform}")
+    # 非 Windows 平台不支持直接 API Key，必须走环境变量
+    raise SecretServiceError(
+        "当前系统不支持直接填写 API Key（仅支持 Windows DPAPI），"
+        "请改用环境变量配置（如 TEXT_API_KEY）"
+    )
 
 
 _backend: SecretBackend | None = None
@@ -259,7 +217,6 @@ def get_backend() -> SecretBackend:
 def encrypt_secret(value: str, *, replaces: str = "") -> str:
     """加密明文；``replaces`` 为被替换的旧密文时同步清理其存储条目。
 
-    B-L8：替换密钥时删除旧 account 条目（Keychain 后端），避免孤儿残留。
     旧条目清理失败只记录日志，不影响新密钥写入；空值与不支持删除的
     后端（DPAPI）为无操作。
     """
@@ -285,5 +242,5 @@ def delete_secret(ciphertext: str) -> None:
     try:
         get_backend().delete(ciphertext)
     except SecretServiceError:
-        # 非本后端格式的密文（如 macOS 上遇到 DPAPI 密文）无需清理，静默跳过。
+        # 非本后端格式的密文无需清理，静默跳过。
         return

@@ -244,13 +244,49 @@ class CompositionService:
             if not shots_data:
                 raise RuntimeError("章节无分镜视频")
 
-            # 2. 只合成已生成视频的分镜；自由制作预置的空分镜没有视频，直接跳过。
-            skipped_videos = [s["shot_no"] for s in shots_data if not s.get("video_path")]
+            # 2. 缺失清单：先产出缺 video_path 的分镜，默认阻断合成；
+            # 只有显式 allow_partial=true 才允许部分合成（结果写入 preflight 留痕）。
+            missing_videos = [
+                {"shot_id": s["shot_id"], "shot_no": s["shot_no"]}
+                for s in shots_data
+                if not s.get("video_path")
+            ]
+            allow_partial = bool(config.get("allow_partial", False))
+            preflight = {
+                "missing_videos": missing_videos,
+                "allow_partial": allow_partial,
+                "composed_shot_nos": [
+                    s["shot_no"] for s in shots_data if s.get("video_path")
+                ],
+            }
+            input_signature = json_dumps(
+                sorted(
+                    str(s["video_version_id"])
+                    for s in shots_data
+                    if s.get("video_path") and s.get("video_version_id")
+                )
+            )
+            if missing_videos and not allow_partial:
+                self._record_preflight(
+                    chapter_id, job_record.get("id"), preflight, input_signature
+                )
+                missing_desc = "、".join(
+                    f"镜{item['shot_no']}（{item['shot_id']}）"
+                    for item in missing_videos
+                )
+                raise bad_request(
+                    f"合成已阻断：{len(missing_videos)} 个分镜缺少已生成的分镜视频："
+                    f"{missing_desc}。请先修复缺失项（生成对应分镜视频），"
+                    "或显式选择部分合成（allow_partial=true）"
+                )
             shots_data = [s for s in shots_data if s.get("video_path")]
             if not shots_data:
                 raise RuntimeError("没有已生成的分镜视频，请先生成至少一个分镜视频")
-            if skipped_videos:
-                logger.info("合成跳过未生成视频的分镜：%s", skipped_videos)
+            if missing_videos:
+                logger.info(
+                    "部分合成（allow_partial=true），跳过未生成视频的分镜：%s",
+                    [item["shot_no"] for item in missing_videos],
+                )
 
             # 3. 获取项目路径
             with self.database.engine.connect() as connection:
@@ -339,12 +375,14 @@ class CompositionService:
             # 6. 获取视频时长
             duration_sec = self._get_video_duration(output_path)
 
-            # 7. 更新数据库
+            # 7. 更新数据库（含本次合成的 preflight 留痕与输入签名）
             with self.database.engine.begin() as connection:
                 values = {
                     "file_path": str(output_path.relative_to(project_path)),
                     "duration_sec": duration_sec,
                     "status": "completed",
+                    "preflight_json": json_dumps(preflight),
+                    "input_signature": input_signature,
                     "updated_at": utc_now(),
                 }
                 job_id = job_record.get("id")
@@ -409,6 +447,36 @@ class CompositionService:
                         chapter_id,
                     )
             raise
+
+    def _record_preflight(
+        self,
+        chapter_id: str,
+        job_id: str | None,
+        preflight: dict[str, Any],
+        input_signature: str,
+    ) -> None:
+        """把合成前缺失清单写入当前合成记录（只留痕，不抛错）。"""
+        with self.database.engine.begin() as connection:
+            statement = update(chapter_composition)
+            if job_id:
+                statement = statement.where(
+                    chapter_composition.c.job_id == job_id,
+                    chapter_composition.c.chapter_id == chapter_id,
+                )
+            else:
+                statement = statement.where(
+                    chapter_composition.c.chapter_id == chapter_id,
+                    chapter_composition.c.status.in_(("pending", "processing")),
+                )
+            result = connection.execute(
+                statement.values(
+                    preflight_json=json_dumps(preflight),
+                    input_signature=input_signature,
+                    updated_at=utc_now(),
+                )
+            )
+            if result.rowcount < 1:
+                logger.warning("章节 %s 未找到可写入 preflight 的合成记录", chapter_id)
 
     def _get_chapter_shots(
         self,

@@ -73,6 +73,8 @@ def get_imgbb_api_key() -> str:
 # 值同步到该变量，避免每次请求都查库。None 表示未同步，按环境变量判定，
 # 因此 .env 的 APP_PROVIDER_ALLOW_PRIVATE_HOSTS=1 仍然生效。
 _provider_allow_private_hosts_override: bool | None = None
+# 显式白名单的运行时覆盖：None 表示未同步（回退 settings 白名单）。
+_provider_private_allowlist_override: frozenset[str] | None = None
 
 
 def set_provider_allow_private_hosts_override(value: bool | None) -> None:
@@ -81,11 +83,38 @@ def set_provider_allow_private_hosts_override(value: bool | None) -> None:
     _provider_allow_private_hosts_override = value
 
 
+def set_provider_private_allowlist_override(value: frozenset[str] | None) -> None:
+    """写入白名单运行时覆盖；None 表示回退 settings。"""
+    global _provider_private_allowlist_override
+    _provider_private_allowlist_override = value
+
+
 def provider_allow_private_hosts() -> bool:
     """是否允许 Provider 连接内网/回环地址。"""
     if _provider_allow_private_hosts_override is not None:
         return _provider_allow_private_hosts_override
     return settings.provider_allow_private_hosts
+
+
+def _private_allowlist_hosts() -> frozenset[str] | None:
+    """返回显式白名单；None 表示未配置（沿用旧全局放行语义）。"""
+    if _provider_private_allowlist_override is not None:
+        return _provider_private_allowlist_override
+    hosts = settings.provider_private_allowlist_hosts
+    return hosts if hosts else None
+
+
+def _private_host_allowed_by_allowlist(url: str) -> bool:
+    """二次确认：全局开关开启后，仅白名单内主机真正放行。
+
+    白名单未配置时返回 True（保持旧行为，避免存量本地 Provider 升级即断）；
+    配置后只有清单内主机放行，其它私网目标继续拒绝。
+    """
+    allowlist = _private_allowlist_hosts()
+    if allowlist is None:
+        return True
+    hostname = (urlsplit(str(url)).hostname or "").strip().lower().rstrip(".")
+    return bool(hostname) and hostname in allowlist
 
 
 def compress_reference_image(
@@ -245,7 +274,8 @@ def _private_host_message(url: str) -> str | None:
     return (
         f"Provider base_url 指向本地或内网地址，已拒绝：{detail}。"
         "如需连接本地 Provider（Ollama/ComfyUI/本地网关），"
-        "请在平台设置页开启「允许连接本地/内网 Provider」，"
+        "请在平台设置页开启「允许连接本地/内网 Provider」并配置显式白名单"
+        "（APP_PROVIDER_PRIVATE_ALLOWLIST，如 127.0.0.1,localhost），"
         "或设置 APP_PROVIDER_ALLOW_PRIVATE_HOSTS=1 后重启"
     )
 
@@ -256,7 +286,7 @@ def ensure_public_network_target(url: str) -> None:
     与 validate_provider_base_url_network 共用判定与放行开关，
     供 request_with_redirect_guard 在每一跳调用。
     """
-    if provider_allow_private_hosts():
+    if provider_allow_private_hosts() and _private_host_allowed_by_allowlist(url):
         return
     message = _private_host_message(url)
     if message:
