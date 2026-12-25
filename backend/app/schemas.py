@@ -36,6 +36,10 @@ def _readable_text(value: Any) -> str:
     if isinstance(value, list):
         return "、".join(filter(None, (_readable_text(item) for item in value)))
     if isinstance(value, dict):
+        speaker = value.get("speaker") or value.get("character") or value.get("name")
+        text = value.get("text") or value.get("content") or value.get("line")
+        if _has_content(speaker) and _has_content(text):
+            return f"{_readable_text(speaker)}：{_readable_text(text)}"
         for key in ("summary", "description", "text", "value"):
             if _has_content(value.get(key)):
                 return _readable_text(value[key])
@@ -83,7 +87,7 @@ def _flatten_text_fields(model: type[BaseModel], value: dict[str, Any]) -> dict[
 
 
 class OutputModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class NovelAnalysisOutput(OutputModel):
@@ -267,7 +271,7 @@ class StoryReviewOutput(OutputModel):
             scenes_by_number = {scene["scene_no"]: scene for scene in scenes}
 
             def normalize_quote(value: str) -> str:
-                return re.sub(r"[\s\[\]{}\"'“”‘’「」『』,，:：]+", "", value)
+                return re.sub(r"[\s\[\]{}\"'“”‘’「」『』,，、:：]+", "", value)
 
             def quote_in_fields(quote: str, fields: dict[str, Any]) -> bool:
                 """允许引用任一真实字段值，也允许“字段名：值”的写法。"""
@@ -329,7 +333,10 @@ class StoryReviewOutput(OutputModel):
         by_number = {scene["scene_no"]: scene for scene in scenes}
 
         def normalize(value: str) -> str:
-            return re.sub(r"\s+", "", value)
+            return re.sub(r"\s+", "", value).replace(":", "：")
+
+        def normalize_loose(value: str) -> str:
+            return re.sub(r"[\s\[\]{}\"'“”‘’「」『』,，、:：]+", "", value)
 
         for finding in self.findings:
             if finding.ref not in targets or finding.ref not in items:
@@ -338,6 +345,8 @@ class StoryReviewOutput(OutputModel):
                 raise ValueError("复核问题的 source_quote 必须逐字引用对应原文，不能虚构证据")
             if finding.kind in {"style", "uncertain"} and finding.severity != "warning":
                 raise ValueError("文风建议和不确定判断只能标记为 warning，不能阻止确认")
+            if finding.severity == "warning" and finding.kind not in {"style", "uncertain"}:
+                raise ValueError("只有文风建议或不确定判断可以标记为 warning")
             if finding.scene_no is not None and finding.scene_no not in by_number:
                 raise ValueError("复核问题引用了不存在的场次")
             if finding.kind != "missing":
@@ -347,14 +356,20 @@ class StoryReviewOutput(OutputModel):
                 candidate_scenes = (
                     [by_number[finding.scene_no]] if finding.scene_no is not None else scenes
                 )
+                quote_norm = normalize(finding.screenplay_quote)
+                quote_loose = normalize_loose(finding.screenplay_quote)
                 if not any(
-                    normalize(finding.screenplay_quote) in normalize(_readable_text({
-                        key: scene.get(key) for key in (
-                            "action", "dialogue", "narration", "time_weather",
-                            "props", "characters", "transition_to_next",
-                        )
-                    }))
+                    quote_norm in normalize(readable)
+                    or (bool(quote_loose) and quote_loose in normalize_loose(readable))
                     for scene in candidate_scenes
+                    for readable in [
+                        _readable_text({
+                            key: scene.get(key) for key in (
+                                "action", "dialogue", "narration", "time_weather",
+                                "props", "characters", "transition_to_next",
+                            )
+                        })
+                    ]
                 ):
                     raise ValueError(
                         "screenplay_quote 必须来自剧本实际内容，不能引用概括或虚构文本"
@@ -394,11 +409,10 @@ class CharacterAssetOutput(AssetVisualPromptFields):
     shoes: str = ""
     accessories: str = ""
     carried_item: str = ""
-    # 视觉语义重解释治理（Phase 2）：角色只输出身份事实，不再生成布光/氛围描述。
-    # 以下两个字段仅为兼容存量档案保留；若历史数据存在内容，只允许光源方向/时间等
-    # 事实性描述，不得写入布光、氛围、造型气质或妆容画法（表达方式由项目统一画风决定）。
-    lighting: str = ""
-    atmosphere: str = ""
+    # 以下两个字段仅为兼容存量档案保留；标记 deprecated 使其不暴露给 LLM Schema，
+    # 避免诱导模型输出越权布光/氛围词，同时保持旧数据库 JSON 反序列化兼容。
+    lighting: str = Field(default="", json_schema_extra={"deprecated": True})
+    atmosphere: str = Field(default="", json_schema_extra={"deprecated": True})
     expression_group: list[str] = Field(default_factory=list)
     costume_variants: list[str] = Field(default_factory=list)
     immutable_features: list[str] = Field(default_factory=list)
@@ -485,20 +499,18 @@ class SceneAssetOutput(AssetVisualPromptFields):
     # 不写色彩气质、色彩氛围等自由艺术指导（表达方式由项目统一画风决定）。
     main_color: str = ""
     accent_color: str = ""
-    # 以下字段为兼容存量档案保留，不再生成自由艺术指导内容；
-    # 场景光线只允许受控事实：time_of_day（昼/夜）、weather（天气）、
-    # light_direction（光源方向）。旧字段如出现内容，仅作事实性参考。
-    color_quality: str = ""
+    # 以下字段仅为兼容存量档案保留，标记 deprecated 避免注入 LLM Schema 诱发越权写画法。
+    color_quality: str = Field(default="", json_schema_extra={"deprecated": True})
     light_direction: str = ""
     main_view: str = ""
     standard_view_1: str = ""
     standard_view_2: str = ""
     detail_zone: list[str] = Field(default_factory=list)
-    main_light: str = ""
-    fill_light: str = ""
-    atmosphere: str = ""
-    lighting: str = ""
-    color_mood: str = ""
+    main_light: str = Field(default="", json_schema_extra={"deprecated": True})
+    fill_light: str = Field(default="", json_schema_extra={"deprecated": True})
+    atmosphere: str = Field(default="", json_schema_extra={"deprecated": True})
+    lighting: str = Field(default="", json_schema_extra={"deprecated": True})
+    color_mood: str = Field(default="", json_schema_extra={"deprecated": True})
     furnishings: list[str] = Field(default_factory=list)
     source_refs: list[str] = Field(default_factory=list)
     importance: Literal["core", "normal"] = "normal"
@@ -578,7 +590,7 @@ class PropAssetOutput(AssetVisualPromptFields):
     special_features: list[str] = Field(default_factory=list)
     plot_function: str = ""
     source_refs: list[str] = Field(default_factory=list)
-    importance: Literal["core", "normal"] = "normal"
+    importance: Literal["core"] = "core"
 
     @model_validator(mode="before")
     @classmethod
@@ -780,6 +792,9 @@ class ShotOutput(OutputModel):
     # missing_assets 报告缺失，由后端补素材后重新绑定，禁止强行绑定近似素材。
     scene_asset_id: str = ""
     character_names: list[NonEmptyText] = Field(default_factory=list)
+    # 显式声明本镜画外、已离场、仅提及或仅作为物品所有格出现但不入画的角色，
+    # 与 character_names 严格互斥，防止后端正则或模型将其误当作入画角色。
+    off_screen_characters: list[NonEmptyText] = Field(default_factory=list)
     character_asset_ids: list[NonEmptyText] = Field(default_factory=list)
     prop_names: list[NonEmptyText] = Field(default_factory=list)
     prop_asset_ids: list[NonEmptyText] = Field(default_factory=list)
@@ -923,6 +938,94 @@ class ShotOutput(OutputModel):
             return True
         return not any(marker in action_text for marker in cls._NON_SPEECH_ACTION_MARKERS)
 
+    NARRATION_RATE_PER_SEC: ClassVar[float] = 3.5
+    NARRATION_MIN_TOLERANCE_CHARS: ClassVar[int] = 15
+
+    @classmethod
+    def narration_char_count(cls, narration: Any) -> int:
+        """统计旁白有效字数（去除画外前缀与标点空白，与质检规则同源）。"""
+        text = str(narration or "").strip()
+        if not text:
+            return 0
+        body = re.sub(
+            r"^(?:画外旁白|画外音|旁白|OS|内心独白)\s*[:：]\s*",
+            "",
+            text,
+        )
+        return len(re.sub(r"[\W_]+", "", body.casefold()))
+
+    @classmethod
+    def narration_capacity_for(cls, duration_sec: float) -> int:
+        """返回指定时长下旁白从容语速可承载的有效字数上限。"""
+        return max(
+            cls.NARRATION_MIN_TOLERANCE_CHARS,
+            int(float(duration_sec) * cls.NARRATION_RATE_PER_SEC),
+        )
+
+    @classmethod
+    def narration_recommended_duration_for(cls, narration: Any) -> int:
+        """返回旁白按从容语速读完所需的建议时长（未上限裁剪，便于判断拆镜）。"""
+        chars = cls.narration_char_count(narration)
+        if chars <= 0:
+            return MIN_SHOT_DURATION_SEC
+        return max(
+            MIN_SHOT_DURATION_SEC,
+            math.ceil(chars / cls.NARRATION_RATE_PER_SEC),
+        )
+
+    @classmethod
+    def narration_duration_warning_for(
+        cls,
+        narration: Any,
+        duration_sec: float,
+    ) -> str:
+        """返回旁白语速承载警告；超过 15 秒上限时明确提示必须拆镜。"""
+        chars = cls.narration_char_count(narration)
+        duration = float(duration_sec or 0)
+        if chars <= 0 or duration <= 0:
+            return ""
+        threshold = cls.narration_capacity_for(duration)
+        if chars <= threshold:
+            return ""
+        max_threshold = cls.narration_capacity_for(MAX_SHOT_DURATION_SEC)
+        recommended_sec = math.ceil(chars / cls.NARRATION_RATE_PER_SEC)
+        if recommended_sec <= MAX_SHOT_DURATION_SEC:
+            return (
+                f"旁白共 {chars} 字，超过当前 {duration:g} 秒镜头从容语速"
+                f"承载上限（{threshold} 字），建议延长至 {recommended_sec} 秒"
+                f"（不超过 {MAX_SHOT_DURATION_SEC} 秒）或拆分旁白。"
+            )
+        required_shots = math.ceil(chars / max_threshold)
+        return (
+            f"旁白共 {chars} 字，超过单镜最长 {MAX_SHOT_DURATION_SEC} 秒可承载的 {max_threshold} 字"
+            f"从容语速上限，必须拆分为至少 {required_shots} 个分镜。"
+        )
+
+    @classmethod
+    def timeline_end_mismatch_warning(
+        cls,
+        video_prompt: str,
+        duration_sec: float,
+    ) -> str:
+        """当 video_prompt 已含时间轴分段时，校验从 0 秒连续覆盖且末段结束于 duration_sec。"""
+        matches = list(cls._TIMELINE_PATTERN.finditer(video_prompt or ""))
+        if not matches:
+            return ""
+        segments = [(float(match.group(1)), float(match.group(2))) for match in matches]
+        if abs(segments[0][0]) > 0.01:
+            return "video_prompt 时间轴必须从 0 秒开始"
+        for index, (start, end) in enumerate(segments):
+            if end <= start:
+                return "video_prompt 时间分段结束时间必须大于开始时间"
+            if index > 0 and abs(start - segments[index - 1][1]) > 0.01:
+                return "video_prompt 时间分段必须连续且不得重叠或留空档"
+        if abs(segments[-1][1] - float(duration_sec)) > 0.01:
+            return (
+                "video_prompt 时间轴末段必须结束于 duration_sec "
+                f"({duration_sec:g} 秒)"
+            )
+        return ""
+
     @classmethod
     def dialogue_rate_for(cls, action: Any) -> float:
         """返回当前镜头用于对白承载校验的有效语速。"""
@@ -1005,40 +1108,29 @@ class ShotOutput(OutputModel):
         """校验视频提示词只有一套从 0 秒连续覆盖到镜头时长的时间轴。"""
         if not (self.video_prompt or "").strip():
             return ""
-        matches = list(self._TIMELINE_PATTERN.finditer(self.video_prompt or ""))
-        if not matches:
+        if not self._TIMELINE_PATTERN.search(self.video_prompt or ""):
             return "video_prompt 缺少从 0 秒开始的连续时间轴"
-        segments = [
-            (float(match.group(1)), float(match.group(2))) for match in matches
-        ]
-        if abs(segments[0][0]) > 0.01:
-            return "video_prompt 时间轴必须从 0 秒开始"
-        for index, (start, end) in enumerate(segments):
-            if end <= start:
-                return "video_prompt 时间分段结束时间必须大于开始时间"
-            if index > 0 and abs(start - segments[index - 1][1]) > 0.01:
-                return "video_prompt 时间分段必须连续且不得重叠或留空档"
-        if abs(segments[-1][1] - float(self.duration_sec)) > 0.01:
-            return (
-                "video_prompt 时间轴末段必须结束于 duration_sec "
-                f"({self.duration_sec} 秒)"
-            )
-        return ""
+        return self.timeline_end_mismatch_warning(
+            self.video_prompt, float(self.duration_sec)
+        )
 
     def end_state_warning(self) -> str:
-        """end_state 的姿态变化在 video_prompt 时间轴里是否有对应调度。
+        """end_state 的姿态变化在 video_prompt（或空提示词时的 action）里是否有对应调度。
 
         对应 shot_extract.md 第 1 条。只做关键词级检查（无法做语义级），
         挡住最典型的「时间轴只写到蹲着查看、end_state 却写站起身」。
-        无问题返回空字符串。
+        提取阶段 video_prompt 允许留空由后置编译器生成，此时改为核对 action，
+        避免所有空 video_prompt 分镜误报；无问题返回空字符串。
         """
         end_state = self.end_state or ""
         hit = [verb for verb in self.POSTURE_VERBS if verb in end_state]
         if not hit:
             return ""
-        if any(verb in (self.video_prompt or "") for verb in self.POSTURE_VERBS):
-            return ""
         if any(marker in end_state for marker in self.UNFINISHED_MARKERS):
+            return ""
+        video_prompt_text = (self.video_prompt or "").strip()
+        check_target = video_prompt_text or (self.action or "")
+        if any(verb in check_target for verb in self.POSTURE_VERBS):
             return ""
         return (
             f"end_state 含姿态动词「{hit[0]}」，但 video_prompt 时间轴没有对应调度。"
@@ -1058,6 +1150,28 @@ class ShotOutput(OutputModel):
             self.action,
         )
 
+    @model_validator(mode="after")
+    def enforce_character_visibility_exclusivity(self) -> ShotOutput:
+        """保证 off_screen_characters 与 character_names 互斥，去重保序。"""
+        off_seen: set[str] = set()
+        off_clean: list[str] = []
+        for item in self.off_screen_characters:
+            key = re.sub(r"[\W_]+", "", item.casefold())
+            if key and key not in off_seen:
+                off_seen.add(key)
+                off_clean.append(item)
+        on_seen: set[str] = set()
+        on_clean: list[str] = []
+        for item in self.character_names:
+            key = re.sub(r"[\W_]+", "", item.casefold())
+            if not key or key in off_seen or key in on_seen:
+                continue
+            on_seen.add(key)
+            on_clean.append(item)
+        self.off_screen_characters = off_clean
+        self.character_names = on_clean
+        return self
+
     def quality_warnings(self) -> list[str]:
         """收集本镜所有质量警告，供提取保存阶段回报给用户。"""
         return [
@@ -1065,6 +1179,7 @@ class ShotOutput(OutputModel):
             for warning in (
                 self.end_state_warning(),
                 self.dialogue_duration_warning(),
+                self.narration_duration_warning_for(self.narration, self.duration_sec),
                 self.timeline_conflict_warning(self.video_prompt),
                 self.timeline_contract_warning(),
             )
@@ -1074,6 +1189,141 @@ class ShotOutput(OutputModel):
 
 class ShotExtractionOutput(OutputModel):
     shots: list[ShotOutput] = Field(min_length=1)
+
+
+class ShotBeatPlanItem(OutputModel):
+    """两步解耦分镜提取 Stage 1：剧情节拍拆镜与物理连续性骨架。"""
+
+    shot_no: int
+    scene_no: int | None = None
+    scene_name: NonEmptyText
+    coverage_refs: list[NonEmptyText] = Field(default_factory=list)
+    dialogue_refs: list[NonEmptyText] = Field(default_factory=list, max_length=1)
+    dialogue: list[ScreenplayDialogue] = Field(default_factory=list)
+    narration: str = ""
+    start_state: NonEmptyText
+    action: NonEmptyText
+    end_state: str = ""
+    next_hook: str = ""
+    transition_from_prev: ShotTransitionFromPrev = "scene_change"
+    duration_sec: int = Field(ge=MIN_SHOT_DURATION_SEC, le=MAX_SHOT_DURATION_SEC)
+
+
+class ShotBeatPlanOutput(OutputModel):
+    """两步解耦分镜提取 Stage 1 输出：只负责拆镜、对白/旁白分配与物理连续性。"""
+
+    shots: list[ShotBeatPlanItem] = Field(min_length=1)
+
+
+class ShotStagingItem(OutputModel):
+    """两步解耦分镜提取 Stage 2：逐镜画内/画外可见性判定、站位表情与镜头语言。"""
+
+    shot_no: int
+    character_names: list[NonEmptyText] = Field(default_factory=list)
+    off_screen_characters: list[NonEmptyText] = Field(default_factory=list)
+    positions: list[ShotPosition] = Field(default_factory=list)
+    expressions: list[ShotExpression] = Field(default_factory=list)
+    prop_names: list[NonEmptyText] = Field(default_factory=list)
+    missing_assets: list[MissingAsset] = Field(default_factory=list)
+    shot_type: NonEmptyText = "中景"
+    camera_angle: NonEmptyText = "平视"
+    camera_move: str = ""
+
+    @model_validator(mode="after")
+    def enforce_staging_exclusivity(self) -> ShotStagingItem:
+        off_seen: set[str] = set()
+        off_clean: list[str] = []
+        for item in self.off_screen_characters:
+            key = re.sub(r"[\W_]+", "", item.casefold())
+            if key and key not in off_seen:
+                off_seen.add(key)
+                off_clean.append(item)
+        on_seen: set[str] = set()
+        on_clean: list[str] = []
+        for item in self.character_names:
+            key = re.sub(r"[\W_]+", "", item.casefold())
+            if not key or key in off_seen or key in on_seen:
+                continue
+            on_seen.add(key)
+            on_clean.append(item)
+        self.off_screen_characters = off_clean
+        self.character_names = on_clean
+        self.positions = [
+            pos
+            for pos in self.positions
+            if re.sub(r"[\W_]+", "", pos.character.casefold()) not in off_seen
+        ]
+        self.expressions = [
+            expr
+            for expr in self.expressions
+            if re.sub(r"[\W_]+", "", expr.character.casefold()) not in off_seen
+        ]
+        return self
+
+
+class ShotStagingOutput(OutputModel):
+    """两步解耦分镜提取 Stage 2 输出：基于冻结剧情骨架补全调度与绑定。"""
+
+    stagings: list[ShotStagingItem] = Field(min_length=1)
+
+
+ShotReviewPatchField = Literal[
+    "character_names",
+    "off_screen_characters",
+    "positions",
+    "expressions",
+    "prop_names",
+    "start_state",
+    "action",
+    "end_state",
+    "next_hook",
+    "transition_from_prev",
+    "narration",
+    "duration_sec",
+    "shot_type",
+    "camera_angle",
+    "camera_move",
+]
+
+
+class ShotReviewPatchItem(OutputModel):
+    """分镜复核外科手术式单镜补丁：只修改报错字段，不触碰其他镜头与对白原文。"""
+
+    shot_ref: NonEmptyText
+    changed_fields: list[ShotReviewPatchField] = Field(min_length=1)
+    reason: str = ""
+    character_names: list[NonEmptyText] | None = None
+    off_screen_characters: list[NonEmptyText] | None = None
+    positions: list[ShotPosition] | None = None
+    expressions: list[ShotExpression] | None = None
+    prop_names: list[NonEmptyText] | None = None
+    start_state: NonEmptyText | None = None
+    action: NonEmptyText | None = None
+    end_state: str | None = None
+    next_hook: str | None = None
+    transition_from_prev: ShotTransitionFromPrev | None = None
+    narration: str | None = None
+    duration_sec: int | None = Field(
+        default=None, ge=MIN_SHOT_DURATION_SEC, le=MAX_SHOT_DURATION_SEC
+    )
+    shot_type: NonEmptyText | None = None
+    camera_angle: NonEmptyText | None = None
+    camera_move: str | None = None
+
+    @model_validator(mode="after")
+    def validate_changed_fields_present(self) -> ShotReviewPatchItem:
+        for field_name in self.changed_fields:
+            if getattr(self, field_name) is None:
+                raise ValueError(
+                    f"changed_fields 声明修改了 {field_name}，但未提供非 null 的修补值"
+                )
+        return self
+
+
+class ShotReviewPatchOutput(OutputModel):
+    """分镜剧情复核局部修补输出。"""
+
+    patches: list[ShotReviewPatchItem] = Field(min_length=1)
 
 
 class ShotImagePromptOutput(OutputModel):

@@ -28,9 +28,10 @@ import { toast } from "sonner";
 import { api, mediaUrl, queryKeys } from "../api/client";
 import { ImagePreview } from "../components/image-preview";
 import { ContinuityCheck } from "../components/continuity-check";
-import { JsonEditor } from "../components/json-editor";
 import { ChapterRequired } from "../components/chapter-required";
 import { ChapterSelector } from "../components/chapter-selector";
+import { SafeThinkingOrb } from "../components/libraries/libraries-dev/safe-ai-visuals";
+import { SlidingNumber } from "../components/libraries/motion-primitives/sliding-number";
 import { ProjectRequired } from "../components/project-required";
 import { ShotMediaCard } from "../components/shot-media-card";
 import {
@@ -49,168 +50,40 @@ import {
   Label,
   Modal,
   Select,
-  Textarea,
 } from "../components/ui";
 import { useChapter } from "../hooks/use-chapter";
 import { useProject } from "../hooks/use-project";
+import { useTheme } from "../hooks/use-theme";
+import { notifyBatchResult } from "../lib/batch-toast";
 import { formatError, makeDownloadName, parseJson } from "../lib/utils";
 import type {
   BatchResponse,
   DialogueLine,
-  DirectorPlan,
   ReferenceBinding,
   Shot,
   ShotExpression,
   ShotPosition,
-  ShotTransitionFromPrev,
 } from "../types/api";
-
-const transitionLabels: Record<ShotTransitionFromPrev, string> = {
-  continuous: "连续承接",
-  elliptical: "省略承接",
-  same_scene_cut: "同场切镜",
-  scene_change: "场景切换",
-};
-
-function blankShot(chapterId: string): Partial<Shot> {
-  return {
-    project_id: "",
-    chapter_id: chapterId,
-    shot_no: 1,
-    shot_order: 1,
-    source_type: "screenplay",
-    source_ref: "",
-    scene_asset_id: null,
-    character_ids_json: [],
-    prop_ids_json: [],
-    positions_json: [],
-    start_state: "",
-    action: "",
-    expressions_json: [],
-    dialogue_json: [],
-    narration: "",
-    shot_type: "中景",
-    camera_angle: "平视",
-    camera_move: "固定",
-    duration_sec: 0,
-    end_state: "",
-    next_hook: "",
-    transition_from_prev: "scene_change",
-    frame_description: "",
-    image_prompt: "",
-    video_prompt: "",
-    negative_prompt: "",
-    reference_bindings_json: [],
-    status: "draft",
-  };
-}
-
-function idList(value: string[] | string | undefined) {
-  return parseJson<string[]>(value, []);
-}
-
-function jsonList<T extends Record<string, unknown>>(
-  value: T[] | string | undefined,
-) {
-  return parseJson<T[]>(value, []);
-}
-
-function firstText(item: Record<string, unknown>, keys: string[]) {
-  for (const key of keys) {
-    const value = String(item[key] ?? "").trim();
-    if (value) return value;
-  }
-  return "";
-}
-
-function formatDialogue(item: DialogueLine) {
-  const speaker = firstText(item, ["speaker", "character", "name"]);
-  const text = firstText(item, ["text", "content", "line"]);
-  if (!text) return "";
-  return speaker ? `${speaker}：${text}` : text;
-}
-
-function formatPosition(item: ShotPosition) {
-  const character = firstText(item, [
-    "character",
-    "name",
-    "speaker",
-    "character_name",
-  ]);
-  const details = [
-    firstText(item, ["position", "location", "side", "placement"]),
-    firstText(item, ["facing", "direction"]),
-    firstText(item, ["gaze", "look", "eye_line"]),
-    firstText(item, ["action_direction"]),
-  ].filter(Boolean);
-  if (!details.length) return "";
-  return character ? `${character}：${details.join(" · ")}` : details.join(" · ");
-}
-
-function formatExpression(item: ShotExpression) {
-  const character = firstText(item, [
-    "character",
-    "name",
-    "speaker",
-    "character_name",
-  ]);
-  const expression = firstText(item, ["expression", "emotion", "mood"]);
-  if (!expression) return "";
-  return character ? `${character}：${expression}` : expression;
-}
-
-const compositionLabels: Record<string, string> = {
-  centered: "人物居中",
-  "left-weighted": "画面重心偏左",
-  "right-weighted": "画面重心偏右",
-  "environment-dominant": "环境占主导",
-  "negative-space": "留白 / 负空间",
-  "foreground-obstructed": "前景遮挡",
-  "layered-depth": "前中后景递进",
-};
-
-function directorPlanSummary(plan: DirectorPlan): string[] {
-  const lines = [
-    `叙事意图：${plan.shotPurpose || ""}`,
-    `视觉主次：${[plan.audienceFocus?.first, plan.audienceFocus?.second, plan.audienceFocus?.third].filter(Boolean).join(" → ") || "—"}`,
-    `构图：${(compositionLabels[plan.composition] ?? plan.composition) || "—"}`,
-  ];
-  if (plan.cameraMotivation) lines.push(`运镜动机：${plan.cameraMotivation}`);
-  const layers = [plan.foreground, plan.midground, plan.background].filter(
-    Boolean,
-  );
-  if (layers.length) lines.push(`景深：${layers.join(" / ")}`);
-  if (plan.performance) lines.push(`表演：${plan.performance}`);
-  for (const item of plan.microPerformance ?? []) {
-    if (!item?.action) continue;
-    lines.push(
-      `微动作：${item.trigger ? `${item.trigger}时 ` : ""}${item.action}`,
-    );
-  }
-  if (plan.environmentMotion) lines.push(`环境动态：${plan.environmentMotion}`);
-  if (plan.visualTone?.length) lines.push(`影像规则：${plan.visualTone.join("；")}`);
-  const timeline = (plan.timeline ?? [])
-    .map((segment) => `${segment.start}-${segment.end}秒 ${segment.action}`)
-    .join("；");
-  if (timeline) lines.push(`唯一时间轴：${timeline}`);
-  const dialogue = (plan.dialogueBindings ?? [])
-    .map(
-      (item) =>
-        `${item.startTime}-${item.endTime}秒 ${item.speaker}：“${item.text}”${
-          item.requiresLipSync ? "" : "（闭口/外部发声）"
-        }`,
-    )
-    .join("；");
-  if (dialogue) lines.push(`对白绑定：${dialogue}`);
-  return lines;
-}
+import {
+  blankShot,
+  directorPlanSummary,
+  formatDialogue,
+  formatExpression,
+  formatPosition,
+  hasDirectorPlan,
+  idList,
+  jsonList,
+  transitionLabels,
+} from "./shots/helpers";
+import { ShotEditModal } from "./shots/shot-edit-modal";
 
 export function ShotsPage() {
   const queryClient = useQueryClient();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const stage = searchParams.get("stage");
   const { activeProject, activeProjectId } = useProject();
   const { activeChapterId, activeChapter } = useChapter();
+  const { dark } = useTheme();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [continuityOpen, setContinuityOpen] = useState(false);
   const [scope, setScope] = useState<"all" | "scene">("all");
@@ -265,21 +138,47 @@ export function ShotsPage() {
     setEditing(null);
   }, [activeChapterId]);
 
+  useEffect(() => {
+    setActiveFixJobId("");
+  }, [activeProjectId]);
+
   // 分镜列表重新加载（提取、编辑保存、章节或项目切换）后，
   // 此前的审校结论不再适用，重置会话级审校标记。
   useEffect(() => {
     continuityCheckedRef.current = false;
   }, [query.data]);
 
-  // P0-3：?stage=keyframes|videos 做滚动消费（KeyframesPage/VideosPage 跳转入口）。
-  // stage 仅触发一次滚动定位，不改路由表、不引入分区折叠状态。
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(shots.map((item) => item.id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validIds.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [shots]);
+
+  // P0-3：?stage=keyframes|videos 做单次滚动消费（KeyframesPage/VideosPage 跳转入口）。
+  // 消费后清除 stage 参数，避免后续列表刷新把用户拉回顶部。
   useEffect(() => {
     if (!shots.length || !["keyframes", "videos"].includes(stage || "")) return;
     document
       .getElementById(`stage-${stage}`)
       // scroll-mt 兜底 + scrollIntoView 双保险：sticky 顶栏（68px）下锚点不被遮挡。
       ?.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, [stage, shots.length]);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete("stage");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [stage, shots.length, setSearchParams]);
 
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: queryKeys.shots(activeChapterId) });
@@ -287,23 +186,13 @@ export function ShotsPage() {
   const showBatchFeedback = (
     result: BatchResponse,
     noun: "关键帧" | "视频",
-  ) => {
-    const failures = result.preflight_failures ?? [];
-    if (failures.length) {
-      const description = failures
-        .map(({ target_id, error }) => {
-          const shot = shots.find((item) => item.id === target_id);
-          return `分镜 ${shot?.shot_no ?? target_id}：${error}`;
-        })
-        .join("；");
-      toast.warning(
-        `已入队 ${result.jobs.length} 个${noun}任务，跳过 ${failures.length} 项`,
-        { description },
-      );
-      return;
-    }
-    toast.success(`已入队 ${result.jobs.length} 个${noun}任务`);
-  };
+  ) =>
+    notifyBatchResult(result, noun, {
+      formatFailure: ({ target_id, error }) => {
+        const shot = shots.find((item) => item.id === target_id);
+        return `分镜 ${shot?.shot_no ?? target_id}：${error}`;
+      },
+    });
 
   const taskMutation = useMutation({
     mutationFn: async ({
@@ -384,7 +273,8 @@ export function ShotsPage() {
   const continuityFixMutation = useMutation({
     mutationFn: () =>
       api.shots.checkContinuity(activeProjectId, {
-        ids: batchIds,
+        // 默认限定当前章节分镜，避免跨章误修改其他章节分镜。
+        ids: batchIds ?? shots.map((item) => item.id),
         apply_fixes: true,
         insert_transitions: false,
       }),
@@ -480,12 +370,95 @@ export function ShotsPage() {
   });
 
   // 分镜质量报告：提取阶段的警告不阻断保存，这里主动扫描存量分镜。
+  const [activeFixJobId, setActiveFixJobId] = useState("");
+  const handledFixJobIdsRef = useRef<Set<string>>(new Set());
+
   const qualityQuery = useQuery({
     queryKey: ["shot-quality", activeProjectId],
     queryFn: () => api.shots.qualityReport(activeProjectId),
     enabled: Boolean(activeChapterId) && shots.length > 0,
   });
   const qualityIssues = qualityQuery.data?.items ?? [];
+
+  const fixJobQuery = useQuery({
+    queryKey: ["shot-quality-fix-job", activeFixJobId],
+    queryFn: () => api.jobs.get(activeFixJobId),
+    enabled: Boolean(activeFixJobId),
+    refetchInterval: (result) => {
+      const status = result.state.data?.status;
+      return status &&
+        !["completed", "failed", "cancelled", "interrupted"].includes(status)
+        ? 1_500
+        : false;
+    },
+  });
+  const fixJobRunning = Boolean(
+    activeFixJobId &&
+      (!fixJobQuery.data ||
+        ["queued", "running", "generating", "waiting_provider", "downloading"].includes(
+          fixJobQuery.data.status,
+        )),
+  );
+
+  useEffect(() => {
+    const fixJob = fixJobQuery.data;
+    if (!fixJob || !activeFixJobId || fixJob.id !== activeFixJobId) return;
+    if (
+      !["completed", "failed", "cancelled", "interrupted"].includes(
+        fixJob.status,
+      )
+    ) {
+      return;
+    }
+    if (handledFixJobIdsRef.current.has(fixJob.id)) return;
+    handledFixJobIdsRef.current.add(fixJob.id);
+    setActiveFixJobId("");
+    void queryClient.invalidateQueries({
+      queryKey: ["shot-quality", activeProjectId],
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.shots(activeChapterId),
+    });
+
+    if (fixJob.status === "failed") {
+      toast.error(fixJob.error || "分镜质量修复任务失败");
+      return;
+    }
+    if (fixJob.status === "cancelled" || fixJob.status === "interrupted") {
+      toast.warning(fixJob.message || "分镜质量修复任务已中止");
+      return;
+    }
+
+    const result = parseJson<{
+      fixed?: number;
+      skipped?: number;
+      failures?: Array<{ shot_no?: number; shot_id?: string; error?: string }>;
+    }>(fixJob.result_json, {});
+    const fixedCount = Number(result.fixed ?? 0);
+    const failures = Array.isArray(result.failures) ? result.failures : [];
+    if (failures.length > 0) {
+      const description = failures
+        .map(
+          (item) =>
+            `${item.shot_no ? `镜 ${item.shot_no}` : item.shot_id || "未知分镜"}：${item.error || "无法自动修复"}`,
+        )
+        .join("；");
+      toast.warning(
+        `修复完成：已自动修复 ${fixedCount} 个，仍有 ${failures.length} 个需手动处理`,
+        { description },
+      );
+      return;
+    }
+    if (fixedCount > 0) {
+      toast.success(`已成功修复 ${fixedCount} 个分镜的质量问题`);
+    }
+  }, [
+    activeChapterId,
+    activeFixJobId,
+    activeProjectId,
+    fixJobQuery.data,
+    queryClient,
+  ]);
 
   const qualityFixMutation = useMutation({
     mutationFn: async () => {
@@ -494,6 +467,7 @@ export function ShotsPage() {
       return api.shots.fixQuality(activeProjectId, {});
     },
     onSuccess: async (job) => {
+      setActiveFixJobId(job.id);
       await queryClient.invalidateQueries({
         queryKey: ["shot-quality", activeProjectId],
       });
@@ -501,7 +475,7 @@ export function ShotsPage() {
         queryKey: queryKeys.jobs(activeProjectId),
       });
       toast.success(`已入队 ${job.progress_total ?? qualityIssues.length} 个分镜的修复任务`, {
-        description: "完成后会在5-15秒范围内调整时长，超长对白会自动拆成多个分镜",
+        description: "完成后会在5-15秒范围内调整时长，超长对白或旁白会自动拆成连续分镜",
       });
     },
     onError: (error) => toast.error(formatError(error)),
@@ -524,13 +498,18 @@ export function ShotsPage() {
   };
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      editing === "new"
-        ? api.shots.create(activeChapterId, form)
-        : api.shots.update((editing as Shot).id, form),
-    onSuccess: async () => {
+    mutationFn: (vars: {
+      mode: "new" | "edit";
+      shotId?: string;
+      chapterId: string;
+      body: Partial<Shot>;
+    }) =>
+      vars.mode === "new"
+        ? api.shots.create(vars.chapterId, vars.body)
+        : api.shots.update(vars.shotId!, vars.body),
+    onSuccess: async (_, vars) => {
       await invalidate();
-      toast.success(editing === "new" ? "分镜已添加" : "分镜已保存");
+      toast.success(vars.mode === "new" ? "分镜已添加" : "分镜已保存");
       setEditing(null);
     },
     onError: (error) => toast.error(formatError(error)),
@@ -543,7 +522,7 @@ export function ShotsPage() {
     }: {
       shot: Shot;
       cameraMove: string;
-    }) => api.shots.update(shot.id, { ...shot, camera_move: cameraMove }),
+    }) => api.shots.update(shot.id, { camera_move: cameraMove }),
     onSuccess: async (_, variables) => {
       await invalidate();
       toast.success(`运镜已改为「${variables.cameraMove}」`);
@@ -608,7 +587,7 @@ export function ShotsPage() {
   });
 
   const reorder = (fromId: string, toId: string) => {
-    if (!fromId || fromId === toId) return;
+    if (reorderMutation.isPending || !fromId || fromId === toId) return;
     const ids = shots.map((shot) => shot.id);
     const from = ids.indexOf(fromId);
     const to = ids.indexOf(toId);
@@ -659,16 +638,12 @@ export function ShotsPage() {
       <ChapterRequired>
       <div>
         <PageHeader
-          eyebrow="Step 05 / Storyboard"
+          eyebrow="Step 04 / Storyboard"
           title="分镜视频"
           description="提取时自动补齐 V2 关键帧与视频提示词，并在同一条流水线中完成关键帧和单镜视频生成。"
           actions={
             <>
               <ChapterSelector />
-              <Button onClick={openNew}>
-                <Plus className="h-4 w-4" />
-                手工新增
-              </Button>
               <Button
                 busy={
                   taskMutation.isPending &&
@@ -680,7 +655,7 @@ export function ShotsPage() {
                 {shots.length ? "重新提取全部" : "提取分镜"}
               </Button>
               <Button
-                variant="secondary"
+                variant="primary"
                 busy={pipelineMutation.isPending}
                 disabled={!shots.length}
                 title="一键全链生成：自动补齐提示词与导演设计 → 素材图与关键帧（含自动视觉质检）→ 分镜视频；已有结果的镜自动跳过"
@@ -688,51 +663,6 @@ export function ShotsPage() {
               >
                 <Rocket className="h-4 w-4" />
                 一键全链生成
-              </Button>
-              <Button
-                variant="secondary"
-                busy={continuityFixMutation.isPending}
-                disabled={!shots.length}
-                title="把相邻分镜的起止状态与旁白交给文字模型逐对审校并自动修正源字段；生成视频时会按最新源字段自动重写视频提示词"
-                onClick={handleContinuityCheck}
-              >
-                <Link2 className="h-4 w-4" />
-                剧情连贯审校
-              </Button>
-              <Button
-                variant="secondary"
-                busy={directorPlanBatchMutation.isPending}
-                disabled={!shots.length}
-                title="按分镜事实与相邻镜关系生成导演设计（叙事意图 / 构图 / 运镜动机 / 微表演 / 唯一时间轴 / 对白绑定）；完成后视频提示词切换为新结构"
-                onClick={() => directorPlanBatchMutation.mutate()}
-              >
-                <WandSparkles className="h-4 w-4" />
-                {selected.size
-                  ? `生成所选导演设计（${selected.size}）`
-                  : scope === "scene"
-                    ? "生成当前场次导演设计"
-                    : "生成全部导演设计"}
-              </Button>
-              <Button
-                variant="secondary"
-                busy={promptBatchMutation.isPending}
-                disabled={!shots.length}
-                title="对当前视频提示词做自然语言优化：保留手工编辑内容与素材引用，去除机械化表述；没有提示词的分镜会先从源字段生成"
-                onClick={handlePromptBatch}
-              >
-                <RefreshCw className="h-4 w-4" />
-                {selected.size
-                  ? `优化所选视频提示词（${selected.size}）`
-                  : scope === "scene"
-                    ? "优化当前场次视频提示词"
-                    : "优化全部视频提示词"}
-              </Button>
-              <Button
-                variant="secondary"
-                onClick={() => setContinuityOpen(true)}
-              >
-                <Clapperboard className="h-4 w-4" />
-                连贯性检查
               </Button>
               <Button busy={exporting} onClick={() => void exportZip()}>
                 <Archive className="h-4 w-4" />
@@ -747,7 +677,11 @@ export function ShotsPage() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-sm font-medium text-amber-900 dark:text-amber-200">
-                  <TriangleAlert className="h-4 w-4 shrink-0" />
+                  {fixJobRunning ? (
+                    <SafeThinkingOrb state="working" size={20} isDark={dark} />
+                  ) : (
+                    <TriangleAlert className="h-4 w-4 shrink-0" />
+                  )}
                   {qualityIssues.length} 个分镜存在质量问题
                 </div>
                 <ul className="mt-2 space-y-1 text-xs text-amber-800/90 dark:text-amber-200/80">
@@ -769,12 +703,12 @@ export function ShotsPage() {
               </div>
               <Button
                 variant="secondary"
-                busy={qualityFixMutation.isPending}
-                title="在5-15秒范围内修复时长与时间轴，超长对白自动拆分，不改动剧情内容"
+                busy={qualityFixMutation.isPending || fixJobRunning}
+                title="在5-15秒范围内自动修复时长与时间轴，超长对白/旁白自动拆分，不改动剧情内容"
                 onClick={() => qualityFixMutation.mutate()}
               >
                 <Wrench className="h-4 w-4" />
-                一键修复
+                {fixJobRunning ? "修复中…" : "一键修复"}
               </Button>
             </div>
           </Card>
@@ -812,6 +746,59 @@ export function ShotsPage() {
               ) : null}
             </div>
             <div className="flex flex-wrap items-center justify-start gap-2 lg:justify-end">
+              <Button size="sm" onClick={openNew}>
+                <Plus className="h-4 w-4" />
+                手工新增
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                busy={continuityFixMutation.isPending}
+                disabled={batchDisabled}
+                title="把相邻分镜的起止状态与旁白交给文字模型逐对审校并自动修正源字段；生成视频时会按最新源字段自动重写视频提示词"
+                onClick={handleContinuityCheck}
+              >
+                <Link2 className="h-4 w-4" />
+                剧情连贯审校
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                busy={directorPlanBatchMutation.isPending}
+                disabled={batchDisabled}
+                title="按分镜事实与相邻镜关系生成导演设计（叙事意图 / 构图 / 运镜动机 / 微表演 / 唯一时间轴 / 对白绑定）；完成后视频提示词切换为新结构"
+                onClick={() => directorPlanBatchMutation.mutate()}
+              >
+                <WandSparkles className="h-4 w-4" />
+                {selected.size
+                  ? `生成所选导演设计（${selected.size}）`
+                  : scope === "scene"
+                    ? "生成当前场次导演设计"
+                    : "生成全部导演设计"}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                busy={promptBatchMutation.isPending}
+                disabled={batchDisabled}
+                title="对当前视频提示词做自然语言优化：保留手工编辑内容与素材引用，去除机械化表述；没有提示词的分镜会先从源字段生成"
+                onClick={handlePromptBatch}
+              >
+                <RefreshCw className="h-4 w-4" />
+                {selected.size
+                  ? `优化所选视频提示词（${selected.size}）`
+                  : scope === "scene"
+                    ? "优化当前场次视频提示词"
+                    : "优化全部视频提示词"}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setContinuityOpen(true)}
+              >
+                <Clapperboard className="h-4 w-4" />
+                连贯性检查
+              </Button>
               {selected.size >= 2 ? (
                 <Button
                   size="sm"
@@ -850,35 +837,53 @@ export function ShotsPage() {
             </div>
           </div>
 
-          <div className="flex flex-col gap-4 border-t border-line bg-paper/40 p-4 xl:flex-row xl:items-center xl:justify-between dark:bg-white/[0.04]">
-            <div className="flex flex-wrap gap-2 text-xs text-muted">
-              <Badge>{shots.length} 个分镜</Badge>
-              <Badge>
-                {
-                  shots.filter(
-                    (shot) =>
-                      hasExecutablePrompt(shot, "image") &&
-                      hasExecutablePrompt(shot, "video"),
-                  ).length
-                }{" "}
-                个已自动补齐提示词
-              </Badge>
-              <Badge>
-                {
-                  shots.filter(
-                    (shot) => shot.current_keyframe?.status === "completed",
-                  ).length
-                }{" "}
-                个当前关键帧
-              </Badge>
-              <Badge>
-                {
-                  shots.filter(
-                    (shot) => shot.current_video?.status === "completed",
-                  ).length
-                }{" "}
-                个当前视频
-              </Badge>
+          <div className="flex flex-col gap-4 border-t border-line bg-paper/40 p-4 xl:flex-row xl:items-center xl:justify-between dark:bg-white/[0.03]">
+            {/* ai-workbench 生产进度计数：③ SlidingNumber，零冗余装饰 */}
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="rounded-xl border border-black/[0.06] bg-paper/90 px-3 py-2 dark:border-white/[0.08] dark:bg-[#11141B]">
+                <p className="text-[11px] text-muted">分镜总数</p>
+                <div className="mt-0.5 font-mono text-base font-semibold text-ink">
+                  <SlidingNumber value={shots.length} />
+                </div>
+              </div>
+              <div className="rounded-xl border border-black/[0.06] bg-paper/90 px-3 py-2 dark:border-white/[0.08] dark:bg-[#11141B]">
+                <p className="text-[11px] text-muted">已补提示词</p>
+                <div className="mt-0.5 font-mono text-base font-semibold text-ink">
+                  <SlidingNumber
+                    value={
+                      shots.filter(
+                        (shot) =>
+                          hasExecutablePrompt(shot, "image") &&
+                          hasExecutablePrompt(shot, "video"),
+                      ).length
+                    }
+                  />
+                </div>
+              </div>
+              <div className="rounded-xl border border-black/[0.06] bg-paper/90 px-3 py-2 dark:border-white/[0.08] dark:bg-[#11141B]">
+                <p className="text-[11px] text-muted">已完成关键帧</p>
+                <div className="mt-0.5 font-mono text-base font-semibold text-vermilion">
+                  <SlidingNumber
+                    value={
+                      shots.filter(
+                        (shot) => shot.current_keyframe?.status === "completed",
+                      ).length
+                    }
+                  />
+                </div>
+              </div>
+              <div className="rounded-xl border border-black/[0.06] bg-paper/90 px-3 py-2 dark:border-white/[0.08] dark:bg-[#11141B]">
+                <p className="text-[11px] text-muted">已完成视频</p>
+                <div className="mt-0.5 font-mono text-base font-semibold text-emerald-600 dark:text-emerald-400">
+                  <SlidingNumber
+                    value={
+                      shots.filter(
+                        (shot) => shot.current_video?.status === "completed",
+                      ).length
+                    }
+                  />
+                </div>
+              </div>
             </div>
             <div className="flex flex-wrap gap-2">
               <Button
@@ -1022,14 +1027,16 @@ export function ShotsPage() {
               <Card
                 key={shot.id}
                 className={`overflow-hidden ${cardSpacing} ${cardShape}`}
-                draggable
-                onDragStart={() => setDraggedId(shot.id)}
+                draggable={!reorderMutation.isPending}
+                onDragStart={() => {
+                  if (!reorderMutation.isPending) setDraggedId(shot.id);
+                }}
                 onDragEnd={() => setDraggedId("")}
                 onDragOver={(event) => event.preventDefault()}
                 onDrop={() => reorder(draggedId, shot.id)}
               >
                 <div className="grid md:grid-cols-[64px_minmax(0,1fr)]">
-                  <div className="flex items-center gap-3 border-b border-line bg-[#111113] px-4 py-3 text-white md:flex-col md:border-b-0 md:border-r md:px-2 md:py-5">
+                  <div className="flex items-center gap-3 border-b border-line bg-[#121621] px-4 py-3 text-white md:flex-col md:border-b-0 md:border-r md:px-2 md:py-5">
                     <GripVertical className="h-5 w-5 cursor-grab text-white/35" />
                     <span className="text-xl font-semibold">
                       {String(shot.shot_no).padStart(2, "0")}
@@ -1263,14 +1270,14 @@ export function ShotsPage() {
                               }
                             >
                               <WandSparkles className="h-4 w-4" />
-                              {shot.director_plan
+                              {hasDirectorPlan(shot.director_plan)
                                 ? "重新生成导演设计"
                                 : "生成导演设计"}
                             </Button>
                           </div>
-                          {shot.director_plan ? (
+                          {hasDirectorPlan(shot.director_plan) ? (
                             <div className="mt-2 space-y-1 text-xs leading-5 text-muted">
-                              {directorPlanSummary(shot.director_plan).map(
+                              {directorPlanSummary(shot.director_plan!).map(
                                 (line, lineIndex) => (
                                   <p key={lineIndex} className="break-words">
                                     {line}
@@ -1320,7 +1327,9 @@ export function ShotsPage() {
                                         variant="ghost"
                                         className="ml-auto shrink-0 px-1.5 py-0 text-xs"
                                         busy={
-                                          applyCameraSuggestionMutation.isPending
+                                          applyCameraSuggestionMutation.isPending &&
+                                          applyCameraSuggestionMutation.variables
+                                            ?.shot.id === shot.id
                                         }
                                         title={`采纳建议，把运镜改为「${String(recommendedMove)}」`}
                                         onClick={() =>
@@ -1478,421 +1487,25 @@ export function ShotsPage() {
           })}
         </div>
 
-        <Modal
-          open={Boolean(editing)}
+        <ShotEditModal
+          editing={editing}
           onClose={() => setEditing(null)}
-          title={editing === "new" ? "新增分镜" : `编辑分镜 ${form.shot_no}`}
-          description="一个镜头只写一个主要动作；明确人物站位、视线、方向、起止状态与下一镜衔接。"
-          wide
-          footer={
-            <>
-              <Button onClick={() => setEditing(null)}>取消</Button>
-              <Button
-                variant="primary"
-                busy={saveMutation.isPending}
-                disabled={
-                  !form.action?.trim() ||
-                  !form.duration_sec ||
-                  form.duration_sec < 5 ||
-                  form.duration_sec > 15 ||
-                  !jsonValid
-                }
-                onClick={() => saveMutation.mutate()}
-              >
-                保存分镜
-              </Button>
-            </>
-          }
-        >
-          <div className="space-y-6">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <div>
-                <Label>分镜编号</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  disabled={editing !== "new"}
-                  value={form.shot_no || 1}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      shot_no: Number(event.target.value),
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>场次编号</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={form.scene_no || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      scene_no: event.target.value
-                        ? Number(event.target.value)
-                        : null,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>场景素材</Label>
-                <Select
-                  value={form.scene_asset_id || ""}
-                  onChange={(event) => {
-                    const nextId = event.target.value || null;
-                    setForm((current) => ({
-                      ...current,
-                      scene_asset_id: nextId,
-                    }));
-                  }}
-                >
-                  <option value="">未绑定</option>
-                  {assets
-                    .filter((asset) => asset.asset_type === "scene")
-                    .map((asset) => (
-                      <option key={asset.id} value={asset.id}>
-                        {asset.name}
-                      </option>
-                    ))}
-                </Select>
-              </div>
-            </div>
-
-            <div className="grid gap-5 lg:grid-cols-2">
-              <div>
-                <Label>出场角色</Label>
-                <div className="grid max-h-40 gap-2 overflow-y-auto rounded-xl border border-line bg-paper p-3 sm:grid-cols-2">
-                  {assets
-                    .filter((asset) => asset.asset_type === "character")
-                    .map((asset) => {
-                      const ids = idList(form.character_ids_json);
-                      return (
-                        <label
-                          key={asset.id}
-                          className="flex items-center gap-2 text-sm"
-                        >
-                          <input
-                            type="checkbox"
-                            className="accent-vermilion"
-                            checked={ids.includes(asset.id)}
-                            onChange={(event) =>
-                              setForm((current) => {
-                                const currentIds = idList(
-                                  current.character_ids_json,
-                                );
-                                return {
-                                  ...current,
-                                  character_ids_json: event.target.checked
-                                    ? [...currentIds, asset.id]
-                                    : currentIds.filter((id) => id !== asset.id),
-                                };
-                              })
-                            }
-                          />
-                          {asset.name}
-                        </label>
-                      );
-                    })}
-                  {!assets.some((asset) => asset.asset_type === "character") ? (
-                    <p className="text-xs text-muted">素材库中还没有角色。</p>
-                  ) : null}
-                </div>
-              </div>
-              <div>
-                <Label>使用物品</Label>
-                <div className="grid max-h-40 gap-2 overflow-y-auto rounded-xl border border-line bg-paper p-3 sm:grid-cols-2">
-                  {assets
-                    .filter((asset) => asset.asset_type === "prop")
-                    .map((asset) => {
-                      const ids = idList(form.prop_ids_json);
-                      return (
-                        <label
-                          key={asset.id}
-                          className="flex items-center gap-2 text-sm"
-                        >
-                          <input
-                            type="checkbox"
-                            className="accent-vermilion"
-                            checked={ids.includes(asset.id)}
-                            onChange={(event) =>
-                              setForm((current) => {
-                                const currentIds = idList(current.prop_ids_json);
-                                return {
-                                  ...current,
-                                  prop_ids_json: event.target.checked
-                                    ? [...currentIds, asset.id]
-                                    : currentIds.filter((id) => id !== asset.id),
-                                };
-                              })
-                            }
-                          />
-                          {asset.name}
-                        </label>
-                      );
-                    })}
-                  {!assets.some((asset) => asset.asset_type === "prop") ? (
-                    <p className="text-xs text-muted">素材库中还没有剧情物品。</p>
-                  ) : null}
-                </div>
-              </div>
-            </div>
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              <div>
-                <Label>开场状态</Label>
-                <Textarea
-                  rows={3}
-                  value={form.start_state || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      start_state: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>结束状态</Label>
-                <Textarea
-                  rows={3}
-                  value={form.end_state || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      end_state: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div className="lg:col-span-2">
-                <Label>主要动作</Label>
-                <Textarea
-                  rows={4}
-                  value={form.action || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      action: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div className="lg:col-span-2">
-                <Label>关键帧画面描述</Label>
-                <Textarea
-                  rows={4}
-                  value={form.frame_description || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      frame_description: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <Label>景别</Label>
-                <Input
-                  value={form.shot_type || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      shot_type: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>镜头角度</Label>
-                <Input
-                  value={form.camera_angle || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      camera_angle: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>运镜</Label>
-                <Input
-                  value={form.camera_move || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      camera_move: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>时长（秒）</Label>
-                <Input
-                  type="number"
-                  min={5}
-                  max={15}
-                  step={1}
-                  value={form.duration_sec || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      duration_sec: Number(event.target.value),
-                    }))
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <Label>与上一镜衔接</Label>
-                <Select
-                  value={form.transition_from_prev || "scene_change"}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      transition_from_prev: event.target
-                        .value as ShotTransitionFromPrev,
-                    }))
-                  }
-                >
-                  <option value="continuous">连续承接（使用上一镜末帧）</option>
-                  <option value="elliptical">省略承接</option>
-                  <option value="same_scene_cut">同场切镜</option>
-                  <option value="scene_change">场景切换</option>
-                </Select>
-                <p className="mt-2 text-xs leading-5 text-muted">
-                  选“连续承接”时，前端列表会与上一镜紧贴，视频生成会引用上一镜最后一帧。
-                </p>
-              </div>
-            </div>
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              <JsonEditor
-                label="人物站位"
-                value={parseJson(form.positions_json, [])}
-                onChange={(value) =>
-                  setForm((current) => ({
-                    ...current,
-                    positions_json: value as Array<Record<string, unknown>>,
-                  }))
-                }
-                onValidityChange={(valid) =>
-                  setJsonSectionValidity("positions", valid)
-                }
-                rows={8}
-              />
-              <JsonEditor
-                label="人物表情"
-                value={parseJson(form.expressions_json, [])}
-                onChange={(value) =>
-                  setForm((current) => ({
-                    ...current,
-                    expressions_json: value as Array<Record<string, unknown>>,
-                  }))
-                }
-                onValidityChange={(valid) =>
-                  setJsonSectionValidity("expressions", valid)
-                }
-                rows={8}
-              />
-              <JsonEditor
-                label="对白"
-                value={parseJson(form.dialogue_json, [])}
-                onChange={(value) =>
-                  setForm((current) => ({
-                    ...current,
-                    dialogue_json: value as Array<Record<string, unknown>>,
-                  }))
-                }
-                onValidityChange={(valid) =>
-                  setJsonSectionValidity("dialogue", valid)
-                }
-                rows={8}
-              />
-              <div>
-                <Label>旁白</Label>
-                <Textarea
-                  rows={10}
-                  value={form.narration || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      narration: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              <div>
-                <Label>下一镜连续性钩子</Label>
-                <Textarea
-                  rows={3}
-                  value={form.next_hook || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      next_hook: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-              <div>
-                <Label>来源位置</Label>
-                <Textarea
-                  rows={3}
-                  value={form.source_ref || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      source_ref: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-            </div>
-
-            <div className="grid gap-4">
-              <div>
-                <Label>负向提示词 / 禁止事项</Label>
-                <Textarea
-                  rows={4}
-                  value={form.negative_prompt || ""}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      negative_prompt: event.target.value,
-                    }))
-                  }
-                />
-              </div>
-            </div>
-
-            <JsonEditor
-              label="明确参考图绑定"
-              value={parseJson(form.reference_bindings_json, [])}
-              onChange={(value) =>
-                setForm((current) => ({
-                  ...current,
-                  reference_bindings_json: value as ReferenceBinding[],
-                }))
-              }
-              onValidityChange={(valid) =>
-                setJsonSectionValidity("references", valid)
-              }
-              rows={9}
-            />
-          </div>
-        </Modal>
+          form={form}
+          setForm={setForm}
+          assets={assets}
+          jsonValid={jsonValid}
+          setJsonSectionValidity={setJsonSectionValidity}
+          saving={saveMutation.isPending}
+          onSave={() => {
+            if (!editing) return;
+            saveMutation.mutate({
+              mode: editing === "new" ? "new" : "edit",
+              shotId: editing === "new" ? undefined : editing.id,
+              chapterId: activeChapterId,
+              body: form,
+            });
+          }}
+        />
 
         <Modal
           open={continuityOpen}

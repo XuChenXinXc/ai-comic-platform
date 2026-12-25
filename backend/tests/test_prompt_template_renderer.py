@@ -163,7 +163,18 @@ def test_模板渲染_空提示词与空负向时与内置一致() -> None:
     )
 
     assert templated == builtin
-    assert "negative prompt: " in templated
+    # 正负通道分离：默认正向提示词不再末尾硬拼 negative prompt（防 GPT-Image 负向召唤）
+    assert "negative prompt: " not in templated
+    with_inline_neg = _compile(
+        "character",
+        profile=profile,
+        prompt="",
+        negative_prompt="",
+        consistency_keywords=[],
+        composition="",
+        include_negative=True,
+    )
+    assert "negative prompt: " in with_inline_neg
 
 
 def test_场景模板_过滤人物标记与内置一致() -> None:
@@ -209,7 +220,7 @@ def test_未知素材类型_走内置兜底路径() -> None:
     )
 
     assert "补充细节" in prompt
-    assert "negative prompt: " in prompt
+    assert "negative prompt: " not in prompt
 
 
 def test_渲染条件块_空值删除与非空保留() -> None:

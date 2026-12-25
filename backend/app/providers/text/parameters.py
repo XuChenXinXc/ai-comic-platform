@@ -10,15 +10,18 @@ TEXT_TASK_DEFAULTS: dict[str, tuple[str, int]] = {
     "ScreenplayOutput": ("high", 16384),
     "ScreenplayScene": ("high", 8192),
     "StoryReviewOutput": ("high", 8192),
-    "AssetExtractionOutput": ("none", 16384),
+    "AssetExtractionOutput": ("low", 16384),
     "AssetPromptOutput": ("medium", 8192),
     "ShotExtractionOutput": ("none", 16384),
+    "ShotBeatPlanOutput": ("low", 12288),
+    "ShotStagingOutput": ("medium", 8192),
+    "ShotReviewPatchOutput": ("high", 8192),
     "ShotImagePromptOutput": ("medium", 8192),
     "ShotVideoPromptOutput": ("high", 8192),
     "ShotDirectorPlanOutput": ("high", 8192),
     "ShotVideoPromptOptimizeOutput": ("medium", 8192),
     "ShotContinuityPairOutput": ("high", 8192),
-    "BatchRefinedPromptsOutput": ("medium", 8192),
+    "BatchRefinedPromptsOutput": ("medium", 16384),
     "ShotQualityFixOutput": ("high", 8192),
     "KeyframeQaOutput": ("high", 8192),
 }
@@ -39,7 +42,13 @@ def schema_instructions(schema: type[BaseModel]) -> str:
             if key in {"default", "const", "enum", "examples"}:
                 result[key] = item
                 continue
-            if key in {"properties", "$defs", "definitions", "patternProperties"}:
+            if key == "properties":
+                result[key] = {
+                    name: compact(child)
+                    for name, child in item.items()
+                    if not (isinstance(child, dict) and child.get("deprecated") is True)
+                }
+            elif key in {"$defs", "definitions", "patternProperties"}:
                 result[key] = {name: compact(child) for name, child in item.items()}
             else:
                 result[key] = compact(item)
@@ -62,7 +71,11 @@ def text_task_params(
             options.pop("max_tokens", None)
         elif "max_tokens" in values:
             options.pop("max_completion_tokens", None)
-    options.setdefault("reasoning_effort", effort)
+    if "reasoning_effort" not in options:
+        options["reasoning_effort"] = effort
+    elif options["reasoning_effort"] in (None, ""):
+        # 允许显式传空关闭 reasoning_effort，以适配不支持该字段的兼容网关。
+        options.pop("reasoning_effort", None)
     if "max_tokens" not in options and "max_completion_tokens" not in options:
         options["max_tokens"] = tokens
     return options

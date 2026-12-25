@@ -9,6 +9,10 @@ import type { Asset } from "../types/api";
 import { AssetImagesPage } from "./AssetImagesPage";
 import { AssetsPage } from "./AssetsPage";
 
+const chapterState = vi.hoisted(() => ({
+  hasChapter: true,
+}));
+
 vi.mock("sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
@@ -26,23 +30,34 @@ vi.mock("../components/project-required", () => ({
   ProjectRequired: ({ children }: { children: ReactNode }) => children,
 }));
 vi.mock("../hooks/use-chapter", () => ({
-  useChapter: () => ({
-    chapters: [
-      { id: "chapter-1", project_id: "project-1", chapter_no: 1, title: "第一章" },
-    ],
-    activeChapter: {
-      id: "chapter-1",
-      project_id: "project-1",
-      chapter_no: 1,
-      title: "第一章",
-      source_signature: "source-1",
-    },
-    activeChapterId: "chapter-1",
-    selectChapter: vi.fn(),
-    isLoading: false,
-    error: null,
-    refetch: vi.fn(),
-  }),
+  useChapter: () =>
+    chapterState.hasChapter
+      ? {
+          chapters: [
+            { id: "chapter-1", project_id: "project-1", chapter_no: 1, title: "第一章" },
+          ],
+          activeChapter: {
+            id: "chapter-1",
+            project_id: "project-1",
+            chapter_no: 1,
+            title: "第一章",
+            source_signature: "source-1",
+          },
+          activeChapterId: "chapter-1",
+          selectChapter: vi.fn(),
+          isLoading: false,
+          error: null,
+          refetch: vi.fn(),
+        }
+      : {
+          chapters: [],
+          activeChapter: null,
+          activeChapterId: "",
+          selectChapter: vi.fn(),
+          isLoading: false,
+          error: null,
+          refetch: vi.fn(),
+        },
 }));
 vi.mock("../components/chapter-required", () => ({
   ChapterRequired: ({ children }: { children: ReactNode }) => children,
@@ -103,6 +118,7 @@ function renderPage(page: ReactNode, initialEntry = "/assets") {
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  chapterState.hasChapter = true;
   vi.spyOn(api.assets, "list").mockResolvedValue([asset]);
   vi.spyOn(api.assets.images, "list").mockResolvedValue([]);
 });
@@ -191,5 +207,66 @@ test("test_asset_library_tabs_show_counts_for_all_asset_types_without_switching"
   expect(screen.getByRole("tab", { name: /场景.*1/ })).toBeInTheDocument();
   expect(screen.getByRole("tab", { name: /物品.*1/ })).toBeInTheDocument();
   expect(await screen.findByText("场景1")).toBeInTheDocument();
+});
+
+test("test_asset_library_renders_without_chapter_and_disables_extraction", async () => {
+  chapterState.hasChapter = false;
+  renderPage(<AssetsPage />);
+
+  expect(await screen.findByRole("heading", { name: "素材库" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "提取当前分类" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "一键提取全部素材" })).toBeDisabled();
+});
+
+test("test_asset_library_scene_family_and_merge_modal_confirm", async () => {
+  const user = userEvent.setup();
+  const scene1 = {
+    ...asset,
+    id: "scene-1",
+    asset_type: "scene" as const,
+    name: "苏府正堂",
+    profile_json: { architecture: "木构大厅" },
+  };
+  const scene2 = {
+    ...asset,
+    id: "scene-2",
+    asset_type: "scene" as const,
+    name: "苏府前院",
+    profile_json: {},
+  };
+  vi.mocked(api.assets.list).mockResolvedValue([scene1, scene2]);
+  const updateSpy = vi
+    .spyOn(api.assets, "update")
+    .mockResolvedValue(scene1 as Asset);
+  const mergeSpy = vi
+    .spyOn(api.assets, "merge")
+    .mockResolvedValue(scene1 as Asset);
+  const confirmSpy = vi.spyOn(window, "confirm");
+
+  renderPage(<AssetsPage />);
+  await user.click(await screen.findByRole("tab", { name: /场景.*2/ }));
+
+  await user.click(await screen.findByRole("button", { name: "编辑 苏府正堂" }));
+  const familyInput = await screen.findByLabelText(/场景族名称/);
+  await user.type(familyInput, "苏府建筑群");
+  await user.click(screen.getByLabelText(/设为族锚点场景/));
+  await user.click(screen.getByRole("button", { name: "保存素材" }));
+
+  expect(updateSpy).toHaveBeenCalledWith(
+    "scene-1",
+    expect.objectContaining({
+      profile_json: expect.objectContaining({
+        scene_family: "苏府建筑群",
+        family_anchor: true,
+      }),
+    }),
+  );
+
+  await user.click(screen.getByLabelText("选择 苏府正堂"));
+  await user.click(screen.getByLabelText("选择 苏府前院"));
+  await user.click(screen.getByRole("button", { name: "合并所选" }));
+  expect(confirmSpy).not.toHaveBeenCalled();
+  await user.click(await screen.findByRole("button", { name: "确认合并" }));
+  expect(mergeSpy).toHaveBeenCalledWith("project-1", ["scene-1", "scene-2"]);
 });
 

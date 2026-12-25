@@ -292,4 +292,111 @@ describe("配音工作台音色映射持久化", () => {
       expect(screen.getByRole("combobox")).toHaveValue("edge-tts:zh-CN-B");
     });
   });
+
+  test("test_audio_workbench_failed_audio_displays_failed_badge_and_error", async () => {
+    mockWorkbenchLoad();
+    vi.spyOn(api.audio, "getChapterAudios").mockResolvedValue([
+      {
+        shot_id: "shot-1",
+        shot_no: 1,
+        audio: {
+          id: "audio-failed-1",
+          dialogue_text: "你好",
+          voice_id: "alloy",
+          file_path: null,
+          duration_sec: null,
+          status: "failed",
+          error: "TTS 超时",
+        },
+      },
+    ]);
+
+    renderWorkbench();
+
+    expect(await screen.findByText("生成失败")).toBeInTheDocument();
+    expect(screen.getByText(/TTS 超时/)).toBeInTheDocument();
+  });
+
+  test("test_audio_workbench_line_level_audio_renders_and_generates_independently", async () => {
+    vi.spyOn(api.chapters, "get").mockResolvedValue({
+      id: "chapter-1",
+      project_id: "project-1",
+      title: "第一章",
+      chapter_no: 1,
+    } as never);
+    vi.spyOn(api.audio, "extractDialogues").mockResolvedValue([
+      {
+        shot_id: "shot-1",
+        shot_no: 1,
+        dialogue_line_id: "shot-1:line:0",
+        line_order: 0,
+        speaker: "甲",
+        text: "第一句",
+      },
+      {
+        shot_id: "shot-1",
+        shot_no: 1,
+        dialogue_line_id: "shot-1:line:1",
+        line_order: 1,
+        speaker: "乙",
+        text: "第二句",
+      },
+    ]);
+    vi.spyOn(api.providers, "list").mockResolvedValue([]);
+    vi.spyOn(api.audio, "getConfig").mockResolvedValue({
+      project_id: "project-1",
+      tts_provider_id: null,
+      bgm_volume: 0.3,
+      dialogue_volume: 1,
+      sound_effect_volume: 0.5,
+      voice_mapping: { 甲: "edge-tts:zh-CN-A", 乙: "edge-tts:zh-CN-B" },
+    } as never);
+    vi.spyOn(api.audio, "getEdgeTTSVoices").mockResolvedValue([
+      { name: "zh-CN-A", display_name: "声音A", gender: "female", description: "" },
+      { name: "zh-CN-B", display_name: "声音B", gender: "male", description: "" },
+    ]);
+    vi.spyOn(api.audio, "getChapterAudios").mockResolvedValue([
+      {
+        shot_id: "shot-1",
+        shot_no: 1,
+        audio: null,
+        line_audios: [
+          {
+            id: "audio-line-0",
+            shot_id: "shot-1",
+            dialogue_line_id: "shot-1:line:0",
+            line_order: 0,
+            dialogue_text: "第一句",
+            speaker_name: "甲",
+            voice_id: "edge-tts:zh-CN-A",
+            file_path: "audio/line0.mp3",
+            duration_sec: 1.2,
+            status: "completed",
+          },
+        ],
+      },
+    ]);
+    const genSpy = vi.spyOn(api.audio, "generateShotAudio").mockResolvedValue(
+      QUEUED_AUDIO as never,
+    );
+
+    renderWorkbench();
+
+    expect(await screen.findByText("第一句")).toBeInTheDocument();
+    expect(screen.getByText("第二句")).toBeInTheDocument();
+    expect(screen.getByText("已生成")).toBeInTheDocument();
+    const generateBtn = screen.getByRole("button", { name: "生成配音" });
+    fireEvent.click(generateBtn);
+
+    await waitFor(() =>
+      expect(genSpy).toHaveBeenCalledWith("shot-1", {
+        dialogue_text: "第二句",
+        voice_id: "edge-tts:zh-CN-B",
+        tts_provider_id: undefined,
+        dialogue_line_id: "shot-1:line:1",
+        speaker_name: "乙",
+        line_order: 1,
+      }),
+    );
+  });
 });

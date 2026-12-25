@@ -10,11 +10,11 @@ context_items 是本批前后的只读原文，不加入 checked_refs；scenes �
 过去的回忆问答可以由明确标注过去时间的旁白承载；不得又作为当前时刻的对白重复出现。
 允许压缩不改变意思的客套话，不要求逐字照搬。只报告能引用本批原文和具体场次佐证的关键遗漏、错归属或顺序错误。
 每条问题用“P001 场次2”定位，附原文说话人与台词证据、剧本的错配或缺失；不同场次的独立问题分条报告。
-不要报告姓名格式、道具、画风、节奏等其他问题；这些由其他检查处理。没有对白问题时 issues 为空数组。
+本专项仅负责对白归属与轮次核对；若独立执行且无对白问题，issues 为空数组（与剧情总审校合并执行时，不得因此清空总审校的其他问题）。
 
 每条 issues 必须提供一条对应 findings，issue 原样复用问题文字，ref 属于 target_refs。
 source_quote 逐字引用该 ref 中的原文台词或说话人证据，scene_no 填实际场次编号。
-漏写对白使用 kind=missing；错归属使用 kind=speaker，并逐字引用错误对白为
+漏写对白使用 kind=missing（screenplay_quote 留空 `""`）；错归属使用 kind=speaker，并逐字引用错误对白为
 screenplay_quote。确定的关键事实错误才标 severity=error；无法从原文确定的归属
 使用 kind=uncertain、severity=warning，不得凭语气要求调换说话人。
 没有问题时 issues 和 findings 都为空数组。

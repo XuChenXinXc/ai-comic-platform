@@ -497,6 +497,23 @@ test("test_mock_full_pipeline_renders_generated_image_and_video", async ({
 
     await page.reload();
     await expect(page.locator("video")).toHaveCount(1);
+
+    // 覆盖配音工作台、视频合成与自由制作核心路由渲染且无控制台报错
+    await page.goto(`/audio/${project.id}/${chapterId}`);
+    await expect(
+      page.getByRole("heading", { name: "配音工作台", exact: true }),
+    ).toBeVisible();
+
+    await page.goto(`/composition/${project.id}`);
+    await expect(
+      page.getByRole("heading", { name: "最终合成", exact: true }),
+    ).toBeVisible();
+
+    await page.goto("/custom-shots");
+    await expect(
+      page.getByRole("heading", { name: "自由制作", exact: true }),
+    ).toBeVisible();
+
     expect(consoleErrors).toEqual([]);
   } finally {
     await cleanupProject(request, projectName);

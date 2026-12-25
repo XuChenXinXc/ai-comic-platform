@@ -9,6 +9,19 @@ describe("状态组件", () => {
     expect(screen.getByText("已完成")).toBeInTheDocument();
   });
 
+  test("test_status_badge_with_active_and_empty_statuses_shows_localized_labels", () => {
+    render(
+      <>
+        <StatusBadge status="pending" />
+        <StatusBadge status="processing" />
+        <StatusBadge status="empty" />
+      </>,
+    );
+    expect(screen.getByText("等待中")).toBeInTheDocument();
+    expect(screen.getByText("处理中")).toBeInTheDocument();
+    expect(screen.getByText("未生成")).toBeInTheDocument();
+  });
+
   test("test_stale_notice_with_reason_shows_actionable_message", () => {
     render(<StaleNotice reason="角色参考图已更新，请重新检查。" />);
     expect(

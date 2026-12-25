@@ -42,7 +42,18 @@ class ProjectService:
     def _public_record(self, record: dict[str, Any]) -> dict[str, Any]:
         result = dict(record)
         result.pop("storage_name", None)
-        result["storage_path"] = str(self.storage.project_path(record["id"]))
+        if (
+            isinstance(self.storage, FileService)
+            and type(self.storage).project_path is FileService.project_path
+            and "project_path" not in vars(self.storage)
+            and {"storage_root", "storage_name", "storage_layout"} <= record.keys()
+        ):
+            # 列表查询已取回存储字段，直接计算路径避免逐项目回查数据库（N+1）。
+            result["storage_path"] = str(
+                self.storage._project_target(record["id"], project_record=record)
+            )
+        else:
+            result["storage_path"] = str(self.storage.project_path(record["id"]))
         result["is_free_create"] = bool(record.get("is_free_create", 0))
         visual_bible_json = result.get("visual_bible_json")
         if isinstance(visual_bible_json, str) and visual_bible_json.strip():

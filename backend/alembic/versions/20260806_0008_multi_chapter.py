@@ -43,15 +43,23 @@ branch_labels: str | None = None
 depends_on: str | None = None
 
 
-def export_data_before_deletion() -> None:
-    """在删除数据前导出备份"""
+def export_data_before_deletion() -> bool:
+    """在删除数据前导出备份；返回是否存在实际待删数据。"""
     bind = op.get_bind()
     export_dir = Path("data_export") / (
         f"migration_{revision}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     )
 
-    tables_to_export = ["shot", "novel_analysis", "screenplay", "job"]
+    tables_to_export = [
+        "keyframe_version",
+        "video_version",
+        "shot",
+        "novel_analysis",
+        "screenplay",
+        "job",
+    ]
     existing_tables = set(sa.inspect(bind).get_table_names())
+    exported_any = False
 
     print(f"\n{'='*60}")
     print(f"数据导出到: {export_dir.absolute()}")
@@ -75,6 +83,7 @@ def export_data_before_deletion() -> None:
             with open(export_file, "w", encoding="utf-8") as f:
                 json.dump([dict(row) for row in rows], f, ensure_ascii=False, indent=2)
             print(f"  ✓ {table_name}: {len(rows)} 条记录已导出")
+            exported_any = True
         except Exception as e:
             print(f"  ✗ {table_name}: 导出失败 - {e}")
             failed_tables.append(f"{table_name}: {e}")
@@ -88,6 +97,7 @@ def export_data_before_deletion() -> None:
         print("  （无数据需要导出，未创建导出目录）")
 
     print(f"\n{'='*60}\n")
+    return exported_any
 
 
 def upgrade() -> None:
@@ -106,13 +116,14 @@ def upgrade() -> None:
         print("="*60)
 
         # 导出数据
-        export_data_before_deletion()
+        has_data_to_delete = export_data_before_deletion()
 
-        # 再次确认
-        print("\n如需取消，请立即终止此进程（Ctrl+C）")
-        print("如需跳过删除，请设置环境变量: SKIP_DATA_DELETION=1\n")
-        import time
-        time.sleep(3)
+        # 仅当确实有待删历史数据时等待 3 秒给人工中止窗口，空库初始化直接继续。
+        if has_data_to_delete:
+            print("\n如需取消，请立即终止此进程（Ctrl+C）")
+            print("如需跳过删除，请设置环境变量: SKIP_DATA_DELETION=1\n")
+            import time
+            time.sleep(3)
 
     existing_tables = set(sa.inspect(op.get_bind()).get_table_names())
 

@@ -135,7 +135,12 @@ def compress_reference_image(
                     (max(1, round(width * scale)), max(1, round(height * scale))),
                     Image.Resampling.LANCZOS,
                 )
-            rgb = image.convert("RGB")
+            if image.mode in {"RGBA", "LA"} or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = Image.alpha_composite(background, rgba).convert("RGB")
+            else:
+                rgb = image.convert("RGB")
     except (UnidentifiedImageError, OSError) as exc:
         raise ProviderError(f"参考图无法解码：{local_file}") from exc
     data = b""
@@ -153,7 +158,7 @@ def compress_reference_image(
             break
         rgb = rgb.resize((smaller_width, smaller_height), Image.Resampling.LANCZOS)
         buffer = io.BytesIO()
-        rgb.save(buffer, format="JPEG", quality=max(quality, 50))
+        rgb.save(buffer, format="JPEG", quality=50)
         data = buffer.getvalue()
     if len(data) > max_bytes:
         logger.warning(
@@ -199,26 +204,33 @@ _SENSITIVE_QUERY_ALIASES = {
 
 
 def _is_sensitive_query_name(name: str) -> bool:
-    # 与 provider_service._is_sensitive_name 保持一致：超长输入不能直接放行
-    # （否则可绕过 base_url 敏感参数拦截），按敏感后缀判断。
-    if len(name) > 200:
-        lowered = name.casefold()
-        return any(
-            lowered.endswith(suffix)
-            for suffix in (
-                "key",
-                "token",
-                "secret",
-                "password",
-                "passwd",
-                "auth",
-                "cookie",
-                "signature",
-                "credential",
-                "credentials",
+    # 线性分词扫描：超长输入也不能放行或仅看后缀，避免绕过敏感参数拦截。
+    raw = str(name or "")
+    if len(raw) > 200:
+        parts = {part for part in re.split(r"[^a-z0-9]+", raw.lower()) if part}
+        collapsed = "".join(parts)
+        return bool(
+            parts & _SENSITIVE_QUERY_PARTS
+            or any(alias in collapsed for alias in _SENSITIVE_QUERY_ALIASES)
+            or any(
+                raw.casefold().endswith(suffix)
+                for suffix in (
+                    "key",
+                    "token",
+                    "secret",
+                    "password",
+                    "passwd",
+                    "auth",
+                    "authorization",
+                    "cookie",
+                    "signature",
+                    "sig",
+                    "credential",
+                    "credentials",
+                )
             )
         )
-    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
     parts = {part for part in re.split(r"[^a-z0-9]+", normalized.lower()) if part}
     collapsed = re.sub(r"[^a-z0-9]", "", normalized.lower())
     return bool(parts & _SENSITIVE_QUERY_PARTS or collapsed in _SENSITIVE_QUERY_ALIASES)
@@ -237,11 +249,24 @@ def validate_api_key_env(kind: str, api_key_env: str) -> None:
 
 
 def _url_origin(url: str) -> tuple[str, str, int]:
-    parsed = urlsplit(url)
+    from urllib3.util import parse_url as _urllib3_parse_url
+
+    raw_url = str(url)
+    if "\\" in raw_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+        raise ProviderConfigurationError("Provider URL 包含非法字符")
+    parsed = urlsplit(raw_url)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ProviderConfigurationError("Provider URL 必须是有效的 HTTP(S) 地址")
     if parsed.username is not None or parsed.password is not None:
         raise ProviderConfigurationError("Provider URL 不能包含用户名或密码")
+    try:
+        urllib3_parsed = _urllib3_parse_url(raw_url)
+    except Exception as exc:  # noqa: BLE001
+        raise ProviderConfigurationError("Provider URL 格式无效") from exc
+    urllib3_host = (urllib3_parsed.host or "").strip("[]").lower().rstrip(".")
+    parsed_host = parsed.hostname.strip("[]").lower().rstrip(".")
+    if not urllib3_host or urllib3_host != parsed_host:
+        raise ProviderConfigurationError("Provider URL 主机名解析不一致")
     try:
         port = parsed.port
     except ValueError as exc:
@@ -370,6 +395,10 @@ def _follow_redirects(
     current_kwargs.pop("allow_redirects", None)
     headers = dict(current_kwargs.pop("headers", None) or {})
     for _ in range(_MAX_REDIRECTS):
+        try:
+            current_origin = _url_origin(current_url)
+        except ProviderConfigurationError as exc:
+            raise ProviderError(f"Provider 重定向目标无效：{exc}") from exc
         ensure_public_network_target(current_url)
         request_kwargs = dict(current_kwargs)
         if headers:
@@ -389,13 +418,19 @@ def _follow_redirects(
         if not location:
             raise ProviderError("Provider 重定向缺少 Location 头")
         next_url = urljoin(current_url, location)
-        if urlsplit(next_url).netloc.lower() != urlsplit(current_url).netloc.lower():
+        try:
+            next_origin = _url_origin(next_url)
+        except ProviderConfigurationError as exc:
+            raise ProviderError(f"Provider 重定向目标无效：{exc}") from exc
+        if next_origin != current_origin:
             headers = {
                 key: value
                 for key, value in headers.items()
                 if key.lower() not in ("authorization", "cookie")
             }
             current_kwargs.pop("auth", None)
+            # 跨源重定向强制恢复 TLS 证书校验，防止本地自签配置泄露到外部目标。
+            verify = True
         # 对齐 requests 的重定向语义：301/302/303 对非 GET/HEAD 改为 GET
         # 并丢弃请求体，307/308 保留方法与请求体。
         if response.status_code in (301, 302, 303) and current_method not in ("GET", "HEAD"):
@@ -458,6 +493,7 @@ def validate_custom_headers(options: Mapping[str, Any]) -> dict[str, str]:
     if not isinstance(raw_headers, Mapping):
         raise ProviderConfigurationError("Provider headers 必须是对象")
     headers = {str(key): str(value) for key, value in raw_headers.items()}
+    forbidden_transport_headers = {"host", "content-length", "transfer-encoding"}
     sensitive_parts = {
         "auth",
         "authorization",
@@ -472,7 +508,11 @@ def validate_custom_headers(options: Mapping[str, Any]) -> dict[str, str]:
         "sig",
         "signature",
     }
-    for name in headers:
+    for name, value in headers.items():
+        if any(ch in name or ch in value for ch in ("\r", "\n", "\x00")):
+            raise ProviderConfigurationError(f"Provider headers 包含非法换行或控制字符：{name}")
+        if name.strip().lower() in forbidden_transport_headers:
+            raise ProviderConfigurationError(f"Provider headers 不允许覆盖传输层字段：{name}")
         normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
         parts = {part for part in re.split(r"[^a-z0-9]+", normalized.lower()) if part}
         collapsed = re.sub(r"[^a-z0-9]", "", normalized.lower())
@@ -577,11 +617,17 @@ def normalize_provider_status(
     completed_values: list[str] | None = None,
     failed_values: list[str] | None = None,
 ) -> str:
-    status = str(raw_status or "").lower()
+    status = str(raw_status or "").strip().lower()
     completed = {
         item.lower() for item in (completed_values or ["completed", "succeeded", "success"])
     }
-    failed = {item.lower() for item in (failed_values or ["failed", "error", "cancelled"])}
+    failed = {
+        item.lower()
+        for item in (
+            failed_values
+            or ["failed", "error", "cancelled", "canceled", "timed_out", "timeout", "expired"]
+        )
+    }
     if status in completed:
         return "completed"
     if status in failed:
@@ -662,16 +708,21 @@ class HttpProviderBase:
                 response.raise_for_status()
                 # 中转渠道偶发 202 + error JSON（如“上游服务暂时不可用”），
                 # 按瞬时错误处理，允许重试而不是当成成功响应。
-                # 注意只认响应体里明确携带的 error/message 文本；没有错误体的
-                # 正常 202（异步接口的 Accepted 接受形态）必须放行，否则
-                # multipart/JSON 提交会被整单重发、产生重复付费任务。
-                if response.status_code == 202 and self._provider_error_text(response):
+                # 若响应体带有有效任务 ID 且没有显式 error 字段，视为正常 Accepted
+                # 放行（如携带普通 message="accepted"/"queued" 时不再误重试）。
+                if response.status_code == 202 and self._is_transient_202_error(response):
                     raise requests.HTTPError(response=response)
                 return response
             except requests.HTTPError as exc:
                 last_error = exc
-                last_http_failure = self._http_failure_message(exc.response)
                 status_code = exc.response.status_code if exc.response is not None else 0
+                try:
+                    last_http_failure = self._http_failure_message(exc.response)
+                finally:
+                    if exc.response is not None:
+                        exc.response.close()
+                if 400 <= status_code < 500 and status_code not in {408, 429}:
+                    break
                 if not safe_method and status_code not in transient_statuses:
                     break
                 if attempt >= attempts - 1:
@@ -686,6 +737,7 @@ class HttpProviderBase:
                 # 非安全方法不自动重试，交给 Job 层的 interrupted/失败恢复语义。
                 # 确实需要吸收中转线路 TLS 抖动的渠道显式配 retry_unsafe_methods=True。
                 last_error = exc
+                last_http_failure = ""
                 if not safe_method:
                     break
                 if attempt >= attempts - 1:
@@ -693,7 +745,35 @@ class HttpProviderBase:
                 time.sleep(min(2**attempt * 0.25, 2))
         if last_http_failure:
             raise ProviderError(last_http_failure) from last_error
-        raise ProviderError(f"Provider 请求失败：{last_error}") from last_error
+        raise ProviderError(
+            f"Provider 请求失败：{sanitize_error_message(last_error)}"
+        ) from last_error
+
+    @classmethod
+    def _is_transient_202_error(cls, response: requests.Response | None) -> bool:
+        """判定 HTTP 202 是否为中转瞬时拒绝；含任务 ID 且无显式 error 时正常放行。"""
+        if response is None:
+            return False
+        try:
+            payload = response.json()
+        except (requests.JSONDecodeError, requests.RequestException, ValueError):
+            return False
+        if not isinstance(payload, Mapping):
+            return False
+        if payload.get("error"):
+            return True
+        for path in (
+            "task_id",
+            "id",
+            "job_id",
+            "job.id",
+            "data.task_id",
+            "data.id",
+            "data.0.task_id",
+        ):
+            if extract_path(payload, path):
+                return False
+        return bool(cls._provider_error_text(response))
 
     @staticmethod
     def _provider_error_text(response: requests.Response | None) -> str:
@@ -702,7 +782,7 @@ class HttpProviderBase:
             return ""
         try:
             payload = response.json()
-        except requests.JSONDecodeError:
+        except (requests.JSONDecodeError, requests.RequestException, ValueError):
             return ""
         if not isinstance(payload, Mapping):
             return ""
@@ -758,6 +838,7 @@ class HttpProviderBase:
                 mime = header[5:].split(";", 1)[0].strip().lower()
                 if mime and not any(mime.startswith(prefix) for prefix in _ALLOWED_DATA_URL_MIMES):
                     raise ProviderError(f"Provider 返回的 data URL 媒体类型不受支持：{mime}")
+            encoded = re.sub(r"\s+", "", encoded)
             # 编码长度预检：解码前就拒绝超限数据，避免恶意/异常结果耗尽内存。
             if len(encoded) > _MAX_BASE64_ENCODED_CHARS:
                 raise ProviderError("Provider 返回的 Base64 文件超过大小上限")
@@ -788,15 +869,39 @@ class HttpProviderBase:
         else:
             download_url = self._url(result.result_url)
         validate_custom_headers(self.config.params)
-        headers = (
-            self._headers(self.config.params)
-            if is_same_origin(self.config.base_url, download_url)
-            else {}
+        same_origin = is_same_origin(self.config.base_url, download_url)
+        headers = self._headers(self.config.params) if same_origin else {}
+        import inspect
+
+        download_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "timeout": self.config.timeout_sec,
+        }
+        download_sig = inspect.signature(download_url_atomic)
+        accepts_varkw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in download_sig.parameters.values()
         )
+        if accepts_varkw or "verify_ssl" in download_sig.parameters:
+            # 仅与 base_url 同源时透传自签 verify_ssl=False；跨源外部下载强制校验 TLS。
+            download_kwargs["verify_ssl"] = (
+                bool(self.config.params.get("verify_ssl", True)) if same_origin else True
+            )
+
+        def _allow_same_origin_private(hop_url: str) -> bool:
+            return bool(
+                is_same_origin(self.config.base_url, hop_url)
+                and provider_allow_private_hosts()
+                and _private_host_allowed_by_allowlist(hop_url)
+            )
+
+        if accepts_varkw or "allow_private_predicate" in download_sig.parameters:
+            download_kwargs["allow_private_predicate"] = _allow_same_origin_private
+        elif "allow_private_host" in download_sig.parameters:
+            download_kwargs["allow_private_host"] = _allow_same_origin_private(download_url)
         return await asyncio.to_thread(
             download_url_atomic,
             download_url,
             target,
-            headers=headers,
-            timeout=self.config.timeout_sec,
+            **download_kwargs,
         )

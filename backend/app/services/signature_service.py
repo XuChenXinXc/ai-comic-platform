@@ -31,6 +31,7 @@ SHOT_SIGNATURE_FIELDS = (
     "duration_sec",
     "end_state",
     "next_hook",
+    "transition_from_prev",
     "frame_description",
     "image_prompt",
     "image_prompt_override",
@@ -39,6 +40,7 @@ SHOT_SIGNATURE_FIELDS = (
     "negative_prompt",
     "reference_bindings",
     "reference_bindings_json",
+    "director_plan",
 )
 
 
@@ -94,6 +96,10 @@ def asset_signature(
     style_prompt: str,
     prompt_override: str = "",
     visual_bible: Mapping[str, Any] | None = None,
+    *,
+    name: str = "",
+    consistency_keywords: Sequence[str] | None = None,
+    composition: str = "",
 ) -> str:
     values: dict[str, Any] = {
         "profile": profile,
@@ -107,6 +113,12 @@ def asset_signature(
     # 与分镜 override 语义一致：非空覆盖值纳入签名，空串（未编辑）不参与
     if str(prompt_override or "").strip():
         values["prompt_override"] = prompt_override
+    if str(name or "").strip():
+        values["name"] = str(name).strip()
+    if consistency_keywords:
+        values["consistency_keywords"] = list(consistency_keywords)
+    if str(composition or "").strip():
+        values["composition"] = str(composition).strip()
     return calculate_signature(values)
 
 
@@ -123,6 +135,11 @@ def shot_signature(
         and not (
             name in {"image_prompt_override", "video_prompt_override"}
             and not str(raw[name] or "").strip()
+        )
+        and not (name == "director_plan" and not raw[name])
+        and not (
+            name == "transition_from_prev"
+            and str(raw[name] or "").strip() in {"", "scene_change"}
         )
     }
     return calculate_signature(semantic_values)

@@ -78,11 +78,11 @@
 - `narration` 只在时间线叙述引起歧义、或与画面矛盾时才修正措辞，不改变剧情内容。
 - 只提出有明确依据的修正，不凭感觉添加无关细节。
 - 若断层严重（如角色物理上不可能完成的跳跃），且修改已有字段无法弥补，
-  才建议插入过渡镜；过渡镜时长不少于 5 秒，内容简洁只承载衔接动作。
+  才建议插入过渡镜；过渡镜时长在 5-15 秒范围内（建议 5 秒左右），内容简洁只承载衔接动作。
 - `is_continuous` 只有在完全无需修正时才为 true。
 - `issues` 列出具体问题，每条一句，无问题时为空数组。
-- `fixes` 中每条只改一个字段，`current_value` 原样引用，`suggested_value` 给出替换内容。
-- 每一条 `issues` 都必须有至少一条可执行 `fixes` 与之对应；只有确实无法通过字段
-  修正时才改为提供 `transition`，不得只报问题却不给修正方案。
+- `fixes` 中每条只改一个字段（`field` 仅允许 `end_state`、`start_state`、`next_hook`、`action`、`narration`、`transition_from_prev`，禁止填 `dialogue`），`current_value` 原样引用，`suggested_value` 给出替换内容；涉及对白语境问题先列 `issues`，仅当可通过 `narration` 补充通话/画外说明化解时才写 `field="narration"`。
+- 每一条 `issues` 都必须有至少一条可执行 `fixes` 与之对应；只有确实无法通过上述字段
+  修正时才改为提供 `transition`（若仍无法通过允许字段修正，则可只列 `issues` 提示人工调整），不得在 `fixes.field` 中填写不支持的字段。
 - 修正 `continuous` 镜头时，下一镜 `start_state` 的第一句必须逐字包含上一镜完整
   `end_state`，不得只写同义概括。

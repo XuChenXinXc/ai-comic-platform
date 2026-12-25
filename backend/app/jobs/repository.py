@@ -313,16 +313,25 @@ class JobRepository:
         message: str | None = None,
         error: str | None = None,
     ) -> dict[str, Any]:
-        values: dict[str, Any] = {"status": status}
+        values: dict[str, Any] = {"status": status, "updated_at": utc_now()}
         if message is not None:
             values["message"] = message
         if error is not None:
-            values["error"] = error
+            values["error"] = sanitize_error_message(error)
         if status == "running":
             values["started_at"] = utc_now()
             values["finished_at"] = None
         elif status in TERMINAL_STATUSES:
             values["finished_at"] = utc_now()
+        if status in NON_TERMINAL_STATUSES:
+            # 防并发取消被覆盖：仅当任务仍处于非终态时才允许写回中间态。
+            with self.engine.begin() as connection:
+                connection.execute(
+                    update(job)
+                    .where(job.c.id == job_id, job.c.status.in_(NON_TERMINAL_STATUSES))
+                    .values(**values)
+                )
+            return self.require(job_id)
         return self.update(job_id, **values)
 
     def claim(
@@ -570,7 +579,7 @@ class JobRepository:
         now = utc_now()
         values = {
             "status": "interrupted",
-            "error": message,
+            "error": sanitize_error_message(message),
             "message": "任务因服务重启中断",
             "started_at": None,
             "finished_at": now,
@@ -650,7 +659,7 @@ class JobRepository:
             # 阶段，result_json 里保存着 Provider 已产出（且可能已付费）的结果。
             # 无条件清空会让 _has_saved_result 变为假，重试时被迫重新提交
             # Provider（重复计费）并丢弃已付费结果。
-            values["result_json"] = ""
+            values["result_json"] = "{}"
         retry_stmt = (
             update(job)
             .where(job.c.id == job_id, job.c.status.in_(("failed", "interrupted")))

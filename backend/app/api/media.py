@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile, status
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 
 from app.api.schemas import AssetBatchRequest, GenerateRequest, MediaBatchRequest
 from app.dependencies import get_media_service
@@ -242,7 +243,13 @@ def download_video(
     service: MediaService = Depends(get_media_service),
 ) -> FileResponse:
     path = service.resolve_video_download(video_id)
-    return FileResponse(path, media_type="video/mp4", filename=path.name)
+    media_type_map = {
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+    }
+    media_type = media_type_map.get(path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=media_type, filename=path.name)
 
 
 @router.get("/projects/{project_id}/videos/export", response_class=FileResponse)
@@ -251,4 +258,9 @@ def export_current_videos(
     service: MediaService = Depends(get_media_service),
 ) -> FileResponse:
     path = service.export_current_videos(project_id)
-    return FileResponse(path, media_type="application/zip", filename=path.name)
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=path.name,
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )

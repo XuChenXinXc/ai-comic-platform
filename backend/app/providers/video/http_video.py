@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import requests
 
 from app.schemas import ProviderConfig, ProviderPollResult, ProviderSubmission
+from app.services.utils import sanitize_error_message
 
 from ..base import (
     HttpProviderBase,
@@ -22,6 +23,7 @@ from ..base import (
     extract_path,
     get_imgbb_api_key,
     normalize_provider_status,
+    post_with_redirect_guard,
     reference_jpeg_part,
 )
 
@@ -63,6 +65,7 @@ _VIDEO_PROTOCOL_CONTROL_FIELDS = [
     "poll_method",
     "poll_payload",
     "poll_task_id_field",
+    "download_path",
     "task_id_path",
     "task_id_candidate_paths",
     "submit_status_path",
@@ -81,7 +84,13 @@ _VIDEO_PROTOCOL_CONTROL_FIELDS = [
     "input_image_list",
     "input_image_mode",
     "input_image_data_url",
+    "reference_anchor_style",
     "max_reference_files",
+    "audio_input_field",
+    "audio_upload_path",
+    "audio_upload_file_field",
+    "audio_upload_result_path",
+    "max_audio_files",
     "min_duration_sec",
     "max_duration_sec",
     "duration_integer_only",
@@ -91,6 +100,7 @@ _VIDEO_PROTOCOL_CONTROL_FIELDS = [
     "billing_duration_value",
     "completed_values",
     "failed_values",
+    "mode",
     "default_params",
     "payload",
     "headers",
@@ -158,6 +168,38 @@ class HttpVideoProvider(HttpProviderBase):
                 ["failed", "error", "cancelled", "timed_out"],
             )
             options.setdefault("ignored_payload_fields", _VIDEO_PROTOCOL_CONTROL_FIELDS)
+        elif self._uses_tianyue_video_protocol(options):
+            # 天悦官方视频接口：POST /v1/videos、GET /v1/videos/{task_id}。
+            # 显式 protocol=tianyue 优先于按模型名兜底匹配，避免误走 apimart 分支。
+            options["submit_path"] = "videos"
+            options.setdefault("poll_path", "videos/{task_id}")
+            options.setdefault("mode", "async")
+            options.setdefault("task_id_path", "task_id")
+            options.setdefault("submit_status_path", "status")
+            options.setdefault("status_path", "status")
+            options.setdefault("result_url_path", "url")
+            options.setdefault("error_path", "error.message")
+            options.setdefault("input_image_field", "images")
+            options.setdefault("input_image_list", True)
+            options.setdefault("input_image_mode", "public_url")
+            options.setdefault("max_reference_files", 9)
+            options.setdefault("min_duration_sec", 15)
+            options.setdefault("max_duration_sec", 15)
+            options.setdefault("duration_integer_only", True)
+            options.setdefault("duration_round_up", True)
+            options.setdefault("force_duration_sec", 15)
+            options.setdefault("duration_field", "video_duration")
+            options.setdefault("billing_duration_field", "duration")
+            options.setdefault("billing_duration_value", 1)
+            options.setdefault(
+                "ignored_payload_fields",
+                [*_VIDEO_PROTOCOL_CONTROL_FIELDS, "mode"],
+            )
+            options["default_params"] = {
+                "duration": 1,
+                "aspect_ratio": "16:9",
+                **dict(options.get("default_params", {})),
+            }
         elif model in {
             "grok-imagine-1.5-video-apimart",
             "grok-imagine-1.5-video-ext",
@@ -230,42 +272,6 @@ class HttpVideoProvider(HttpProviderBase):
                 "size": "16:9",
                 "resolution": "720p",
                 "generate_audio": True,
-                **dict(options.get("default_params", {})),
-            }
-        elif self._uses_tianyue_video_protocol(options):
-            # 天悦官方视频接口：POST /v1/videos、GET /v1/videos/{task_id}。
-            # 按次计费模型固定 duration=1，实际生成时长写到 video_duration；
-            # 参考图最多 9 张，使用 images 数组；火山上游只认公网 URL，
-            # 本地图先上传 ImgBB 换成 HTTPS URL。
-            options["submit_path"] = "videos"
-            options.setdefault("poll_path", "videos/{task_id}")
-            options.setdefault("mode", "async")
-            options.setdefault("task_id_path", "task_id")
-            options.setdefault("submit_status_path", "status")
-            options.setdefault("status_path", "status")
-            options.setdefault("result_url_path", "url")
-            options.setdefault("error_path", "error.message")
-            options.setdefault("input_image_field", "images")
-            options.setdefault("input_image_list", True)
-            options.setdefault("input_image_mode", "public_url")
-            options.setdefault("max_reference_files", 9)
-            options.setdefault("min_duration_sec", 15)
-            options.setdefault("max_duration_sec", 15)
-            options.setdefault("duration_integer_only", True)
-            options.setdefault("duration_round_up", True)
-            options.setdefault("force_duration_sec", 15)
-            options.setdefault("duration_field", "video_duration")
-            options.setdefault("billing_duration_field", "duration")
-            options.setdefault("billing_duration_value", 1)
-            # 与其他视频协议共用中央清单；额外忽略 "mode"——它既是天悦的页面级
-            # 参数又驱动本 Provider 的 sync/async 判定，绝不能透传给上游。
-            options.setdefault(
-                "ignored_payload_fields",
-                [*_VIDEO_PROTOCOL_CONTROL_FIELDS, "mode"],
-            )
-            options["default_params"] = {
-                "duration": 1,
-                "aspect_ratio": "16:9",
                 **dict(options.get("default_params", {})),
             }
         return options
@@ -361,15 +367,31 @@ class HttpVideoProvider(HttpProviderBase):
         if options.get("duration_integer_only") or float(effective_duration).is_integer():
             effective_duration = int(effective_duration)
         payload = dict(options.get("payload", {}))
-        payload.update(options.get("default_params", {}))
+        default_params = dict(options.get("default_params", {}))
+        payload.update(default_params)
         filtered_params = dict(params)
-        for field in options.get("ignored_payload_fields", []):
+        for field in options.get("ignored_payload_fields", _VIDEO_PROTOCOL_CONTROL_FIELDS):
             filtered_params.pop(str(field), None)
+        # 协议画幅键适配：Grok / Seedance 使用 size 表达比例，天悦使用 aspect_ratio；
+        # 仅当调用方传入 aspect_ratio 且未显式覆写 size 时，映射到该协议真实画幅字段。
+        if (
+            "aspect_ratio" in filtered_params
+            and "size" in default_params
+            and "aspect_ratio" not in default_params
+            and "size" not in filtered_params
+        ):
+            filtered_params["size"] = filtered_params.pop("aspect_ratio")
         payload.update(filtered_params)
         billing_field = options.get("billing_duration_field")
         if billing_field is not None:
             payload[str(billing_field)] = options.get("billing_duration_value")
-        payload[str(options.get("prompt_field", "prompt"))] = prompt
+        effective_prompt = prompt
+        anchor_style = str(options.get("reference_anchor_style") or "").strip().lower()
+        if anchor_style == "chinese":
+            effective_prompt = re.sub(r"@Image(\d+)", r"图片\1", prompt)
+        elif anchor_style == "english":
+            effective_prompt = re.sub(r"@Image(\d+)", r"image \1", prompt)
+        payload[str(options.get("prompt_field", "prompt"))] = effective_prompt
         input_image_values = input_image.get("values")
         if not isinstance(input_image_values, list) or not input_image_values:
             input_image_values = [input_image.get("value")]
@@ -446,6 +468,25 @@ class HttpVideoProvider(HttpProviderBase):
             options=options,
             path_key="submit_status_path",
         )
+        if status == "failed":
+            error_raw = self._stringify_error(
+                self._extract_value(
+                    response,
+                    options,
+                    str(options.get("error_path", "error")),
+                    "error_candidate_paths",
+                )
+            )
+            message_raw = str(
+                extract_path(
+                    response,
+                    str(options.get("message_path", "message")),
+                    "",
+                )
+                or ""
+            )
+            detail = sanitize_error_message(error_raw or message_raw or "视频生成提交被上游拒绝")
+            raise ProviderError(f"视频 Provider 提交失败：{detail}")
         result = self._result_values(response, options)
         if mode == "async" and not task_id:
             raise ProviderError("异步视频接口响应缺少 task_id")
@@ -471,10 +512,10 @@ class HttpVideoProvider(HttpProviderBase):
     async def poll(self, task_id: str) -> ProviderPollResult:
         options = self._options()
         poll_template = str(options.get("poll_path", "tasks/{task_id}"))
-        # B-L5：任务 ID 来自服务端字符串，拼进 URL 前统一做字符白名单过滤，
-        # 杜绝 "../"、查询串等被带进同源请求路径；JSON 协议路径与 multipart
-        # 路径同样处理，不再只覆盖 multipart 协议。
-        path = poll_template.format(task_id=self._safe_task_segment(task_id))
+        safe_task_id = self._safe_task_segment(task_id)
+        path = poll_template.replace("{task_id}", safe_task_id)
+        if "{" in path or "}" in path:
+            raise ProviderError(f"poll_path 模板包含不支持的占位符：{poll_template}")
         method = str(options.get("poll_method", "GET"))
         kwargs: dict[str, Any] = {"headers": self._headers(options)}
         if method.upper() != "GET":
@@ -524,7 +565,11 @@ class HttpVideoProvider(HttpProviderBase):
             raise ProviderError("input_image_mode=upload 时必须配置 upload_path")
 
         def upload() -> dict[str, Any]:
-            headers = self._headers(options)
+            headers = {
+                key: value
+                for key, value in self._headers(options).items()
+                if key.lower() != "content-type"
+            }
             field = str(options.get("upload_file_field", "file"))
             response = self._request(
                 str(options.get("upload_method", "POST")),
@@ -565,9 +610,22 @@ class HttpVideoProvider(HttpProviderBase):
             raise ProviderError(f"配音音频文件不存在或为空：{local_file}")
 
         def upload() -> dict[str, Any]:
-            headers = self._headers(options)
+            headers = {
+                key: value
+                for key, value in self._headers(options).items()
+                if key.lower() != "content-type"
+            }
             field = str(options.get("audio_upload_file_field", "file"))
             filename = Path(re.sub(r"[^A-Za-z0-9_.-]", "_", local_file.name))
+            mime_map = {
+                ".wav": "audio/wav",
+                ".ogg": "audio/ogg",
+                ".flac": "audio/flac",
+                ".m4a": "audio/mp4",
+                ".aac": "audio/aac",
+                ".mp3": "audio/mpeg",
+            }
+            audio_mime = mime_map.get(local_file.suffix.lower(), "audio/mpeg")
             with local_file.open("rb") as file_handle:
                 content = file_handle.read()
             response = self._request(
@@ -575,7 +633,7 @@ class HttpVideoProvider(HttpProviderBase):
                 self._url(upload_path),
                 options=options,
                 headers=headers,
-                files={field: (filename.name, content, "audio/mpeg")},
+                files={field: (filename.name, content, audio_mime)},
                 data=dict(options.get("upload_data", {})),
             )
             try:
@@ -605,20 +663,32 @@ class HttpVideoProvider(HttpProviderBase):
             content = compress_reference_image(local_file)
             encoded = base64.b64encode(content).decode("ascii")
             try:
-                response = requests.post(
+                response = post_with_redirect_guard(
                     "https://api.imgbb.com/1/upload",
                     params={"key": imgbb_api_key, "expiration": 600},
                     files={"image": (None, encoded)},
                     timeout=60,
                 )
-                response.raise_for_status()
+                try:
+                    response.raise_for_status()
+                    try:
+                        payload = response.json()
+                    except requests.JSONDecodeError as exc:
+                        raise ProviderError("ImgBB 返回的不是 JSON") from exc
+                finally:
+                    close_fn = getattr(response, "close", None)
+                    if callable(close_fn):
+                        close_fn()
             except requests.HTTPError as exc:
-                clean_msg = re.sub(r"[?&]key=[^&\s'\"]+", "?key=[REDACTED]", str(exc))
+                clean_msg = sanitize_error_message(
+                    re.sub(r"[?&]key=[^&\s'\"]+", "?key=[REDACTED]", str(exc))
+                )
                 raise ProviderError(f"ImgBB 上传 HTTP 错误：{clean_msg}") from None
-            try:
-                payload = response.json()
-            except requests.JSONDecodeError as exc:
-                raise ProviderError("ImgBB 返回的不是 JSON") from exc
+            except requests.RequestException as exc:
+                clean_msg = sanitize_error_message(
+                    re.sub(r"[?&]key=[^&\s'\"]+", "?key=[REDACTED]", str(exc))
+                )
+                raise ProviderError(f"ImgBB 上传网络失败：{clean_msg}") from None
             url = extract_path(payload, "data.url")
             if not payload.get("success") or not url:
                 detail = str(
@@ -651,22 +721,20 @@ class HttpVideoProvider(HttpProviderBase):
         )
 
     def _result_values(self, response: dict[str, Any], options: dict[str, Any]) -> dict[str, str]:
+        raw_url = self._extract_value(
+            response,
+            options,
+            str(options.get("result_url_path", "result.url")),
+            "result_url_candidate_paths",
+        )
+        raw_base64 = extract_path(
+            response,
+            str(options.get("result_base64_path", "result.base64")),
+            "",
+        )
         return {
-            "result_url": str(
-                self._extract_value(
-                    response,
-                    options,
-                    str(options.get("result_url_path", "result.url")),
-                    "result_url_candidate_paths",
-                )
-            ),
-            "content_base64": str(
-                extract_path(
-                    response,
-                    str(options.get("result_base64_path", "result.base64")),
-                    "",
-                )
-            ),
+            "result_url": "" if raw_url is None else str(raw_url),
+            "content_base64": "" if raw_base64 is None else str(raw_base64),
         }
 
     @staticmethod
@@ -718,11 +786,12 @@ class HttpVideoProvider(HttpProviderBase):
     def _content_download_url(self, options: dict[str, Any], task_id: str) -> str:
         segment = self._safe_task_segment(task_id)
         template = str(options.get("download_path", "")).strip("/")
-        path = (
-            template.format(task_id=segment)
-            if template
-            else f"{str(options.get('submit_path', 'videos')).strip('/')}/{segment}/content"
-        )
+        if template:
+            path = template.replace("{task_id}", segment)
+            if "{" in path or "}" in path:
+                raise ProviderError(f"download_path 模板包含不支持的占位符：{template}")
+        else:
+            path = f"{str(options.get('submit_path', 'videos')).strip('/')}/{segment}/content"
         # 生成绝对地址持久化进 result_data：重试/恢复时不受 Provider base_url 变更影响；
         # 同源下载路径由 _download_poll_result 自动附带 Bearer 鉴权。
         return self._url(path)

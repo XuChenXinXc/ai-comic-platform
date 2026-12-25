@@ -49,6 +49,7 @@ function LastFrameVideo({ shot }: { shot: Shot }) {
       className="aspect-video w-full rounded-xl bg-black object-contain"
       onLoadedMetadata={(event) => {
         const element = event.currentTarget;
+        if (!Number.isFinite(element.duration) || element.duration <= 0) return;
         try {
           autoSeekRef.current = true;
           element.currentTime = Math.max(0, element.duration - 0.1);
@@ -147,15 +148,18 @@ function PlaybackPreview({ shots }: { shots: Shot[] }) {
   const togglePlay = () => {
     const element = videoRef.current;
     if (!element) return;
-    if (element.paused) void element.play();
-    else element.pause();
+    if (element.paused) {
+      void Promise.resolve(element.play()).catch(() => undefined);
+    } else {
+      element.pause();
+    }
   };
 
   useEffect(() => {
     const element = videoRef.current;
     if (!element) return;
     element.muted = muted;
-  }, [muted]);
+  }, [muted, current.id]);
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(240px,1fr)]">
@@ -165,14 +169,19 @@ function PlaybackPreview({ shots }: { shots: Shot[] }) {
           ref={videoRef}
           src={mediaUrl(current.current_video)}
           autoPlay
-          muted
+          muted={muted}
           controls
           playsInline
           className="aspect-video w-full rounded-xl bg-black object-contain shadow"
           onEnded={advance}
         />
         <div className="mt-3 flex items-center justify-between gap-2">
-          <Button size="sm" variant="secondary" onClick={() => goTo(index - 1)} disabled={index === 0}>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => goTo(safeIndex - 1)}
+            disabled={safeIndex === 0}
+          >
             <ChevronLeft className="h-4 w-4" />
             上一镜
           </Button>
@@ -184,7 +193,12 @@ function PlaybackPreview({ shots }: { shots: Shot[] }) {
             {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             {muted ? "取消静音" : "静音"}
           </Button>
-          <Button size="sm" variant="secondary" onClick={() => goTo(index + 1)} disabled={!hasNext}>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => goTo(safeIndex + 1)}
+            disabled={!hasNext}
+          >
             下一镜
             <ChevronRight className="h-4 w-4" />
           </Button>

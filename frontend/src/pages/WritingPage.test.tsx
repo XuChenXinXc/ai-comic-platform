@@ -404,6 +404,59 @@ describe("文字工作台服务端版本冲突", () => {
     });
   });
 
+  test("test_style_prompt_dirty_clears_only_when_value_matches_saved_snapshot", async () => {
+    vi.mocked(api.screenplay.get).mockResolvedValue(
+      screenplayRecord(1, "唯一剧本"),
+    );
+    const firstSave = deferred<never>();
+    const updateProject = vi
+      .spyOn(api.projects, "update")
+      .mockImplementationOnce(async () => firstSave.promise)
+      .mockResolvedValue({
+        ...projectContext.activeProject,
+        style_prompt: "请求期间追加",
+      } as never);
+    vi.spyOn(api.screenplay, "update").mockResolvedValue(
+      screenplayRecord(2, "唯一剧本"),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+    renderWritingPage(queryClient);
+
+    const stylePrompt = await screen.findByLabelText("统一画风 STYLE_ANCHOR");
+    await userEvent.clear(stylePrompt);
+    await userEvent.type(stylePrompt, "第一版画风");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => expect(updateProject).toHaveBeenCalledTimes(1));
+
+    // 请求尚未完成时继续修改画风，返回后不应误清空新输入的脏状态。
+    await userEvent.clear(stylePrompt);
+    await userEvent.type(stylePrompt, "请求期间追加");
+    firstSave.resolve({
+      ...projectContext.activeProject,
+      style_prompt: "第一版画风",
+    } as never);
+
+    await waitFor(() => expect(api.screenplay.update).toHaveBeenCalledTimes(1));
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(updateProject).toHaveBeenCalledTimes(2));
+    expect(updateProject).toHaveBeenLastCalledWith("chapter-1", {
+      style_prompt: "请求期间追加",
+    });
+
+    // 保存完成且未再修改画风，后续保存剧本不再重复提交画风更新。
+    const titleInput = screen.getByLabelText("剧本标题");
+    await userEvent.type(titleInput, "改动");
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(api.screenplay.update).toHaveBeenCalledTimes(3));
+    expect(updateProject).toHaveBeenCalledTimes(2);
+  });
+
   test("test_screenplay_dialogue_with_line_field_displays_dialogue_text", async () => {
     vi.mocked(api.screenplay.get).mockResolvedValue({
       ...screenplayRecord(1, "对白兼容剧本"),

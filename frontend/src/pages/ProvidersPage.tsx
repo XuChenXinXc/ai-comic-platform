@@ -10,6 +10,8 @@ import {
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, queryKeys } from "../api/client";
+import { AnimatedDialog } from "../components/libraries/animate-ui/animated-dialog";
+import { SlidingNumber } from "../components/libraries/motion-primitives/sliding-number";
 import {
   EmptyState,
   ErrorState,
@@ -52,6 +54,7 @@ const adapterOptions: Record<ProviderKind, Array<{ value: string; label: string 
       { value: "mock", label: "Mock（本地验收）" },
       { value: "openai_tts", label: "OpenAI TTS" },
       { value: "http_tts", label: "通用 HTTP TTS" },
+      { value: "edge_tts", label: "Edge TTS" },
     ],
   };
 
@@ -83,8 +86,12 @@ export function ProvidersPage() {
   const [kindFilter, setKindFilter] = useState<ProviderKind | "all">("all");
   const [editing, setEditing] = useState<ApiProvider | "new" | null>(null);
   const [form, setForm] = useState<ProviderInput>(blankProvider("text"));
+  const [timeoutText, setTimeoutText] = useState("120");
+  const [retriesText, setRetriesText] = useState("2");
   const [paramsText, setParamsText] = useState("{}");
   const [paramsError, setParamsError] = useState("");
+  const [testingIds, setTestingIds] = useState<Set<string>>(new Set());
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
   const query = useQuery({
     queryKey: queryKeys.providers,
     queryFn: () => api.providers.list(),
@@ -96,6 +103,15 @@ export function ProvidersPage() {
       ),
     [kindFilter, query.data],
   );
+  const providerHealth = useMemo(() => {
+    const all = query.data || [];
+    return {
+      total: all.length,
+      enabled: all.filter((item) => item.enabled).length,
+      keyed: all.filter((item) => item.api_key_configured).length,
+      testedOk: all.filter((item) => item.last_test_ok === true).length,
+    };
+  }, [query.data]);
 
   const closeModal = () => {
     setEditing(null);
@@ -119,23 +135,28 @@ export function ProvidersPage() {
   };
 
   const saveMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (vars: {
+      mode: "new" | "edit";
+      id?: string;
+      body: ProviderInput;
+      paramsError: string;
+    }) => {
       // 表单层前置 422 校验（不改后端契约）：拦截明显非法的数值/空名称，
       // 避免把后端 422 留到运行时才暴露。
       const frontError = validateProviderForm({
-        name: form.name,
-        timeout_sec: form.timeout_sec,
-        max_retries: form.max_retries,
-        paramsError,
+        name: vars.body.name,
+        timeout_sec: vars.body.timeout_sec,
+        max_retries: vars.body.max_retries,
+        paramsError: vars.paramsError,
       });
       if (frontError) throw new Error(frontError);
-      return editing === "new"
-        ? api.providers.create(form)
-        : api.providers.update((editing as ApiProvider).id, form);
+      return vars.mode === "new"
+        ? api.providers.create(vars.body)
+        : api.providers.update(vars.id!, vars.body);
     },
-    onSuccess: async () => {
+    onSuccess: async (_, vars) => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.providers });
-      toast.success(editing === "new" ? "接口已添加" : "接口配置已保存");
+      toast.success(vars.mode === "new" ? "接口已添加" : "接口配置已保存");
       closeModal();
     },
     onError: (error) => toast.error(formatError(error)),
@@ -143,26 +164,49 @@ export function ProvidersPage() {
 
   const testMutation = useMutation({
     mutationFn: (id: string) => api.providers.test(id),
+    onMutate: (id) => {
+      setTestingIds((current) => new Set(current).add(id));
+    },
     onSuccess: async (result) => {
       toast[result.ok ? "success" : "error"](result.message);
       await queryClient.invalidateQueries({ queryKey: queryKeys.providers });
     },
     onError: (error) => toast.error(formatError(error)),
+    onSettled: (_, __, id) => {
+      setTestingIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    },
   });
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.providers.remove(id),
+    onMutate: (id) => {
+      setDeletingIds((current) => new Set(current).add(id));
+    },
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.providers });
       toast.success("接口已删除");
     },
     onError: (error) => toast.error(formatError(error)),
+    onSettled: (_, __, id) => {
+      setDeletingIds((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    },
   });
 
   const openNew = (kind: ProviderKind = "text") => {
     const value = blankProvider(kind);
     setForm(value);
+    setTimeoutText(String(value.timeout_sec));
+    setRetriesText(String(value.max_retries));
     setParamsText("{}");
+    setParamsError("");
     setEditing("new");
   };
 
@@ -185,7 +229,10 @@ export function ProvidersPage() {
       enabled: provider.enabled,
       is_default: provider.is_default,
     });
+    setTimeoutText(String(provider.timeout_sec));
+    setRetriesText(String(provider.max_retries));
     setParamsText(prettyJson(params));
+    setParamsError("");
     setEditing(provider);
   };
 
@@ -196,12 +243,54 @@ export function ProvidersPage() {
         title="接口配置"
         description="文字、图片与视频 Provider 独立配置。API Key 直接加密保存在本机，不需要手动维护环境变量。"
         actions={
-          <Button variant="primary" onClick={() => openNew()}>
-            <Plus className="h-4 w-4" />
-            添加接口
-          </Button>
+          <>
+            {/* ⑤ animate-ui Radix 无障碍弹窗：承载安全加密与 Mock 验收指南 */}
+            <AnimatedDialog
+              triggerLabel="安全与验收说明"
+              title="本地接口密钥与内网保护"
+              description="所有直接填写的 API Key 均通过本机 Windows DPAPI 加密入库，页面和接口均不回显明文。"
+            >
+              <ul className="space-y-2 text-xs leading-6 text-muted">
+                <li>• 本地无密钥验收：保留各类型 Mock 默认项即可跑通完整生产链路。</li>
+                <li>• 内网服务防护：默认拒绝指向 127.0.0.1 或局域网地址；确需连接 Ollama / ComfyUI 请前往「平台设置」开启总开关并维护 Host 白名单。</li>
+                <li>• 连接测试仅发送 GET / HEAD 请求，且不关闭 TLS 证书校验。</li>
+              </ul>
+            </AnimatedDialog>
+            <Button variant="primary" onClick={() => openNew()}>
+              <Plus className="h-4 w-4" />
+              添加接口
+            </Button>
+          </>
         }
       />
+
+      {/* ai-workbench 接口健康概览：与下方类型 Tabs 职责分离，不重复筛选维度 */}
+      <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+          <p className="text-xs font-medium text-muted">接口总数</p>
+          <div className="mt-1 font-mono text-2xl font-semibold text-ink">
+            <SlidingNumber value={providerHealth.total} />
+          </div>
+        </div>
+        <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+          <p className="text-xs font-medium text-muted">已启用接口</p>
+          <div className="mt-1 font-mono text-2xl font-semibold text-vermilion">
+            <SlidingNumber value={providerHealth.enabled} />
+          </div>
+        </div>
+        <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+          <p className="text-xs font-medium text-muted">已配密钥</p>
+          <div className="mt-1 font-mono text-2xl font-semibold text-ink">
+            <SlidingNumber value={providerHealth.keyed} />
+          </div>
+        </div>
+        <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+          <p className="text-xs font-medium text-muted">连接测试通过</p>
+          <div className="mt-1 font-mono text-2xl font-semibold text-emerald-600 dark:text-emerald-400">
+            <SlidingNumber value={providerHealth.testedOk} />
+          </div>
+        </div>
+      </div>
 
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <Tabs
@@ -291,10 +380,7 @@ export function ProvidersPage() {
                   size="icon"
                   variant="ghost"
                   className="text-[#c93c30] dark:text-red-400"
-                  busy={
-                    deleteMutation.isPending &&
-                    deleteMutation.variables === provider.id
-                  }
+                  busy={deletingIds.has(provider.id)}
                   aria-label={`删除 ${provider.name}`}
                   onClick={() => {
                     if (
@@ -319,7 +405,9 @@ export function ProvidersPage() {
                     ? "文字"
                     : provider.kind === "image"
                       ? "图片"
-                      : "视频"}
+                      : provider.kind === "tts"
+                        ? "语音合成"
+                        : "视频"}
                 </dd>
               </div>
               <div>
@@ -357,10 +445,7 @@ export function ProvidersPage() {
               </div>
               <Button
                 size="sm"
-                busy={
-                  testMutation.isPending &&
-                  testMutation.variables === provider.id
-                }
+                busy={testingIds.has(provider.id)}
                 onClick={() => testMutation.mutate(provider.id)}
               >
                 <PlugZap className="h-4 w-4" />
@@ -373,17 +458,36 @@ export function ProvidersPage() {
 
       <Modal
         open={Boolean(editing)}
-        onClose={closeModal}
+        closable={!saveMutation.isPending}
+        onClose={() => {
+          if (!saveMutation.isPending) closeModal();
+        }}
         title={editing === "new" ? "添加接口" : "编辑接口"}
         description="适配器决定协议差异；默认参数会与单次生成参数合并。"
         footer={
           <>
-            <Button onClick={closeModal}>取消</Button>
+            <Button disabled={saveMutation.isPending} onClick={closeModal}>
+              取消
+            </Button>
             <Button
               variant="primary"
               busy={saveMutation.isPending}
               disabled={!form.name.trim() || Boolean(paramsError)}
-              onClick={() => saveMutation.mutate()}
+              onClick={() => {
+                if (!editing) return;
+                saveMutation.mutate({
+                  mode: editing === "new" ? "new" : "edit",
+                  id: editing === "new" ? undefined : editing.id,
+                  body: {
+                    ...form,
+                    timeout_sec:
+                      timeoutText.trim() === "" ? Number.NaN : Number(timeoutText),
+                    max_retries:
+                      retriesText.trim() === "" ? Number.NaN : Number(retriesText),
+                  },
+                  paramsError,
+                });
+              }}
             >
               保存接口
             </Button>
@@ -493,13 +597,13 @@ export function ProvidersPage() {
               id="provider-timeout"
               type="number"
               min={1}
-              value={form.timeout_sec}
-              onChange={(event) =>
-                setForm((current) => ({
-                  ...current,
-                  timeout_sec: Number(event.target.value),
-                }))
-              }
+              value={timeoutText}
+              onChange={(event) => {
+                const raw = event.target.value;
+                setTimeoutText(raw);
+                const parsed = raw.trim() === "" ? Number.NaN : Number(raw);
+                setForm((current) => ({ ...current, timeout_sec: parsed }));
+              }}
             />
           </div>
           <div>
@@ -508,13 +612,13 @@ export function ProvidersPage() {
               id="provider-retries"
               type="number"
               min={0}
-              value={form.max_retries}
-              onChange={(event) =>
-                setForm((current) => ({
-                  ...current,
-                  max_retries: Number(event.target.value),
-                }))
-              }
+              value={retriesText}
+              onChange={(event) => {
+                const raw = event.target.value;
+                setRetriesText(raw);
+                const parsed = raw.trim() === "" ? Number.NaN : Number(raw);
+                setForm((current) => ({ ...current, max_retries: parsed }));
+              }}
             />
           </div>
           {form.kind === "text" ? (
@@ -544,11 +648,19 @@ export function ProvidersPage() {
               onChange={(event) => {
                 setParamsText(event.target.value);
                 try {
-                  const parsed = JSON.parse(event.target.value) as Record<
-                    string,
-                    unknown
-                  >;
-                  setForm((current) => ({ ...current, params: parsed }));
+                  const parsed: unknown = JSON.parse(event.target.value);
+                  if (
+                    !parsed ||
+                    typeof parsed !== "object" ||
+                    Array.isArray(parsed)
+                  ) {
+                    setParamsError("默认请求参数必须是 JSON 对象（例如 {}）");
+                    return;
+                  }
+                  setForm((current) => ({
+                    ...current,
+                    params: parsed as Record<string, unknown>,
+                  }));
                   setParamsError("");
                 } catch (error) {
                   setParamsError(formatError(error));

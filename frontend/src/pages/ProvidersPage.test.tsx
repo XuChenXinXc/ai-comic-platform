@@ -131,4 +131,18 @@ describe("Provider 编辑与状态展示", () => {
     // 合法表单才落到后端请求；422 仍由后端返回并经 toast 展示。
     expect(createSpy).toHaveBeenCalledTimes(1);
   });
+
+  test("test_provider_tts_kind_shows_localized_label_and_edge_tts_adapter", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.providers.list).mockResolvedValue([
+      makeProvider({ id: "tts-1", kind: "tts", name: "Edge 语音", adapter: "edge_tts" }),
+    ]);
+    renderPage();
+
+    expect(await screen.findByText("语音合成")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "添加接口" }));
+    await user.selectOptions(screen.getByLabelText("接口类型"), "tts");
+    expect(screen.getByRole("option", { name: "Edge TTS" })).toBeInTheDocument();
+  });
 });

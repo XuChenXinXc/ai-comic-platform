@@ -23,15 +23,18 @@ from app.schemas import ProviderConfig, StoryReviewOutput
     ("ScreenplayOutput", "high", 16384),
     ("ScreenplayScene", "high", 8192),
     ("StoryReviewOutput", "high", 8192),
-    ("AssetExtractionOutput", "none", 16384),
+    ("AssetExtractionOutput", "low", 16384),
     ("AssetPromptOutput", "medium", 8192),
     ("ShotExtractionOutput", "none", 16384),
+    ("ShotBeatPlanOutput", "low", 12288),
+    ("ShotStagingOutput", "medium", 8192),
+    ("ShotReviewPatchOutput", "high", 8192),
     ("ShotImagePromptOutput", "medium", 8192),
     ("ShotVideoPromptOutput", "high", 8192),
     ("ShotDirectorPlanOutput", "high", 8192),
     ("ShotVideoPromptOptimizeOutput", "medium", 8192),
     ("ShotContinuityPairOutput", "high", 8192),
-    ("BatchRefinedPromptsOutput", "medium", 8192),
+    ("BatchRefinedPromptsOutput", "medium", 16384),
     ("ShotQualityFixOutput", "high", 8192),
     ("KeyframeQaOutput", "high", 8192),
 ])
@@ -411,3 +414,169 @@ def test_官方DeepSeek非思考提取_使用原生关闭字段(monkeypatch):
     asyncio.run(provider._complete([], schemas.ShotExtractionOutput, {"stream": False}))
     assert payloads[0]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in payloads[0]
+
+
+@pytest.mark.parametrize(
+    "transport_exc",
+    [
+        requests.exceptions.SSLError(
+            "HTTPSConnectionPool(host='api.openkodo.ai', port=443): Max retries exceeded "
+            "(Caused by SSLError(SSLEOFError(8, '[SSL: UNEXPECTED_EOF_WHILE_READING] "
+            "EOF occurred in violation of protocol (_ssl.c:1006)')))"
+        ),
+        requests.exceptions.ProxyError("Unable to connect to proxy"),
+        requests.exceptions.ConnectTimeout("connect timed out"),
+        requests.exceptions.ChunkedEncodingError("Connection broken"),
+    ],
+)
+def test_文字模型传输层瞬时故障_按max_retries重试并恢复(monkeypatch, transport_exc):
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-openkodo",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://api.openkodo.ai/v1",
+            model="deepseek-v4.1-flash-1214",
+            max_retries=2,
+            params={"supports_vision": True},
+        )
+    )
+    ok = requests.Response()
+    ok.status_code = 200
+    ok._content = json.dumps(
+        {"choices": [{"message": {"content": '{"answer":"ok"}'}, "finish_reason": "stop"}]}
+    ).encode("utf-8")
+    ok.headers["Content-Type"] = "application/json"
+    calls = 0
+
+    def fake_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise transport_exc
+        return ok
+
+    async def no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    monkeypatch.setattr(text_adapter.asyncio, "sleep", no_sleep)
+
+    result = asyncio.run(
+        provider.generate_json(
+            system_prompt="测试", user_prompt="测试", schema=_Answer, params={},
+        )
+    )
+    assert result.answer == "ok"
+    assert calls == 2
+
+
+def test_文字模型显式禁用retry_unsafe_methods时_不重试SSLError(monkeypatch):
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-no-retry",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://api.openkodo.ai/v1",
+            model="deepseek-v4.1-flash-1214",
+            max_retries=2,
+            params={"retry_unsafe_methods": False},
+        )
+    )
+    calls = 0
+
+    def fake_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.SSLError("SSLEOFError UNEXPECTED_EOF_WHILE_READING")
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    with pytest.raises(ProviderError, match="UNEXPECTED_EOF_WHILE_READING"):
+        asyncio.run(provider._complete([], _Answer, {}))
+    assert calls == 1
+
+
+def test_文字模型显式启用retry_unsafe_methods时_不与基类叠加双重重试(monkeypatch):
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-explicit-retry",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://api.openkodo.ai/v1",
+            model="deepseek-v4.1-flash-1214",
+            max_retries=2,
+            params={"retry_unsafe_methods": True},
+        )
+    )
+    calls = 0
+
+    def fake_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise requests.exceptions.SSLError("SSLEOFError UNEXPECTED_EOF_WHILE_READING")
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    monkeypatch.setattr("app.providers.base.time.sleep", lambda _s: None)
+    with pytest.raises(ProviderError, match="UNEXPECTED_EOF_WHILE_READING"):
+        asyncio.run(provider._complete([], _Answer, {}))
+    assert calls == 3
+
+
+@pytest.mark.parametrize(
+    "non_retryable_exc",
+    [
+        requests.exceptions.ReadTimeout("read timed out"),
+        requests.exceptions.SSLError("CERTIFICATE_VERIFY_FAILED: self-signed certificate"),
+    ],
+)
+def test_文字模型非瞬时传输异常_不自动重试(monkeypatch, non_retryable_exc):
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-non-retry",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://api.openkodo.ai/v1",
+            model="deepseek-v4.1-flash-1214",
+            max_retries=2,
+        )
+    )
+    calls = 0
+
+    def fake_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise non_retryable_exc
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    with pytest.raises(ProviderError):
+        asyncio.run(provider._complete([], _Answer, {}))
+    assert calls == 1
+
+
+def test_文字模型HTTP503网关异常_未显式开启retry_unsafe_methods时不自动重试(monkeypatch):
+    provider = OpenAICompatibleTextProvider(
+        ProviderConfig(
+            id="text-503",
+            kind="text",
+            adapter="openai_compatible",
+            base_url="https://api.openkodo.ai/v1",
+            model="deepseek-v4.1-flash-1214",
+            max_retries=2,
+        )
+    )
+    failure = requests.Response()
+    failure.status_code = 503
+    failure.url = "https://api.openkodo.ai/v1/chat/completions"
+    failure._content = b'{"error":{"message":"service busy"}}'
+    failure.headers["Content-Type"] = "application/json"
+    calls = 0
+
+    def fake_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return failure
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    with pytest.raises(ProviderError, match="HTTP 503"):
+        asyncio.run(provider._complete([], _Answer, {}))
+    assert calls == 1

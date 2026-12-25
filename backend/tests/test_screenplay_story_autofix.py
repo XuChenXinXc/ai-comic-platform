@@ -385,11 +385,14 @@ def test_story_repair_prompt_and_content_cover_lock_recall(writing_env, monkeypa
     repair_call = mock_provider.repair_calls[0]
     assert repair_call["system_prompt"] == load_prompt("screenplay_story_repair")
     system_prompt = repair_call["system_prompt"]
-    # 修复模板包含本次失败模式的硬约束关键词
+    # 修复模板包含本次失败模式的通用硬约束关键词，且不含测试小说硬编码
     assert "先删错归属句再写对归属句" in system_prompt
     assert "三件套" in system_prompt
-    assert "顺路" in system_prompt
+    assert "同时保留两处关键词" in system_prompt
     assert "不得混入当下 dialogue" in system_prompt
+    assert "苏棠" not in system_prompt
+    assert "顾珩" not in system_prompt
+    assert "PO07" not in system_prompt
 
     scene = saved_confirmed["content"]["scenes"][0]
     # 门锁归属写对：苏棠家门锁已修好，不得再写成他那扇门

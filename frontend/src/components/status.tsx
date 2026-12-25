@@ -1,11 +1,12 @@
 import {
   AlertTriangle,
   FileQuestion,
-  LoaderCircle,
   RefreshCw,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { useTheme } from "../hooks/use-theme";
 import { cn } from "../lib/utils";
+import { SafeThinkingOrb } from "./libraries/libraries-dev/safe-ai-visuals";
 import { Badge, Button, Card } from "./ui";
 
 const statusLabels: Record<string, string> = {
@@ -13,6 +14,9 @@ const statusLabels: Record<string, string> = {
   generating: "生成中",
   ready: "待确认",
   confirmed: "已确认",
+  empty: "未生成",
+  pending: "等待中",
+  processing: "处理中",
   queued: "排队中",
   running: "执行中",
   waiting_provider: "等待服务商",
@@ -38,6 +42,8 @@ export function StatusBadge({
           : status === "failed" || status === "interrupted"
             ? "border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300"
             : [
+                  "pending",
+                  "processing",
                   "queued",
                   "running",
                   "generating",
@@ -64,7 +70,7 @@ export function StaleNotice({
   return (
     <div
       className={cn(
-        "flex gap-2 border border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-500/25 dark:bg-sky-500/10 dark:text-sky-300",
+        "flex gap-2 border border-sky-200 bg-sky-50/90 text-sky-900 dark:border-sky-500/25 dark:bg-sky-500/10 dark:text-sky-200",
         compact ? "rounded-xl px-3 py-2 text-xs" : "rounded-2xl px-4 py-3 text-sm",
       )}
     >
@@ -75,10 +81,11 @@ export function StaleNotice({
 }
 
 export function LoadingState({ label = "正在读取工作区…" }: { label?: string }) {
+  const { dark } = useTheme();
   return (
     <div className="flex min-h-48 items-center justify-center gap-3 text-sm text-muted">
-      <LoaderCircle className="h-5 w-5 animate-spin text-vermilion" />
-      {label}
+      <SafeThinkingOrb state="searching" size={20} isDark={dark} />
+      <span>{label}</span>
     </div>
   );
 }
@@ -93,7 +100,7 @@ export function ErrorState({
   onRetry?: () => void;
 }) {
   return (
-    <Card className="flex min-h-52 flex-col items-center justify-center border-red-100 bg-red-50/40 p-8 text-center dark:border-red-500/20 dark:bg-red-500/[0.06]">
+    <Card className="flex min-h-52 flex-col items-center justify-center border-red-200/80 bg-red-50/40 p-8 text-center dark:border-red-500/25 dark:bg-red-500/[0.06]">
       <div className="flex h-14 w-14 items-center justify-center rounded-full bg-red-500/10">
         <AlertTriangle className="h-6 w-6 text-red-500" />
       </div>
@@ -156,20 +163,26 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <header className="mb-9 flex flex-col justify-between gap-5 md:flex-row md:items-end">
-      <div className="max-w-3xl">
-        <p className="mb-2.5 text-[12px] font-semibold uppercase tracking-[0.16em] text-vermilion">
+    <header className="mb-8 flex flex-col justify-between gap-5 border-b border-black/[0.06] pb-6 lg:flex-row lg:items-end dark:border-white/[0.08]">
+      <div className="min-w-0 max-w-2xl flex-1">
+        <p className="mb-2 inline-flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-[0.16em] text-vermilion">
+          <span
+            aria-hidden="true"
+            className="h-1.5 w-1.5 rounded-full bg-vermilion"
+          />
           {eyebrow}
         </p>
-        <h1 className="text-[32px] font-semibold leading-[1.05] tracking-[-0.04em] text-ink md:text-[40px]">
+        <h1 className="text-[30px] font-semibold leading-[1.08] tracking-[-0.035em] text-ink md:text-[38px]">
           {title}
         </h1>
-        <p className="mt-3 text-sm leading-6 text-muted md:text-[15px]">
+        <p className="mt-2.5 text-sm leading-6 text-muted md:text-[15px]">
           {description}
         </p>
       </div>
       {actions ? (
-        <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>
+        <div className="flex min-w-0 flex-wrap items-center gap-2 lg:justify-end">
+          {actions}
+        </div>
       ) : null}
     </header>
   );

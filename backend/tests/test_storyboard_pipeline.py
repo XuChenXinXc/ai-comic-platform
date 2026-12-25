@@ -904,10 +904,13 @@ def test_auto_merge_combines_adjacent_continuous_shots() -> None:
     assert "11-16秒" not in merged_shot["video_prompt"]
     # 台词按序保留不丢失
     assert merged_shot["dialogue"] == [{"speaker": "苏晴", "text": "一起走吧"}]
-    # 站位同角色取后镜状态，新增角色保留
+    # 站位与表情以合并后起幅（前镜）为准，后续新入画角色保留并标注随后入画
     positions = {item["character"]: item for item in merged_shot["positions"]}
-    assert positions["林舟"]["position"] == "画面左侧"
+    assert positions["林舟"]["position"] == "画面中央"
     assert positions["苏晴"]["position"].startswith("画面右侧")
+    assert "随后入画" in positions["苏晴"]["position"]
+    expressions = {item["character"]: item for item in merged_shot["expressions"]}
+    assert expressions["林舟"]["expression"] == "凝重"
 
 
 def test_auto_merge_skips_non_continuous_transitions_and_capacity_overflow() -> None:

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -25,23 +26,32 @@ interface ChapterContextValue {
 
 const ChapterContext = createContext<ChapterContextValue | null>(null);
 
+function readStoredMap(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, string>;
+    }
+  } catch {
+    // 忽略损坏的本地存储
+  }
+  return {};
+}
+
 /** 按项目分别记住上次选中的章节，切项目时不会串到别的书。 */
 function readStored(projectId: string) {
   if (!projectId) return "";
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-    return map[projectId] || "";
-  } catch {
-    return "";
-  }
+  const map = readStoredMap();
+  const value = map[projectId];
+  return typeof value === "string" ? value : "";
 }
 
 function writeStored(projectId: string, chapterId: string) {
   if (!projectId) return;
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    const map = readStoredMap();
     if (chapterId) {
       map[projectId] = chapterId;
     } else {
@@ -55,7 +65,28 @@ function writeStored(projectId: string, chapterId: string) {
 
 export function ChapterProvider({ children }: { children: ReactNode }) {
   const { activeProjectId } = useProject();
-  const [activeChapterId, setActiveChapterId] = useState("");
+  // 把章节选中态与所属 projectId 绑定，切换项目首帧立即从新项目缓存读取，
+  // 杜绝旧项目 chapterId 残留并在缓存命中时把新项目误重置为第一章。
+  const [selection, setSelection] = useState<{
+    projectId: string;
+    chapterId: string;
+  }>(() => ({
+    projectId: activeProjectId,
+    chapterId: readStored(activeProjectId),
+  }));
+
+  const activeChapterId = !activeProjectId
+    ? ""
+    : selection.projectId === activeProjectId
+      ? selection.chapterId
+      : readStored(activeProjectId);
+
+  const selectChapter = useCallback(
+    (id: string) => {
+      setSelection({ projectId: activeProjectId, chapterId: id });
+    },
+    [activeProjectId],
+  );
 
   const chaptersQuery = useQuery({
     queryKey: queryKeys.chapters(activeProjectId),
@@ -68,45 +99,74 @@ export function ChapterProvider({ children }: { children: ReactNode }) {
   );
   const refetchChapters = chaptersQuery.refetch;
 
-  // 切项目时恢复该项目上次选中的章节
+  // 切项目后把 selection 对齐到新项目存储值，保持后续依赖稳定
   useEffect(() => {
-    setActiveChapterId(readStored(activeProjectId));
+    setSelection((prev) =>
+      prev.projectId === activeProjectId
+        ? prev
+        : { projectId: activeProjectId, chapterId: readStored(activeProjectId) },
+    );
   }, [activeProjectId]);
 
   // 章节列表变化后校正选中项：仅在当前项目的数据已就绪且归属一致时校正/回落，
   // 避免加载中或旧项目数据残留时将新项目的章节错位重置为旧项目的首章并污染 localStorage。
   useEffect(() => {
     if (!activeProjectId) {
-      if (activeChapterId) setActiveChapterId("");
       return;
     }
-    // 数据正在加载或正在重新请求（isFetching 且可能残留上个项目数据）时挂起校正
-    if (chaptersQuery.isLoading || chaptersQuery.isPending) return;
-
-    // 确保当前章节数据确实归属于当前选中的项目（避免切项目瞬间的竞态残留）
+    if (chaptersQuery.isLoading || chaptersQuery.isPending || chaptersQuery.isError) {
+      return;
+    }
     if (chapters.length > 0 && chapters[0].project_id !== activeProjectId) {
       return;
     }
-
     if (!chapters.length) {
-      if (activeChapterId) setActiveChapterId("");
+      if (activeChapterId) {
+        setSelection({ projectId: activeProjectId, chapterId: "" });
+      }
       return;
     }
     if (!chapters.some((item) => item.id === activeChapterId)) {
-      setActiveChapterId(chapters[0].id);
+      setSelection({ projectId: activeProjectId, chapterId: chapters[0].id });
     }
-  }, [activeChapterId, activeProjectId, chapters, chaptersQuery.isLoading, chaptersQuery.isPending]);
+  }, [
+    activeChapterId,
+    activeProjectId,
+    chapters,
+    chaptersQuery.isError,
+    chaptersQuery.isLoading,
+    chaptersQuery.isPending,
+  ]);
 
   useEffect(() => {
     if (!activeProjectId) return;
-    // 只有当当前活跃章节确实属于当前项目，或者为空串时，才写回 localStorage
     if (
-      !activeChapterId ||
-      chapters.some((item) => item.id === activeChapterId && item.project_id === activeProjectId)
+      chaptersQuery.isLoading ||
+      chaptersQuery.isPending ||
+      chaptersQuery.isError
+    ) {
+      return;
+    }
+    if (chapters.length > 0 && chapters[0].project_id !== activeProjectId) {
+      return;
+    }
+    if (
+      (!activeChapterId && chapters.length === 0) ||
+      chapters.some(
+        (item) =>
+          item.id === activeChapterId && item.project_id === activeProjectId,
+      )
     ) {
       writeStored(activeProjectId, activeChapterId);
     }
-  }, [activeProjectId, activeChapterId, chapters]);
+  }, [
+    activeProjectId,
+    activeChapterId,
+    chapters,
+    chaptersQuery.isError,
+    chaptersQuery.isLoading,
+    chaptersQuery.isPending,
+  ]);
 
   const value = useMemo<ChapterContextValue>(
     () => ({
@@ -114,7 +174,7 @@ export function ChapterProvider({ children }: { children: ReactNode }) {
       activeChapter:
         chapters.find((item) => item.id === activeChapterId) || null,
       activeChapterId,
-      selectChapter: setActiveChapterId,
+      selectChapter,
       isLoading: chaptersQuery.isLoading,
       error: chaptersQuery.error,
       refetch: () => {
@@ -127,6 +187,7 @@ export function ChapterProvider({ children }: { children: ReactNode }) {
       chaptersQuery.error,
       chaptersQuery.isLoading,
       refetchChapters,
+      selectChapter,
     ],
   );
 

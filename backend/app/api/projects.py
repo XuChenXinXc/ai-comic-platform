@@ -16,13 +16,27 @@ from app.services.project_service import ProjectService
 router = APIRouter(prefix="/projects", tags=["projects"])
 
 
+_VISUAL_BIBLE_PERSIST_KEYS = {
+    "line",
+    "coloring",
+    "shading",
+    "material",
+    "lighting",
+    "depth_of_field",
+    "realism",
+    "texture",
+    "forbidden_styles",
+    "render_fingerprint",
+}
+
+
 def _visual_bible_payload(
     values: dict[str, Any],
 ) -> dict[str, Any]:
     """把结构化 visual_bible 校验后转为存储 JSON 字符串（只存结构化字段）。
 
     visual_bible 显式为 null 表示清除（回到按 style_prompt 自动推导）；
-    未提供时保持不变。
+    未提供时保持不变。仅落盘调用方显式提供的字段，避免默认空字典污染推导逻辑。
     """
     payload = dict(values)
     if "visual_bible" not in payload:
@@ -31,6 +45,11 @@ def _visual_bible_payload(
     if visual_bible is None:
         payload["visual_bible_json"] = ""
         return payload
+    if not isinstance(visual_bible, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="visual_bible 必须是 JSON 对象",
+        )
     try:
         spec = build_visual_style_spec(style_prompt="", overrides=visual_bible)
     except (ValidationError, TypeError, ValueError) as exc:
@@ -38,20 +57,15 @@ def _visual_bible_payload(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"visual_bible 结构非法：{exc}",
         ) from exc
-    structured = spec.model_dump(
-        include={
-            "line": True,
-            "coloring": True,
-            "shading": True,
-            "material": True,
-            "lighting": True,
-            "depth_of_field": True,
-            "realism": True,
-            "texture": True,
-            "forbidden_styles": True,
-        },
+    dumped = spec.model_dump(
+        include=_VISUAL_BIBLE_PERSIST_KEYS,
         exclude_none=True,
     )
+    structured = {
+        key: dumped[key]
+        for key in dumped
+        if key in visual_bible
+    }
     payload["visual_bible_json"] = json.dumps(structured, ensure_ascii=False)
     return payload
 

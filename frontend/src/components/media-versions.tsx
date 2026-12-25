@@ -196,13 +196,33 @@ export function MediaVersions({
           .sort((a, b) => b.version_no - a.version_no)
           .map((version) => {
             const url = mediaUrl(version);
+            const versionQa = parseJson<{
+              keyframe_qa?: {
+                passed?: boolean;
+                score?: number;
+              };
+            }>(version.provenance_json ?? "", {}).keyframe_qa;
             const details = (
               <div className="space-y-1 px-2 py-2">
                 <div className="flex items-center justify-between gap-1">
                   <span className="text-xs font-bold">V{version.version_no}</span>
-                  {version.is_current ? (
-                    <Check className="h-3.5 w-3.5 text-vermilion" />
-                  ) : null}
+                  <div className="flex items-center gap-1">
+                    {versionQa && typeof versionQa.score === "number" ? (
+                      <span
+                        className={cn(
+                          "rounded px-1 py-0.5 text-[10px] font-semibold",
+                          versionQa.passed
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                            : "bg-red-500/15 text-red-700 dark:text-red-300",
+                        )}
+                      >
+                        QA {versionQa.score}
+                      </span>
+                    ) : null}
+                    {version.is_current ? (
+                      <Check className="h-3.5 w-3.5 text-vermilion" />
+                    ) : null}
+                  </div>
                 </div>
                 <p className="truncate text-[10px] text-muted">
                   {version.source === "uploaded" ? "本地上传" : version.model || "生成"}
@@ -237,7 +257,12 @@ export function MediaVersions({
                     type="button"
                     className="block w-full text-left"
                     onClick={() => onSelect(version)}
-                    disabled={version.is_current || version.status !== "completed"}
+                    disabled={
+                      version.is_current ||
+                      version.status !== "completed" ||
+                      selectingId === version.id ||
+                      deletingId === version.id
+                    }
                     aria-label={`选择版本 ${version.version_no}`}
                   >
                     <div className="flex aspect-video items-center justify-center bg-[#0b0b0d] text-white/60">
@@ -257,7 +282,10 @@ export function MediaVersions({
                       size="sm"
                       className="min-h-7 flex-1 rounded-none px-1"
                       busy={selectingId === version.id}
-                      disabled={version.status !== "completed"}
+                      disabled={
+                        version.status !== "completed" ||
+                        deletingId === version.id
+                      }
                       onClick={() => onSelect(version)}
                       aria-label={`设为当前版本 ${version.version_no}`}
                     >
@@ -280,7 +308,7 @@ export function MediaVersions({
                     size="sm"
                     className="min-h-7 flex-1 rounded-none px-1 text-[#c93c30] dark:text-red-400"
                     busy={deletingId === version.id}
-                    disabled={version.is_current}
+                    disabled={version.is_current || selectingId === version.id}
                     onClick={() => onDelete(version)}
                     aria-label={`删除版本 ${version.version_no}`}
                     title={version.is_current ? "当前版本不能删除" : "删除版本"}

@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
-from app.db import Database, db
+from app.db import Database, begin_immediate, db
 from app.models.tables import (
     chapter,
     chapter_composition,
@@ -158,6 +158,8 @@ class ChapterService:
             "updated_at": now,
         }
         with self.database.engine.begin() as connection:
+            if not values.get("chapter_no"):
+                begin_immediate(connection)
             record["chapter_no"] = values.get("chapter_no") or self._next_chapter_no(
                 connection, project_id
             )
@@ -346,7 +348,9 @@ class ChapterService:
                 )
             )
             # novel_analysis / screenplay / shot / 配音 / 成片行 由外键 CASCADE 清理
-            connection.execute(delete(chapter).where(chapter.c.id == chapter_id))
+            deleted = connection.execute(delete(chapter).where(chapter.c.id == chapter_id))
+            if deleted.rowcount != 1:
+                raise not_found("章节")
             remaining = list(
                 connection.execute(
                     select(chapter.c.id)

@@ -267,3 +267,32 @@ test("test_delete_last_project_enters_create_mode", async () => {
     screen.getByRole("heading", { name: "创建漫剧项目" }),
   ).toBeInTheDocument();
 });
+
+test("test_project_page_supports_comic_style_preset_and_aspect_ratio_switch", async () => {
+  const user = userEvent.setup();
+  const updateSpy = vi
+    .spyOn(api.projects, "update")
+    .mockResolvedValue({
+      ...initialProject,
+      aspect_ratio: "9:16",
+      style_prompt: "半写实高清4K电影质感国漫风",
+    } as never);
+
+  renderProjectPage();
+
+  const ratioSelect = await screen.findByLabelText("漫剧画幅比例");
+  expect(ratioSelect).toHaveValue("16:9");
+  await user.selectOptions(ratioSelect, "9:16");
+  await user.click(screen.getByRole("button", { name: "半写实4K电影感国漫" }));
+  await user.click(screen.getByRole("button", { name: "保存修改" }));
+
+  await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1));
+  expect(updateSpy).toHaveBeenCalledWith(
+    "project-1",
+    expect.objectContaining({
+      aspect_ratio: "9:16",
+      video_size: "9:16",
+      style_prompt: "半写实高清4K电影质感国漫风",
+    }),
+  );
+});

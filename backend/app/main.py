@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import shutil
 import subprocess
@@ -32,13 +33,21 @@ from app.config import get_settings
 from app.db import Database, db, init_db
 from app.jobs.runner import job_runner
 from app.models.tables import project
-from app.providers.base import set_imgbb_api_key_override
+from app.providers.base import (
+    set_imgbb_api_key_override,
+    set_provider_allow_private_hosts_override,
+    set_provider_private_allowlist_override,
+)
 from app.services.errors import ServiceError
 from app.services.ffmpeg_utils import shutdown_ffmpeg_executor
 from app.services.file_service import file_service, is_reparse_point
-from app.services.setting_service import get_imgbb_api_key_override
+from app.services.setting_service import (
+    get_imgbb_api_key_override,
+    get_provider_allow_private_hosts,
+    get_provider_private_allowlist,
+)
 from app.services.task_handlers import register_handlers
-from app.services.utils import utc_now
+from app.services.utils import sanitize_error_message, utc_now
 
 
 class SPAStaticFiles(StaticFiles):
@@ -127,7 +136,7 @@ class ProjectMediaStaticFiles(StaticFiles):
         if not storage_root.is_absolute():
             return None
         # 存储根目录本身不能是符号链接/目录联接（resolve 后再查会查不到）
-        if is_reparse_point(Path(stored_root)):
+        if is_reparse_point(storage_root):
             return None
         storage_root = storage_root.resolve()
         layout = str(record["storage_layout"] or "prefixed")
@@ -152,11 +161,28 @@ class ProjectMediaStaticFiles(StaticFiles):
         self._root_cache[project_id] = (now, resolved_root)
         return resolved_root
 
+    def _resolve_request_root(self, project_id: str, relative_path: Path) -> Path | None:
+        """在工作线程中解析项目根目录并校验请求路径不越界，避免阻塞事件循环。"""
+        project_root = self._resolve_project_root(project_id)
+        if project_root is None:
+            return None
+        requested_path = (project_root / relative_path).resolve()
+        try:
+            requested_path.relative_to(project_root)
+        except ValueError:
+            return None
+        return project_root
+
     async def get_response(self, path: str, scope: Scope) -> Response:
         normalized_path = PurePath(path).as_posix().strip("/")
         parts = normalized_path.split("/") if normalized_path else []
         # 加强路径验证：检查是否包含 ".." 或其他可疑模式
         if len(parts) < 2 or any(part in {"", ".", ".."} for part in parts):
+            raise StarletteHTTPException(status_code=404)
+        # 禁止直接访问临时、导出、上传及点号开头的内部工作目录
+        if parts[1].lower() in {"temp", "export", "exports", "uploads"} or any(
+            part.startswith(".") for part in parts[1:]
+        ):
             raise StarletteHTTPException(status_code=404)
         # 额外检查：确保原始路径中不包含 ".."（防止编码绕过）
         if ".." in path:
@@ -166,14 +192,13 @@ class ProjectMediaStaticFiles(StaticFiles):
         if relative_path.is_absolute():
             raise StarletteHTTPException(status_code=404)
 
-        project_root = self._resolve_project_root(project_id)
+        project_root = await asyncio.to_thread(
+            self._resolve_request_root,
+            project_id,
+            relative_path,
+        )
         if project_root is None:
             raise StarletteHTTPException(status_code=404)
-        requested_path = (project_root / relative_path).resolve()
-        try:
-            requested_path.relative_to(project_root)
-        except ValueError as exc:
-            raise StarletteHTTPException(status_code=404) from exc
         project_files = self._files_app(project_root)
         response = await project_files.get_response(relative_path.as_posix(), scope)
         # 当前版本媒体文件复用固定存储路径（URL 不变，仅文件内容被替换）：
@@ -193,6 +218,8 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     override_key = get_imgbb_api_key_override(db)
     if override_key:
         set_imgbb_api_key_override(override_key)
+    set_provider_allow_private_hosts_override(get_provider_allow_private_hosts(db))
+    set_provider_private_allowlist_override(get_provider_private_allowlist(db))
     file_service.migrate_categorized_media_layouts(strict=False)
     register_handlers()
     # 启动期恢复失败不应让 lifespan 失败，避免服务反复启动失败形成死循环。
@@ -225,6 +252,15 @@ async def handle_service_error(_: Request, exc: ServiceError) -> JSONResponse:
     return JSONResponse(status_code=exc.status_code, content={**exc.data, "detail": exc.detail})
 
 
+_FFMPEG_HEALTH_CACHE_TTL_SEC = 60.0
+_ffmpeg_health_cache: dict[str, tuple[float, dict[str, object]]] = {}
+
+
+def reset_ffmpeg_health_cache() -> None:
+    """清空 /api/health 的 FFmpeg 探测缓存（供测试隔离使用）。"""
+    _ffmpeg_health_cache.clear()
+
+
 @app.get("/api/health", tags=["system"])
 def health() -> dict[str, object]:
     """系统健康检查：数据库 / FFmpeg / 磁盘 / 活跃 Job 状态。
@@ -235,33 +271,51 @@ def health() -> dict[str, object]:
     checks: dict[str, dict[str, object]] = {}
     overall = "healthy"
 
+    def _health_error(exc: Exception) -> str:
+        text_msg = sanitize_error_message(exc)
+        ws = str(settings.workspace_dir)
+        if ws and ws in text_msg:
+            text_msg = text_msg.replace(ws, "[workspace]")
+        return text_msg or type(exc).__name__
+
     # 1) 数据库
     try:
         with db.engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         checks["database"] = {"status": "healthy"}
     except Exception as exc:  # noqa: BLE001 — 健康检查吞所有异常
-        checks["database"] = {"status": "unhealthy", "error": str(exc)}
+        checks["database"] = {"status": "unhealthy", "error": _health_error(exc)}
         overall = "unhealthy"
 
-    # 2) FFmpeg（degraded，不影响整体健康）
-    try:
-        result = subprocess.run(
-            [settings.ffmpeg_path, "-version"],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"ffmpeg exit={result.returncode}: {result.stderr.decode(errors='replace')[:200]}"
-            )
-        first_line = (result.stdout or b"").decode(errors="replace").splitlines()[0]
-        checks["ffmpeg"] = {"status": "healthy", "version": first_line}
-    except Exception as exc:  # noqa: BLE001
-        checks["ffmpeg"] = {"status": "unhealthy", "error": str(exc)}
-        if overall == "healthy":
+    # 2) FFmpeg（degraded，不影响整体健康；按路径缓存 60s 避免频繁拉起子进程）
+    ffmpeg_cmd = settings.ffmpeg_path
+    now = time.monotonic()
+    cached = _ffmpeg_health_cache.get(ffmpeg_cmd)
+    if cached and (now - cached[0]) < _FFMPEG_HEALTH_CACHE_TTL_SEC:
+        checks["ffmpeg"] = dict(cached[1])
+        if checks["ffmpeg"].get("status") != "healthy" and overall == "healthy":
             overall = "degraded"
+    else:
+        try:
+            result = subprocess.run(
+                [ffmpeg_cmd, "-version"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if result.returncode != 0:
+                stderr_preview = result.stderr.decode(errors="replace")[:200]
+                raise RuntimeError(
+                    f"ffmpeg exit={result.returncode}: {stderr_preview}"
+                )
+            first_line = (result.stdout or b"").decode(errors="replace").splitlines()[0]
+            ffmpeg_check: dict[str, object] = {"status": "healthy", "version": first_line}
+        except Exception as exc:  # noqa: BLE001
+            ffmpeg_check = {"status": "unhealthy", "error": _health_error(exc)}
+            if overall == "healthy":
+                overall = "degraded"
+        _ffmpeg_health_cache[ffmpeg_cmd] = (now, ffmpeg_check)
+        checks["ffmpeg"] = dict(ffmpeg_check)
 
     # 3) 磁盘空间（工作区所在盘）
     try:
@@ -282,7 +336,7 @@ def health() -> dict[str, object]:
             "free_gb": round(free_gb, 2),
         }
     except Exception as exc:  # noqa: BLE001
-        checks["disk"] = {"status": "unknown", "error": str(exc)}
+        checks["disk"] = {"status": "unknown", "error": _health_error(exc)}
 
     # 4) Worker 状态
     try:
@@ -293,7 +347,7 @@ def health() -> dict[str, object]:
             "limits": job_runner.worker_limits,
         }
     except Exception as exc:  # noqa: BLE001
-        checks["workers"] = {"status": "unhealthy", "error": str(exc)}
+        checks["workers"] = {"status": "unhealthy", "error": _health_error(exc)}
         overall = "unhealthy"
 
     return {

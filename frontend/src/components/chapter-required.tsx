@@ -4,7 +4,7 @@ import { api } from "../api/client";
 import { useChapter } from "../hooks/use-chapter";
 import { useProject } from "../hooks/use-project";
 import { formatError } from "../lib/utils";
-import { EmptyState, LoadingState } from "./status";
+import { EmptyState, ErrorState, LoadingState } from "./status";
 import { Button } from "./ui";
 
 /**
@@ -14,7 +14,8 @@ import { Button } from "./ui";
 export function ChapterRequired({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const { activeProjectId } = useProject();
-  const { activeChapter, chapters, isLoading, selectChapter } = useChapter();
+  const { activeChapter, chapters, isLoading, error, refetch, selectChapter } =
+    useChapter();
 
   const createMutation = useMutation({
     mutationFn: () => api.chapters.create(activeProjectId, { title: "第1章" }),
@@ -29,6 +30,15 @@ export function ChapterRequired({ children }: { children: React.ReactNode }) {
   });
 
   if (isLoading) return <LoadingState label="正在读取章节…" />;
+  if (error) {
+    return (
+      <ErrorState
+        title="章节列表加载失败"
+        message={formatError(error)}
+        onRetry={refetch}
+      />
+    );
+  }
   if (!chapters.length || !activeChapter) {
     return (
       <EmptyState

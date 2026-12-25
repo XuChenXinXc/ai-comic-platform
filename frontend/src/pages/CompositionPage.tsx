@@ -3,9 +3,18 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { toast } from "sonner";
 import { api, queryKeys, resolveMediaUrl } from "../api/client";
+import { ConfirmModal } from "../components/confirm-modal";
+import {
+  SafeBorderBeam,
+  SafeThinkingOrb,
+} from "../components/libraries/libraries-dev/safe-ai-visuals";
+import { GlassCard } from "../components/liquid-glass";
 import { PageHeader } from "../components/status";
-import { Modal } from "../components/ui";
+import { Button } from "../components/ui";
 import { useJobPolling } from "../hooks/use-job-polling";
+import { useOptionalProject } from "../hooks/use-project";
+import { useGlobalBorderBeam } from "../hooks/use-shell-context";
+import { useTheme } from "../hooks/use-theme";
 import { formatError } from "../lib/utils";
 
 interface CompositionConfig {
@@ -14,6 +23,9 @@ interface CompositionConfig {
   burn_subtitles: boolean;
   bgm_id: string;
   bgm_volume: number;
+  allow_partial: boolean;
+  crossfade: boolean;
+  crossfade_seconds: number;
   anime_cadence: boolean;
 }
 
@@ -21,7 +33,12 @@ export default function CompositionPage() {
   const { projectId } = useParams<{ projectId: string }>();
   // Query 真源：章节/BGM/合成记录纳入 React Query；合成终态靠 useJobPolling 失效。
   const queryClient = useQueryClient();
-  useJobPolling(projectId ?? "");
+  const { dark } = useTheme();
+  const hasGlobalBorderBeam = useGlobalBorderBeam();
+  const projectCtx = useOptionalProject();
+  const activeProjectId = projectCtx?.activeProjectId ?? "";
+  // AppShell 已对 activeProjectId 轮询；仅在跨项目直达链接或独立渲染时补挂本页轮询，避免双倍请求。
+  useJobPolling(projectId && projectId !== activeProjectId ? projectId : "");
   const chaptersQuery = useQuery({
     queryKey: queryKeys.chapters(projectId ?? ""),
     queryFn: () => api.chapters.list(projectId!),
@@ -69,8 +86,13 @@ export default function CompositionPage() {
     burn_subtitles: true,
     bgm_id: "",
     bgm_volume: 0.3,
+    allow_partial: false,
+    crossfade: false,
+    crossfade_seconds: 0.5,
     anime_cadence: false,
   });
+  const [bgmVolumeDirty, setBgmVolumeDirty] = useState(false);
+  const [crossfadeText, setCrossfadeText] = useState("0.5");
   const [composing, setComposing] = useState(false);
   const [uploadingBGM, setUploadingBGM] = useState(false);
   // 合成 Job 轮询已收敛为 compositionQuery 的 refetchInterval 兜底，
@@ -81,7 +103,19 @@ export default function CompositionPage() {
   const [confirmDeleteBgmId, setConfirmDeleteBgmId] = useState<string | null>(null);
   const confirmDeleteBgm = bgms.find(bgm => bgm.id === confirmDeleteBgmId) || null;
 
-  // BGM 音量默认值：沿用项目音频配置（audio-config 真源），失败时记 warn 保留默认。
+  // 切换项目时清空旧项目的 BGM 选择与音量 dirty 态，防止把旧项目 bgm_id 提交给新项目。
+  useEffect(() => {
+    setBgmVolumeDirty(false);
+    setConfig((prev) => (prev.bgm_id ? { ...prev, bgm_id: "" } : prev));
+  }, [projectId]);
+
+  useEffect(() => {
+    if (bgmsQuery.data && config.bgm_id && !bgms.some((b) => b.id === config.bgm_id)) {
+      setConfig((prev) => ({ ...prev, bgm_id: "" }));
+    }
+  }, [bgms, bgmsQuery.data, config.bgm_id]);
+
+  // BGM 音量默认值：沿用项目音频配置（audio-config 真源），用户拖动后不再覆盖。
   const audioConfigQuery = useQuery({
     queryKey: queryKeys.audioConfig(projectId ?? ""),
     queryFn: () => api.audio.getConfig(projectId!),
@@ -89,6 +123,7 @@ export default function CompositionPage() {
     retry: 1,
   });
   useEffect(() => {
+    if (bgmVolumeDirty) return;
     const audioConfig = audioConfigQuery.data;
     if (audioConfig && typeof audioConfig.bgm_volume === "number") {
       setConfig((prev) =>
@@ -97,7 +132,7 @@ export default function CompositionPage() {
           : { ...prev, bgm_volume: audioConfig.bgm_volume },
       );
     }
-  }, [audioConfigQuery.data]);
+  }, [audioConfigQuery.data, bgmVolumeDirty]);
   useEffect(() => {
     if (audioConfigQuery.error) {
       console.warn("项目音频配置读取失败，已使用默认 BGM 音量：", audioConfigQuery.error);
@@ -125,6 +160,11 @@ export default function CompositionPage() {
       return;
     }
 
+    const parsedCrossfade = Number.parseFloat(crossfadeText);
+    const effectiveCrossfade = Number.isFinite(parsedCrossfade)
+      ? Math.min(5, Math.max(0.1, parsedCrossfade))
+      : config.crossfade_seconds;
+
     setComposing(true);
 
     try {
@@ -134,6 +174,9 @@ export default function CompositionPage() {
         burn_subtitles: config.burn_subtitles,
         bgm_id: config.bgm_id || undefined,
         bgm_volume: config.bgm_volume,
+        allow_partial: config.allow_partial,
+        crossfade: config.crossfade,
+        crossfade_seconds: config.crossfade ? effectiveCrossfade : undefined,
         anime_cadence: config.anime_cadence,
       });
 
@@ -241,9 +284,9 @@ export default function CompositionPage() {
   };
 
   return (
-    <div className="mx-auto max-w-5xl">
+    <div>
       <PageHeader
-        eyebrow="Step 07 / Composition"
+        eyebrow="Step 06 / Composition"
         title="最终合成"
         description="生成完整的章节视频（包含配音、BGM、字幕）"
       />
@@ -256,77 +299,162 @@ export default function CompositionPage() {
           视频合成初始化失败：{loadError}
         </div>
       ) : null}
-      {/* 章节选择 */}
-      <div className="bg-paper rounded-card border border-black/[0.06] shadow-card p-5 mb-6 dark:border-white/10 dark:bg-[#101010]">
-        <h2 className="text-lg font-semibold mb-4">选择章节</h2>
-        <select
-          value={selectedChapter}
-          onChange={(e) => setSelectedChapter(e.target.value)}
-          className="h-11 w-full rounded-2xl border border-black/10 bg-black/[0.02] px-4 text-sm text-ink outline-none transition focus:border-vermilion focus:ring-2 focus:ring-vermilion/15 dark:border-white/10 dark:bg-white/5"
-        >
-          <option value="">请选择章节</option>
-          {chapters.map(chapter => (
-            <option key={chapter.id} value={chapter.id}>
-              第 {chapter.chapter_no} 章 - {chapter.title || "（无标题）"}
-            </option>
-          ))}
-        </select>
-      </div>
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1.12fr)_minmax(340px,0.88fr)]">
+        <div className="space-y-6">
+          {/* 章节选择 */}
+          <div className="rounded-card border border-black/[0.07] bg-paper p-5 shadow-apple dark:border-white/[0.09] dark:bg-[#11141B] dark:shadow-appleDark">
+            <h2 className="text-lg font-semibold mb-4">选择章节</h2>
+            <select
+              value={selectedChapter}
+              onChange={(e) => setSelectedChapter(e.target.value)}
+              className="h-11 w-full rounded-field border border-black/10 bg-black/[0.02] px-4 text-sm text-ink outline-none transition focus:border-vermilion focus:bg-paper focus:ring-2 focus:ring-vermilion/15 dark:border-white/12 dark:bg-white/[0.04]"
+            >
+              <option value="">请选择章节</option>
+              {chapters.map(chapter => {
+                const title = (chapter.title || "").trim();
+                const label = !title
+                  ? `第 ${chapter.chapter_no} 章`
+                  : /^第\s*\d+\s*章/.test(title)
+                    ? title
+                    : `第 ${chapter.chapter_no} 章 - ${title}`;
+                return (
+                  <option key={chapter.id} value={chapter.id}>
+                    {label}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
 
-      {/* 合成配置 */}
-      {selectedChapter && (
-        <div className="bg-paper rounded-card border border-black/[0.06] shadow-card p-5 mb-6 dark:border-white/10 dark:bg-[#101010]">
-          <h2 className="text-lg font-semibold mb-4">合成配置</h2>
+          {/* 合成配置 */}
+          {selectedChapter && (
+            <div className="rounded-card border border-black/[0.07] bg-paper p-5 shadow-apple dark:border-white/[0.09] dark:bg-[#11141B] dark:shadow-appleDark">
+              <h2 className="text-lg font-semibold mb-4">合成配置</h2>
 
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium mb-2">分辨率</label>
-              <div className="flex gap-4">
-                {["720p", "1080p", "4k"].map(res => (
-                  <label key={res} className="flex items-center gap-2">
-                    <input
-                      type="radio"
-                      checked={config.resolution === res}
-                      onChange={() => setConfig(prev => ({ ...prev, resolution: res as CompositionConfig["resolution"] }))}
-                    />
-                    <span>{res}</span>
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium mb-2">分辨率</label>
+                  <div className="flex gap-4">
+                    {["720p", "1080p", "4k"].map(res => (
+                      <label key={res} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <input
+                          type="radio"
+                          className="h-4 w-4 accent-vermilion"
+                          checked={config.resolution === res}
+                          onChange={() => setConfig(prev => ({ ...prev, resolution: res as CompositionConfig["resolution"] }))}
+                        />
+                        <span>{res}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-vermilion"
+                    checked={config.include_audio}
+                    onChange={(e) => setConfig(prev => ({ ...prev, include_audio: e.target.checked }))}
+                  />
+                  <label className="text-sm font-medium">包含配音</label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-vermilion"
+                    checked={config.burn_subtitles}
+                    onChange={(e) => setConfig(prev => ({ ...prev, burn_subtitles: e.target.checked }))}
+                  />
+                  <label className="text-sm font-medium">烧录字幕</label>
+                </div>
+
+                <div className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    id="anime-cadence"
+                    checked={config.anime_cadence}
+                    onChange={(e) => setConfig(prev => ({ ...prev, anime_cadence: e.target.checked }))}
+                    className="mt-0.5 h-4 w-4 accent-vermilion"
+                  />
+                  <label htmlFor="anime-cadence" className="text-sm">
+                    <span className="font-medium">动画节奏化（去 AI 味）</span>
+                    <span className="block text-xs text-muted mt-0.5">
+                      成片抽帧到 12fps 模拟手绘张数感，并叠加轻微颗粒，降低视频顺滑塑料感
+                    </span>
                   </label>
-                ))}
-              </div>
-            </div>
+                </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={config.include_audio}
-                onChange={(e) => setConfig(prev => ({ ...prev, include_audio: e.target.checked }))}
-              />
-              <label className="text-sm font-medium">包含配音</label>
-            </div>
+                <div className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    id="allow-partial"
+                    checked={config.allow_partial}
+                    onChange={(e) => setConfig(prev => ({ ...prev, allow_partial: e.target.checked }))}
+                    className="mt-0.5 h-4 w-4 accent-vermilion"
+                  />
+                  <label htmlFor="allow-partial" className="text-sm">
+                    <span className="font-medium">允许部分合成</span>
+                    <span className="block text-xs text-muted mt-0.5">
+                      开启后将自动跳过尚未生成视频的分镜并合成已完成的镜头
+                    </span>
+                  </label>
+                </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={config.burn_subtitles}
-                onChange={(e) => setConfig(prev => ({ ...prev, burn_subtitles: e.target.checked }))}
-              />
-              <label className="text-sm font-medium">烧录字幕</label>
-            </div>
-
-            <div className="flex items-start gap-2">
-              <input
-                type="checkbox"
-                id="anime-cadence"
-                checked={config.anime_cadence}
-                onChange={(e) => setConfig(prev => ({ ...prev, anime_cadence: e.target.checked }))}
-                className="mt-0.5"
-              />
-              <label htmlFor="anime-cadence" className="text-sm">
-                <span className="font-medium">动画节奏化（去 AI 味）</span>
-                <span className="block text-xs text-muted mt-0.5">
-                  成片抽帧到 12fps 模拟手绘张数感，并叠加轻微颗粒，降低视频顺滑塑料感
-                </span>
-              </label>
+                <div className="space-y-2">
+                  <div className="flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      id="crossfade-enabled"
+                      checked={config.crossfade}
+                      onChange={(e) => setConfig(prev => ({ ...prev, crossfade: e.target.checked }))}
+                      className="mt-0.5 h-4 w-4 accent-vermilion"
+                    />
+                    <label htmlFor="crossfade-enabled" className="text-sm">
+                      <span className="font-medium">启用镜头淡入淡出转场</span>
+                      <span className="block text-xs text-muted mt-0.5">
+                        在相邻镜间插入交叉溶解转场，字幕时间轴会自动同步前移
+                      </span>
+                    </label>
+                  </div>
+              {config.crossfade && (
+                <div className="ml-6 flex items-center gap-3">
+                  <label htmlFor="crossfade-seconds" className="text-xs font-medium text-muted">
+                    转场时长（秒）
+                  </label>
+                  <input
+                    id="crossfade-seconds"
+                    type="number"
+                    min="0.1"
+                    max="5"
+                    step="0.1"
+                    value={crossfadeText}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setCrossfadeText(raw);
+                      const val = Number.parseFloat(raw);
+                      if (Number.isFinite(val)) {
+                        setConfig((prev) => ({
+                          ...prev,
+                          crossfade_seconds: Math.min(5, Math.max(0.1, val)),
+                        }));
+                      }
+                    }}
+                    onBlur={() => {
+                      const val = Number.parseFloat(crossfadeText);
+                      const clamped = Number.isFinite(val)
+                        ? Math.min(5, Math.max(0.1, val))
+                        : config.crossfade_seconds;
+                      setConfig((prev) => ({
+                        ...prev,
+                        crossfade_seconds: clamped,
+                      }));
+                      setCrossfadeText(String(clamped));
+                    }}
+                    className="h-9 w-24 rounded-xl border border-black/10 bg-black/[0.02] px-3 text-sm text-ink outline-none focus:border-vermilion dark:border-white/10 dark:bg-white/5"
+                  />
+                </div>
+              )}
             </div>
 
             <div>
@@ -356,7 +484,10 @@ export default function CompositionPage() {
                 <option value="">无</option>
                 {bgms.map(bgm => (
                   <option key={bgm.id} value={bgm.id}>
-                    {bgm.name} {bgm.duration_sec && `(${bgm.duration_sec.toFixed(0)}s)`}
+                    {bgm.name}
+                    {bgm.duration_sec != null && bgm.duration_sec > 0
+                      ? ` (${bgm.duration_sec.toFixed(0)}s)`
+                      : ""}
                   </option>
                 ))}
               </select>
@@ -389,48 +520,82 @@ export default function CompositionPage() {
                   max="1"
                   step="0.1"
                   value={config.bgm_volume}
-                  onChange={(e) => setConfig(prev => ({ ...prev, bgm_volume: parseFloat(e.target.value) }))}
-                  className="w-full"
+                  onChange={(e) => {
+                    setBgmVolumeDirty(true);
+                    setConfig(prev => ({ ...prev, bgm_volume: parseFloat(e.target.value) }));
+                  }}
+                  className="w-full accent-vermilion"
                 />
               </div>
             )}
           </div>
 
           <div className="mt-6 flex flex-wrap items-center gap-3">
-            <button
+            <Button
+              type="button"
+              variant="primary"
+              busy={composing}
               onClick={handleCompose}
               disabled={composing || !selectedChapter}
-              className="bg-vermilion text-white px-6 py-2 rounded-full hover:bg-brand-hover disabled:bg-black/10 dark:disabled:bg-white/10 disabled:cursor-not-allowed"
             >
               {composing ? "创建中..." : "开始合成"}
-            </button>
-            <button
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              busy={exportingSRT}
               onClick={() => void handleExportSRT()}
               disabled={exportingSRT || !selectedChapter}
-              className="px-6 py-2 rounded-full border border-line bg-paper text-sm hover:bg-black/5 disabled:cursor-not-allowed disabled:text-muted dark:hover:bg-white/10"
             >
               {exportingSRT ? "导出中..." : "导出字幕 SRT"}
-            </button>
+            </Button>
           </div>
         </div>
       )}
-
-      {/* 合成记录读取失败（章节缺失等）单独展示，不与初始化失败混淆。 */}
-      {compositionError ? (
-        <div
-          role="alert"
-          className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200"
-        >
-          合成记录读取失败：{compositionError}
         </div>
-      ) : null}
-      {/* 合成状态 */}
-      {compositionStatus && (
-        <div className="bg-paper rounded-card border border-black/[0.06] shadow-card p-5 dark:border-white/10 dark:bg-[#101010]">
-          <h2 className="text-lg font-semibold mb-4">合成状态</h2>
 
+        <div className="space-y-5 xl:sticky xl:top-24">
+          {/* 合成记录读取失败（章节缺失等）单独展示，不与初始化失败混淆。 */}
+          {compositionError ? (
+            <div
+              role="alert"
+              className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-200"
+            >
+              合成记录读取失败：{compositionError}
+            </div>
+          ) : null}
+          {!compositionStatus && !compositionError ? (
+            <div className="rounded-card border border-dashed border-black/15 bg-paper/60 p-6 dark:border-white/15 dark:bg-[#11141B]/60">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-vermilion">
+                Render preview
+              </p>
+              <h2 className="mt-1.5 text-base font-semibold text-ink">
+                成片预览与导出区
+              </h2>
+              <p className="mt-2 text-sm leading-6 text-muted">
+                在左侧确认分辨率、音轨与转场配置后点击「开始合成」，生成进度、最终成片播放器与下载入口会实时显示在这里。
+              </p>
+            </div>
+          ) : null}
+      {/* 合成状态 */}
+      {compositionStatus && (() => {
+        const isCompositionRunning = [
+          "queued",
+          "running",
+          "waiting_provider",
+          "downloading",
+          "processing",
+        ].includes(compositionStatus.status);
+        const statusBody = (
           <div className="space-y-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
+              {isCompositionRunning ? (
+                <SafeThinkingOrb state="composing" size={20} isDark={dark} />
+              ) : null}
+              <h2 className="text-lg font-semibold">合成状态</h2>
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
               <span className="text-sm font-medium">状态:</span>
               <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
                 compositionStatus.status === "completed"
@@ -439,7 +604,7 @@ export default function CompositionPage() {
                   ? "bg-red-100 text-red-700"
                   : compositionStatus.status === "cancelled" || compositionStatus.status === "interrupted"
                   ? "bg-canvas/70 dark:bg-white/[0.06] text-muted"
-                  : "bg-yellow-100 text-yellow-700"
+                  : "bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300"
               }`}>
                 {compositionStatus.status === "completed" ? "已完成" :
                  compositionStatus.status === "failed" ? "失败" :
@@ -461,27 +626,37 @@ export default function CompositionPage() {
               </div>
             )}
 
-            {compositionStatus.file_path && compositionStatus.status === "completed" && (
+            {(compositionStatus.media_url || compositionStatus.file_path) &&
+              compositionStatus.status === "completed" && (
               <div className="mt-4">
-                {/* 项目内相对路径 → resolveMediaUrl 统一入口（路径清洗，避免手工拼接越界） */}
+                {/* 项目内相对路径 → resolveMediaUrl 统一入口（带版本号防浏览器命中旧成片缓存） */}
                 {(() => {
-                  const compositionMediaUrl = resolveMediaUrl(
-                    `${projectId}/${compositionStatus.file_path}`,
+                  const baseUrl = resolveMediaUrl(
+                    compositionStatus.media_url ||
+                      `${projectId}/${compositionStatus.file_path}`,
                   );
+                  const versionTag =
+                    compositionStatus.updated_at || compositionStatus.id || "";
+                  const compositionMediaUrl = versionTag
+                    ? `${baseUrl}?v=${encodeURIComponent(versionTag)}`
+                    : baseUrl;
                   return (
                     <>
                       <video
+                        key={`${compositionStatus.id}:${compositionStatus.updated_at ?? ""}`}
                         controls
                         src={compositionMediaUrl}
                         className="w-full max-w-2xl rounded-2xl border border-black/[0.06] dark:border-white/10"
                       />
-                      <a
-                        href={compositionMediaUrl}
-                        download
-                        className="inline-block bg-emerald-500 text-white px-6 py-2 rounded-full hover:bg-emerald-600"
-                      >
-                        下载成品视频
-                      </a>
+                      <div className="mt-3">
+                        <a
+                          href={compositionMediaUrl}
+                          download
+                          className="inline-block rounded-full bg-emerald-600 px-6 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                        >
+                          下载成品视频
+                        </a>
+                      </div>
                     </>
                   );
                 })()}
@@ -497,36 +672,58 @@ export default function CompositionPage() {
               </p>
             )}
           </div>
+        );
+
+        if (isCompositionRunning) {
+          return (
+            /* 同屏最多激活 1 组 BorderBeam：顶部全局任务条已点亮时此处静面降级 */
+            <SafeBorderBeam
+              active={!hasGlobalBorderBeam}
+              isDark={dark}
+              size="md"
+              colorVariant="ocean"
+              className="rounded-card"
+            >
+              <div className="rounded-card border border-vermilion/25 bg-paper p-5 shadow-card dark:border-vermilion/35 dark:bg-[#111520]">
+                {statusBody}
+              </div>
+            </SafeBorderBeam>
+          );
+        }
+
+        if (compositionStatus.status === "completed") {
+          return (
+            <GlassCard
+              blur={2}
+              tint={dark ? 0.62 : 0.88}
+              className="glass-card-fallback rounded-card p-5"
+            >
+              {statusBody}
+            </GlassCard>
+          );
+        }
+
+        return (
+          <div className="rounded-card border border-black/[0.07] bg-paper p-5 shadow-card dark:border-white/10 dark:bg-[#11141B]">
+            {statusBody}
+          </div>
+        );
+      })()}
         </div>
-      )}
+      </div>
 
       {/* 删除 BGM 确认弹窗 */}
-      <Modal
+      <ConfirmModal
         open={confirmDeleteBgm !== null}
         onClose={() => setConfirmDeleteBgmId(null)}
+        onConfirm={() => void handleConfirmDeleteBGM()}
         title="删除 BGM"
         description={confirmDeleteBgm ? `确定删除「${confirmDeleteBgm.name}」？` : undefined}
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteBgmId(null)}
-              className="px-4 py-2 rounded-full border border-line bg-paper text-sm hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleConfirmDeleteBGM()}
-              className="px-4 py-2 rounded-full bg-red-500 text-white text-sm hover:bg-red-600"
-            >
-              删除
-            </button>
-          </>
-        }
+        confirmText="删除"
+        confirmVariant="danger"
       >
         <p className="text-sm text-muted">删除后无法恢复。</p>
-      </Modal>
+      </ConfirmModal>
     </div>
   );
 }

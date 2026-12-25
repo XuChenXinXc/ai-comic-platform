@@ -582,7 +582,11 @@ def test_复核返回包含上下文多段编号超集_允许通过(extraction_c
                 return StoryReviewOutput(checked_refs=["P001", "P002", "P003"], issues=[])
             return schema.model_validate(_content())
 
-    monkeypatch.setattr(s["writing"], "_provider", lambda _id: (Provider(), {"adapter": "mock", "params": {}}))
+    monkeypatch.setattr(
+        s["writing"],
+        "_provider",
+        lambda _id: (Provider(), {"adapter": "mock", "params": {}}),
+    )
     saved = s["writing"].update_screenplay(s["chapter"]["id"], {
         "content": _content(), "status": "confirmed",
     })
@@ -601,7 +605,11 @@ def test_复核返回未带前导零段落号_归一化后允许通过(extractio
                 return StoryReviewOutput(checked_refs=["P1"], issues=[])
             return schema.model_validate(_content())
 
-    monkeypatch.setattr(s["writing"], "_provider", lambda _id: (Provider(), {"adapter": "mock", "params": {}}))
+    monkeypatch.setattr(
+        s["writing"],
+        "_provider",
+        lambda _id: (Provider(), {"adapter": "mock", "params": {}}),
+    )
     saved = s["writing"].update_screenplay(s["chapter"]["id"], {
         "content": _content(), "status": "confirmed",
     })
@@ -629,7 +637,11 @@ def test_复核漏检段落经重试补全_确认成功(extraction_chain_service
                 return StoryReviewOutput(checked_refs=["P002"], issues=[])
             return schema.model_validate(_content(source_refs=["P001", "P002"]))
 
-    monkeypatch.setattr(s["writing"], "_provider", lambda _id: (Provider(), {"adapter": "mock", "params": {}}))
+    monkeypatch.setattr(
+        s["writing"],
+        "_provider",
+        lambda _id: (Provider(), {"adapter": "mock", "params": {}}),
+    )
     saved = s["writing"].update_screenplay(s["chapter"]["id"], {
         "content": _content(source_refs=["P001", "P002"]), "status": "confirmed",
     })
@@ -647,7 +659,11 @@ def test_跳过复核强制确认_直接置为confirmed(extraction_chain_service
             calls.append(values)
             raise AssertionError("跳过复核时不应调用模型服务")
 
-    monkeypatch.setattr(s["writing"], "_provider", lambda _id: (Provider(), {"adapter": "mock", "params": {}}))
+    monkeypatch.setattr(
+        s["writing"],
+        "_provider",
+        lambda _id: (Provider(), {"adapter": "mock", "params": {}}),
+    )
     saved = s["writing"].update_screenplay(s["chapter"]["id"], {
         "content": _content(), "status": "confirmed", "skip_review": True,
     })

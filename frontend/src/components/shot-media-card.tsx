@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { api, mediaUrl, queryKeys } from "../api/client";
+import { useInViewOnce } from "../hooks/use-in-view-once";
 import { formatError, parseJson } from "../lib/utils";
 import type {
   Asset,
@@ -40,6 +41,7 @@ export function ShotMediaCard({
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
+  const { ref: cardRef, inView } = useInViewOnce<HTMLDivElement>();
   const basePrompt = kind === "keyframe" ? shot.image_prompt : shot.video_prompt;
   const overridePrompt =
     kind === "keyframe"
@@ -67,19 +69,26 @@ export function ShotMediaCard({
     kind === "keyframe"
       ? queryKeys.keyframes(shot.id)
       : queryKeys.videos(shot.id);
+  // 首屏前 3 镜或已有当前媒体版本时直接加载，避免 1280x720 视口下 Stage 02/03 卡片
+  // 位于折叠线下方导致永远不触发版本拉取与渲染；其余长列表分镜仍按视口懒加载。
+  const shouldLoadMedia =
+    inView ||
+    shot.shot_order <= 3 ||
+    Boolean(shot.current_keyframe || shot.current_video);
   const query = useQuery({
     queryKey,
     queryFn: () =>
       kind === "keyframe"
         ? api.shots.keyframes.list(shot.id)
         : api.shots.videos.list(shot.id),
+    enabled: shouldLoadMedia,
   });
   const keyframesQuery = useQuery({
     queryKey: queryKeys.keyframes(shot.id),
     queryFn: () => api.shots.keyframes.list(shot.id),
     // P1-7：关键帧查询常开（keyframe 卡与 video 卡共享同一 queryKey，
     // TanStack 按键去重只发一次请求），禁用态以 isLoading 区分“未知/确无”。
-    enabled: true,
+    enabled: shouldLoadMedia,
   });
 
   useEffect(() => {
@@ -242,9 +251,14 @@ export function ShotMediaCard({
     : missingAssetReference
       ? `素材参考图未就绪（${missingReferenceLabels.join("、")}），图片和视频生成暂不可用；请先到素材库为这些素材生成或上传图片。`
       : "";
-  const currentKeyframe = (keyframesQuery.data || []).find(
-    (version) => version.is_current && version.status === "completed",
-  ) || shot.current_keyframe;
+  const currentKeyframe =
+    keyframesQuery.data !== undefined
+      ? keyframesQuery.data.find(
+          (version) => version.is_current && version.status === "completed",
+        )
+      : shot.current_keyframe?.status === "completed"
+        ? shot.current_keyframe
+        : undefined;
   const promptMissing =
     !prompt.trim();
   // P1-7：关键帧加载中 = 状态未知（不禁用追加校验提示，允许查看/重试）；
@@ -254,7 +268,8 @@ export function ShotMediaCard({
     kind === "video" && !keyframesUnknown && !currentKeyframe;
 
   return (
-    <Card id={anchorId} className="overflow-hidden shadow-none">
+    <div ref={cardRef}>
+      <Card id={anchorId} className="overflow-hidden shadow-none">
       <div className="flex flex-col gap-3 border-b border-line px-5 py-4 sm:flex-row sm:items-start sm:justify-between">
         {embedded ? (
           <div>
@@ -475,6 +490,7 @@ export function ShotMediaCard({
           ) : null}
         </div>
       </div>
-    </Card>
+      </Card>
+    </div>
   );
 }

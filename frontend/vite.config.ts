@@ -1,5 +1,5 @@
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig } from "vitest/config";
 
 const backendUrl = process.env.VITE_BACKEND_URL || "http://127.0.0.1:8012";
 
@@ -22,10 +22,27 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ["react", "react-dom", "react-router"],
-          query: ["@tanstack/react-query"],
-          icons: ["lucide-react"],
+        manualChunks(rawId) {
+          const id = rawId.replace(/\\/g, "/");
+          if (!id.includes("/node_modules/")) return undefined;
+          if (id.includes("/@tanstack/react-query/")) return "query";
+          if (id.includes("/lucide-react/")) return "icons";
+          if (
+            id.includes("/border-beam/") ||
+            id.includes("/thinking-orbs/") ||
+            id.includes("/bot-avatars/") ||
+            id.includes("/voice-glow/")
+          ) {
+            return "ai-visuals";
+          }
+          if (
+            id.includes("/motion/") ||
+            id.includes("/motion-dom/") ||
+            id.includes("/motion-utils/")
+          ) {
+            return "motion";
+          }
+          return undefined;
         },
       },
     },

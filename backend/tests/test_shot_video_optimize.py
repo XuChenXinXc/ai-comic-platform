@@ -47,9 +47,15 @@ class CapturingTextProvider:
 
     async def generate_json(self, **values: Any) -> Any:
         self.calls.append(values)
+        import re
+
+        user_prompt = str(values.get("user_prompt") or "")
+        original_section = user_prompt.split("当前视频提示词：", 1)[-1]
+        ref_tokens = list(dict.fromkeys(re.findall(r"@Image\d+", original_section)))
+        ref_prefix = f"以{'、'.join(ref_tokens)}为视觉基准，" if ref_tokens else ""
         return ShotVideoPromptOptimizeOutput(
             prompt=(
-                "少年先向前走，随后停下观察，接近结尾时视线转向画外。"
+                f"{ref_prefix}少年先向前走，随后停下观察，接近结尾时视线转向画外。"
                 "机位固定，画面变化由人物动作推动。"
             )
         )
@@ -347,9 +353,11 @@ def test_handle_video_prompt_optimize_batch_writes_overrides(
     assert result["total"] == 2
     assert result["succeeded"] == 2
     assert result["failed"] == 0
-    # 两个分镜的 override 都已写入自然语言优化结果
+    # 两个分镜的 override 都已写入自然语言优化结果，并保留 @Image1 关键帧锚点
     assert "先向前走" in service.get(shot["id"])["video_prompt_override"]
+    assert "@Image1" in service.get(shot["id"])["video_prompt_override"]
     assert "先向前走" in service.get(shot2["id"])["video_prompt_override"]
+    assert "@Image1" in service.get(shot2["id"])["video_prompt_override"]
     assert "0-2秒" not in service.get(shot["id"])["video_prompt_override"]
     # 原始 video_prompt 保留，未被覆盖
     assert service.get(shot["id"])["video_prompt"] == "0-2秒：少年向前走；2-5秒：停下观察。"

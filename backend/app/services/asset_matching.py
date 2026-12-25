@@ -54,9 +54,11 @@ def names_match(left: str, right: str, asset_type: str | None = None) -> bool:
         return True
     # 仅单侧带归属前缀时剥离本体比较，避免两个不同归属者的同类物品被误合并
     if "的" in left_text and "的" not in right_text:
-        if normalize_label(normalize_prop_name(left_text.split("的")[-1])) == right_clean:
+        left_tail = normalize_label(normalize_prop_name(left_text.split("的")[-1]))
+        if left_tail and right_clean and left_tail == right_clean:
             return True
     elif "的" in right_text and "的" not in left_text:
-        if normalize_label(normalize_prop_name(right_text.split("的")[-1])) == left_clean:
+        right_tail = normalize_label(normalize_prop_name(right_text.split("的")[-1]))
+        if right_tail and left_clean and right_tail == left_clean:
             return True
     return False

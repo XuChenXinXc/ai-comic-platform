@@ -4,6 +4,7 @@
 """
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -12,7 +13,7 @@ from sqlalchemy import delete, insert, select
 from app.db import Database, db
 from app.models.tables import shot, shot_audio, shot_subtitle
 from app.services.errors import bad_request, not_found
-from app.services.utils import json_dumps, new_id, row_dict, utc_now
+from app.services.utils import json_dumps, json_loads, new_id, row_dict, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -21,14 +22,13 @@ def effective_crossfade_seconds(
     durations: Sequence[float],
     crossfade_seconds: float,
 ) -> float:
-    """实际使用的叠化时长：单段不叠化，且不能超过最短素材的一半。
-
-    该公式与合成服务的 xfade 链保持一致，字幕与音轨时间轴共用，
-    避免两边各自实现导致漂移。
-    """
+    """实际使用的叠化时长：单段不叠化，且不超过最短素材的一半；极短镜头自动关闭。"""
     if len(durations) < 2:
         return 0.0
-    return max(0.1, min(float(crossfade_seconds), min(durations) / 2))
+    min_duration = float(min(durations))
+    if min_duration <= 0.2:
+        return 0.0
+    return min(max(0.1, float(crossfade_seconds)), min_duration / 2)
 
 
 def shot_start_offsets(
@@ -60,38 +60,103 @@ class SubtitleService:
     def generate_subtitle_from_audio(
         self, shot_id: str, *, dialogue_line_id: str | None = None
     ) -> list[dict[str, Any]]:
-        """根据配音自动生成字幕时间轴（按行槽查询配音）。
+        """根据配音自动生成字幕时间轴。
 
-        【已废弃】legacy 单句入口：仅保留兼容旧调用方，新代码请使用
-        行级配音 + save_subtitles 按行保存。一镜多对白时逐行调用本方法，
-        不要共用一条字幕覆盖整镜。
+        - 显式传入 dialogue_line_id 时只生成该行字幕（并累加前置行时长避免重叠）；
+        - 未传 dialogue_line_id 时优先按所有行级当前配音依次生成连续字幕，
+          无行级配音时回退 legacy 单镜槽。
         """
         with self.database.engine.connect() as connection:
-            # 获取分镜配音（按行槽查：行级传行 ID，legacy 查 NULL 槽）
-            conditions = [shot_audio.c.shot_id == shot_id, shot_audio.c.is_current == 1]
-            if dialogue_line_id is None:
-                conditions.append(shot_audio.c.dialogue_line_id.is_(None))
-            else:
-                conditions.append(shot_audio.c.dialogue_line_id == dialogue_line_id)
-            audio_record = connection.execute(
-                select(shot_audio).where(*conditions)
-            ).first()
+            if dialogue_line_id is not None:
+                line_records = connection.execute(
+                    select(shot_audio)
+                    .where(
+                        shot_audio.c.shot_id == shot_id,
+                        shot_audio.c.is_current == 1,
+                        shot_audio.c.status == "completed",
+                        shot_audio.c.dialogue_line_id.is_not(None),
+                    )
+                    .order_by(shot_audio.c.line_order, shot_audio.c.version_no.desc())
+                ).fetchall()
+                offset = 0.0
+                target_dict: dict[str, Any] | None = None
+                for rec in line_records:
+                    rec_dict = row_dict(rec)
+                    if rec_dict is None:
+                        continue
+                    if rec_dict.get("dialogue_line_id") == dialogue_line_id:
+                        target_dict = rec_dict
+                        break
+                    offset += max(0.0, float(rec_dict.get("duration_sec") or 0.0))
+                if target_dict is None:
+                    raise not_found(f"分镜未生成该对白行配音：{shot_id}")
+                duration_sec = float(target_dict.get("duration_sec") or 0.0)
+                if duration_sec <= 0:
+                    raise bad_request("配音时长无效，无法生成字幕")
+                return [
+                    {
+                        "text": target_dict["dialogue_text"],
+                        "start_time": round(offset, 3),
+                        "end_time": round(offset + duration_sec, 3),
+                        "style_preset": "default",
+                        "dialogue_line_id": dialogue_line_id,
+                        "audio_id": target_dict["id"],
+                    }
+                ]
 
+            line_records = connection.execute(
+                select(shot_audio)
+                .where(
+                    shot_audio.c.shot_id == shot_id,
+                    shot_audio.c.is_current == 1,
+                    shot_audio.c.status == "completed",
+                    shot_audio.c.dialogue_line_id.is_not(None),
+                )
+                .order_by(shot_audio.c.line_order, shot_audio.c.version_no.desc())
+            ).fetchall()
+            if line_records:
+                subtitle_data: list[dict[str, Any]] = []
+                cursor = 0.0
+                for rec in line_records:
+                    rec_dict = row_dict(rec)
+                    if rec_dict is None:
+                        continue
+                    duration_sec = float(rec_dict.get("duration_sec") or 0.0)
+                    if duration_sec <= 0:
+                        continue
+                    text = str(rec_dict.get("dialogue_text") or "").strip()
+                    if text:
+                        subtitle_data.append(
+                            {
+                                "text": text,
+                                "start_time": round(cursor, 3),
+                                "end_time": round(cursor + duration_sec, 3),
+                                "style_preset": "default",
+                                "dialogue_line_id": rec_dict.get("dialogue_line_id"),
+                                "audio_id": rec_dict.get("id"),
+                            }
+                        )
+                    cursor += duration_sec
+                if not subtitle_data:
+                    raise bad_request("配音时长无效，无法生成字幕")
+                return subtitle_data
+
+            audio_record = connection.execute(
+                select(shot_audio).where(
+                    shot_audio.c.shot_id == shot_id,
+                    shot_audio.c.is_current == 1,
+                    shot_audio.c.status == "completed",
+                    shot_audio.c.dialogue_line_id.is_(None),
+                )
+            ).first()
             if audio_record is None:
                 raise not_found(f"分镜未生成配音：{shot_id}")
-
             audio_dict = row_dict(audio_record)
             dialogue_text = audio_dict["dialogue_text"]
-            duration_sec = audio_dict.get("duration_sec", 0)
-
-            if not duration_sec or duration_sec <= 0:
+            duration_sec = float(audio_dict.get("duration_sec") or 0.0)
+            if duration_sec <= 0:
                 raise bad_request("配音时长无效，无法生成字幕")
-
-            # 简单策略:整句字幕,从 0 到 duration_sec
-            # TODO(#1): 更精细的策略可以调用语音识别 API 获取时间戳
-            # 当前使用均分策略足够满足 V1 需求,V2 优化为精确对齐
-            # 改进方案:集成 Azure Speech / 阿里云 / 讯飞语音识别 API
-            subtitle_data = [
+            return [
                 {
                     "text": dialogue_text,
                     "start_time": 0.0,
@@ -99,8 +164,6 @@ class SubtitleService:
                     "style_preset": "default",
                 }
             ]
-
-        return subtitle_data
 
     def save_subtitles(
         self,
@@ -116,6 +179,10 @@ class SubtitleService:
         有行 ID（顶层参数或单条目内 dialogue_line_id）时只删除该行旧字幕，
         并写入 dialogue_line_id + audio_id + provenance_json，不触碰其他行。
         """
+        normalized_items = [
+            item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            for item in subtitles
+        ]
         with self.database.engine.begin() as connection:
             # 检查分镜是否存在
             shot_record = connection.execute(
@@ -125,22 +192,24 @@ class SubtitleService:
                 raise not_found(f"分镜不存在：{shot_id}")
 
             line_scoped = dialogue_line_id is not None or any(
-                isinstance(item, dict) and item.get("dialogue_line_id")
-                for item in subtitles
+                bool(item.get("dialogue_line_id")) for item in normalized_items
             )
             if not line_scoped:
                 # 旧行为：删除旧字幕
                 connection.execute(delete(shot_subtitle).where(shot_subtitle.c.shot_id == shot_id))
             else:
-                # 按行删除：只删本次涉及的行槽旧字幕
+                # 按行删除：只删本次涉及的行槽旧字幕（混合含 NULL 槽时一并清理）
                 line_ids: list[str] = []
+                has_null_line = False
                 if dialogue_line_id is not None:
                     line_ids.append(dialogue_line_id)
-                for item in subtitles:
-                    if isinstance(item, dict):
-                        lid = item.get("dialogue_line_id")
-                        if lid and lid not in line_ids:
+                for item in normalized_items:
+                    lid = item.get("dialogue_line_id") or dialogue_line_id
+                    if lid:
+                        if str(lid) not in line_ids:
                             line_ids.append(str(lid))
+                    else:
+                        has_null_line = True
                 for lid in line_ids:
                     connection.execute(
                         delete(shot_subtitle).where(
@@ -148,29 +217,27 @@ class SubtitleService:
                             shot_subtitle.c.dialogue_line_id == lid,
                         )
                     )
+                if has_null_line:
+                    connection.execute(
+                        delete(shot_subtitle).where(
+                            shot_subtitle.c.shot_id == shot_id,
+                            shot_subtitle.c.dialogue_line_id.is_(None),
+                        )
+                    )
 
             # 插入新字幕
             now = utc_now()
-            for subtitle_item in subtitles:
+            for subtitle_item in normalized_items:
                 subtitle_id = new_id("subtitle")
-                item_line_id = (
-                    subtitle_item.get("dialogue_line_id")
-                    if isinstance(subtitle_item, dict)
-                    else None
-                ) or dialogue_line_id
-                item_audio_id = (
-                    subtitle_item.get("audio_id")
-                    if isinstance(subtitle_item, dict)
-                    else None
-                ) or audio_id
-                item_provenance = (
-                    subtitle_item.get("provenance")
-                    if isinstance(subtitle_item, dict)
-                    and subtitle_item.get("provenance") is not None
-                    else subtitle_item.get("provenance_json")
-                    if isinstance(subtitle_item, dict)
-                    else None
-                )
+                item_line_id = subtitle_item.get("dialogue_line_id") or dialogue_line_id
+                item_audio_id = subtitle_item.get("audio_id") or audio_id
+                item_provenance = subtitle_item.get("provenance")
+                if item_provenance is None:
+                    raw_prov = subtitle_item.get("provenance_json")
+                    if isinstance(raw_prov, str):
+                        item_provenance = json_loads(raw_prov, {})
+                    else:
+                        item_provenance = raw_prov
                 if item_provenance is None:
                     item_provenance = provenance
                 values: dict[str, Any] = {
@@ -263,21 +330,37 @@ class SubtitleService:
             srt_content = []
             subtitle_index = 1
 
-            for (shot_record, _shot_duration), shot_offset in zip(
+            for (shot_record, shot_duration), shot_offset in zip(
                 participants, offsets, strict=True
             ):
-                # 获取该分镜的字幕
+                # 获取该分镜的字幕（按起始时间 + id 稳定排序）
                 subtitle_records = connection.execute(
                     select(shot_subtitle)
                     .where(shot_subtitle.c.shot_id == shot_record.id)
-                    .order_by(shot_subtitle.c.start_time)
+                    .order_by(shot_subtitle.c.start_time, shot_subtitle.c.id)
                 ).fetchall()
+                window_end = shot_offset + max(0.0, float(shot_duration))
 
                 for subtitle_record in subtitle_records:
                     subtitle_dict = row_dict(subtitle_record)
-                    start = shot_offset + subtitle_dict["start_time"]
-                    end = shot_offset + subtitle_dict["end_time"]
-                    text = subtitle_dict["text"]
+                    raw_start = shot_offset + float(subtitle_dict["start_time"] or 0.0)
+                    raw_end = shot_offset + float(subtitle_dict["end_time"] or 0.0)
+                    if shot_offset >= 0 and window_end > shot_offset and raw_start >= window_end:
+                        continue
+                    start = max(0.0, raw_start)
+                    end = max(start, raw_end)
+                    if shot_offset >= 0 and window_end > shot_offset:
+                        end = min(end, window_end)
+                    text = re.sub(
+                        r"\n{2,}",
+                        "\n",
+                        str(subtitle_dict["text"] or "")
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                        .strip(),
+                    )
+                    if not text:
+                        continue
 
                     # SRT 格式
                     srt_content.append(str(subtitle_index))
@@ -293,11 +376,11 @@ class SubtitleService:
 
     @staticmethod
     def _format_srt_time(seconds: float) -> str:
-        """格式化 SRT 时间戳：00:00:00,000"""
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        millis = int((seconds % 1) * 1000)
+        """格式化 SRT 时间戳：00:00:00,000（整毫秒规避浮点精度漂移）"""
+        total_ms = max(0, round(float(seconds) * 1000))
+        total_secs, millis = divmod(total_ms, 1000)
+        hours, remainder = divmod(total_secs, 3600)
+        minutes, secs = divmod(remainder, 60)
         return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
     def get_subtitle_styles(self) -> dict[str, dict[str, str]]:

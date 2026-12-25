@@ -93,59 +93,49 @@ class ProviderService:
     @staticmethod
     def _is_sensitive_name(name: Any) -> bool:
         name_str = str(name)
-        # 超长输入不能直接放行（否则可绕过脱敏/写入拦截）：
-        # 长度超过 200 时按敏感后缀判断，仍视为敏感并 redact/拒绝。
+        sensitive_parts = {
+            "auth",
+            "authorization",
+            "credential",
+            "credentials",
+            "token",
+            "key",
+            "secret",
+            "password",
+            "passwd",
+            "cookie",
+            "sig",
+            "signature",
+        }
+        sensitive_aliases = {
+            "apikey",
+            "xapikey",
+            "accesstoken",
+            "accesskey",
+            "authtoken",
+            "bearertoken",
+            "clientsecret",
+            "privatekey",
+            "proxyauthorization",
+            "secretkey",
+            "setcookie",
+        }
+        # 线性分词扫描：超长输入也不能只看有限后缀导致前缀/authorization/sig 漏网。
         if len(name_str) > 200:
-            lowered = name_str.casefold()
-            return any(
-                lowered.endswith(suffix)
-                for suffix in (
-                    "key",
-                    "token",
-                    "secret",
-                    "password",
-                    "passwd",
-                    "auth",
-                    "cookie",
-                    "signature",
-                    "credential",
-                    "credentials",
+            parts = {part for part in re.split(r"[^a-z0-9]+", name_str.lower()) if part}
+            collapsed = "".join(parts)
+            return bool(
+                parts & sensitive_parts
+                or any(alias in collapsed for alias in sensitive_aliases)
+                or any(
+                    name_str.casefold().endswith(suffix)
+                    for suffix in sensitive_parts
                 )
             )
         normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name_str)
         parts = {part for part in re.split(r"[^a-z0-9]+", normalized.lower()) if part}
         collapsed = re.sub(r"[^a-z0-9]", "", normalized.lower())
-        return bool(
-            parts
-            & {
-                "auth",
-                "authorization",
-                "credential",
-                "credentials",
-                "token",
-                "key",
-                "secret",
-                "password",
-                "passwd",
-                "cookie",
-                "sig",
-                "signature",
-            }
-            or collapsed
-            in {
-                "apikey",
-                "xapikey",
-                "accesstoken",
-                "accesskey",
-                "authtoken",
-                "bearertoken",
-                "clientsecret",
-                "privatekey",
-                "proxyauthorization",
-                "secretkey",
-                "setcookie",
-            }
-        )
+        return bool(parts & sensitive_parts or collapsed in sensitive_aliases)
 
     @classmethod
     def _redact_params(cls, value: Any) -> Any:
@@ -186,8 +176,11 @@ class ProviderService:
             validate_provider_base_url(str(config.get("base_url", "")))
             validate_provider_base_url_network(str(config.get("base_url", "")))
             validate_api_key_env(str(config["kind"]), str(config.get("api_key_env", "")))
+            validate_custom_headers(config.get("params", {}) or {})
         except ProviderConfigurationError as exc:
             raise bad_request(str(exc)) from exc
+        if bool(config.get("is_default")) and not bool(config.get("enabled", True)):
+            raise bad_request("已停用的 Provider 不能设为默认，请先启用或切换其他默认 Provider")
         params = config.get("params", {})
         sensitive_path = cls._sensitive_param_path(params)
         if sensitive_path:
@@ -303,18 +296,15 @@ class ProviderService:
         now = utc_now()
         params = values.pop("params", {})
         api_key = str(values.pop("api_key", "") or "")
-        try:
-            api_key_ciphertext = encrypt_secret(api_key) if api_key else ""
-        except SecretServiceError as exc:
-            raise bad_request(str(exc)) from exc
         record = {
             "id": new_id("provider"),
             **values,
-            "api_key_ciphertext": api_key_ciphertext or None,
+            "api_key_ciphertext": None,
             "params_json": json_dumps(params),
             "created_at": now,
             "updated_at": now,
         }
+        # 先校验配置与实例化适配器，再加密落盘，避免校验失败遗留孤儿密钥。
         self._validate_config({**record, "params": params})
         try:
             provider_registry.create(
@@ -322,13 +312,29 @@ class ProviderService:
             )
         except ProviderConfigurationError as exc:
             raise bad_request(str(exc)) from exc
-        with self.database.engine.begin() as connection:
-            if record["is_default"]:
-                self._reset_other_defaults(connection, record["kind"], None)
-            result = connection.execute(insert(api_provider).values(**record))
-            if not result.rowcount:
-                raise conflict("创建 Provider 失败")
-            self._assert_single_default(connection, record["kind"])
+        api_key_ciphertext = ""
+        if api_key:
+            try:
+                api_key_ciphertext = encrypt_secret(api_key)
+            except SecretServiceError as exc:
+                raise bad_request(str(exc)) from exc
+        record["api_key_ciphertext"] = api_key_ciphertext or None
+        try:
+            with self.database.engine.begin() as connection:
+                if record["is_default"]:
+                    self._reset_other_defaults(connection, record["kind"], None)
+                result = connection.execute(insert(api_provider).values(**record))
+                if not result.rowcount:
+                    raise conflict("创建 Provider 失败")
+                self._assert_single_default(connection, record["kind"])
+        except IntegrityError as exc:
+            if api_key_ciphertext:
+                delete_secret(api_key_ciphertext)
+            raise conflict("默认 Provider 并发冲突，请刷新后重试") from exc
+        except Exception:
+            if api_key_ciphertext:
+                delete_secret(api_key_ciphertext)
+            raise
         return self.get(record["id"])
 
     def update(self, provider_id: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -352,18 +358,19 @@ class ProviderService:
         changes = {key: value for key, value in changes.items() if value is not None}
         old_ciphertext = str(current.get("_api_key_ciphertext") or "")
         clears_api_key = False
+        new_ciphertext: str | None = None
         if api_key_provided and api_key is not None:
             if str(api_key):
                 try:
-                    changes["api_key_ciphertext"] = encrypt_secret(
+                    new_ciphertext = encrypt_secret(
                         str(api_key),
-                        replaces=old_ciphertext,
+                        replaces="",
                     )
+                    changes["api_key_ciphertext"] = new_ciphertext
                 except SecretServiceError as exc:
                     raise bad_request(str(exc)) from exc
             else:
-                # 显式空串：清空密文并删除 Keychain 条目（DPAPI 无独立条目）。
-                delete_secret(old_ciphertext)
+                # 提交成功后再清理旧密文条目，避免校验或 DB 提交失败后密钥永久丢失。
                 changes["api_key_ciphertext"] = None
                 clears_api_key = True
         if "params" in changes:
@@ -376,27 +383,46 @@ class ProviderService:
         candidate["params"] = json_loads(
             changes.get("params_json", json_dumps(current["params"])), {}
         )
-        self._validate_config(candidate)
         try:
-            provider_registry.create(self._runtime_config(candidate))
-        except ProviderConfigurationError as exc:
-            raise bad_request(str(exc)) from exc
-        changes["updated_at"] = utc_now()
-        with self.database.engine.begin() as connection:
-            if self._has_active_job(connection, provider_id):
-                raise conflict("Provider 存在进行中的任务，不能更新或停用")
-            if changes.get("is_default"):
-                self._reset_other_defaults(connection, current["kind"], provider_id)
-            result = connection.execute(
-                update(api_provider).where(api_provider.c.id == provider_id).values(**changes)
-            )
-            if not result.rowcount:
-                raise conflict("Provider 不存在或已被删除")
-            self._assert_single_default(connection, current["kind"])
+            self._validate_config(candidate)
+            try:
+                provider_registry.create(self._runtime_config(candidate))
+            except ProviderConfigurationError as exc:
+                raise bad_request(str(exc)) from exc
+            changes["updated_at"] = utc_now()
+            try:
+                with self.database.engine.begin() as connection:
+                    if self._has_active_job(connection, provider_id):
+                        raise conflict("Provider 存在进行中的任务，不能更新或停用")
+                    if changes.get("is_default"):
+                        self._reset_other_defaults(connection, current["kind"], provider_id)
+                    result = connection.execute(
+                        update(api_provider)
+                        .where(api_provider.c.id == provider_id)
+                        .values(**changes)
+                    )
+                    if not result.rowcount:
+                        raise conflict("Provider 不存在或已被删除")
+                    self._assert_single_default(connection, current["kind"])
+            except IntegrityError as exc:
+                raise conflict("默认 Provider 并发冲突，请刷新后重试") from exc
+        except Exception:
+            if new_ciphertext and new_ciphertext != old_ciphertext:
+                delete_secret(new_ciphertext)
+            raise
+        if (new_ciphertext is not None or clears_api_key) and old_ciphertext and (
+            old_ciphertext != new_ciphertext
+        ):
+            delete_secret(old_ciphertext)
         return self.get(provider_id)
 
     def delete(self, provider_id: str) -> None:
-        self.get(provider_id)
+        current = self._get_config(
+            provider_id,
+            redact_base_url=False,
+            include_secret=True,
+        )
+        old_ciphertext = str(current.get("_api_key_ciphertext") or "")
         if provider_id in {"mock-text", "mock-image", "mock-video"}:
             raise conflict("内置 Mock Provider 不能删除，可以停用")
         try:
@@ -435,8 +461,6 @@ class ProviderService:
                     .values(tts_provider_id=None)
                 )
                 # 历史任务同样允许删除：置空引用，与媒体表口径一致。
-                # 此前遗漏 job.provider_id，导致任何跑过任务的 Provider
-                # 都会撞外键 IntegrityError 被误报为「已被任务引用」。
                 connection.execute(
                     update(job)
                     .where(job.c.provider_id == provider_id)
@@ -445,6 +469,8 @@ class ProviderService:
                 connection.execute(delete(api_provider).where(api_provider.c.id == provider_id))
         except IntegrityError as exc:
             raise conflict("Provider 已被媒体或任务引用，不能删除") from exc
+        if old_ciphertext:
+            delete_secret(old_ciphertext)
 
     def resolve(
         self,
@@ -529,20 +555,41 @@ class ProviderService:
     def _probe(config: dict[str, Any]) -> tuple[bool, str]:
         if config["adapter"] == "mock":
             return True, "Mock Provider 可用"
-        if not config["base_url"]:
+        if config["adapter"] == "edge_tts":
+            from app.providers.tts.edge_tts import EDGE_TTS_AVAILABLE
+
+            if EDGE_TTS_AVAILABLE:
+                return True, "Edge TTS 可用（免费免 Key）"
+            return False, "Edge TTS 未安装，请运行 pip install edge-tts"
+        base_url = str(config.get("base_url") or "").strip()
+        if not base_url and config["adapter"] == "openai_tts":
+            base_url = "https://api.openai.com/v1"
+        if not base_url:
             return False, "非 Mock Provider 必须配置 base_url"
         api_key = str(config.get("api_key") or "")
         if not api_key and config["api_key_env"]:
             validate_api_key_env(config["kind"], config["api_key_env"])
             api_key = os.getenv(config["api_key_env"], "")
         if not api_key:
-            return False, "请配置 API Key"
+            from app.providers.base import (
+                _private_host_allowed_by_allowlist,
+                provider_allow_private_hosts,
+            )
+            from app.services.net_guard import inspect_target_host
+
+            is_allowed_local = bool(
+                inspect_target_host(base_url) is not None
+                and provider_allow_private_hosts()
+                and _private_host_allowed_by_allowlist(base_url)
+            )
+            if not is_allowed_local:
+                return False, "请配置 API Key"
         params = config["params"]
         if config["adapter"] == "openai_compatible":
             path = str(params.get("test_path", "models"))
         else:
             path = str(params.get("test_path", ""))
-        url = resolve_provider_url(config["base_url"], path)
+        url = resolve_provider_url(base_url, path)
         # 连接测试的目标由配置控制（base_url + test_path），不校验就成了现成的
         # 内网探测接口；这里校验实际请求 URL，_probe 用返回值而非异常报告失败。
         try:
@@ -564,13 +611,20 @@ class ProviderService:
                 headers=headers,
                 timeout=min(config["timeout_sec"], 10),
                 verify=True,
+                stream=True,
             )
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+                status_code = response.status_code
+            finally:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except ProviderError as exc:
             return False, f"连接测试失败：{sanitize_error_message(exc)}"
         except requests.RequestException as exc:
             return False, f"连接测试失败：{sanitize_error_message(exc)}"
-        return True, f"连接测试通过（HTTP {response.status_code}）"
+        return True, f"连接测试通过（HTTP {status_code}）"
 
     @staticmethod
     def _runtime_config(

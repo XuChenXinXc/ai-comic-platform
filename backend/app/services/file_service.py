@@ -8,7 +8,7 @@ import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from threading import RLock
-from typing import BinaryIO
+from typing import Any, BinaryIO
 from urllib.parse import quote, urljoin, urlparse
 from uuid import uuid4
 
@@ -221,33 +221,57 @@ def download_url_atomic(
     timeout: float = 120,
     temp_dir: str | Path | None = None,
     max_bytes: int = MAX_DOWNLOAD_SIZE,
+    verify_ssl: bool = True,
+    allow_private_host: bool = False,
+    allow_private_predicate: Any = None,
 ) -> Path:
     # 下载协议白名单：只允许 http/https，拒绝 file:// 等任意协议读取本地文件
-    scheme = urlparse(str(url)).scheme.lower()
+    import urllib3.exceptions
+
+    raw_initial_url = str(url)
+    initial_parsed = urlparse(raw_initial_url)
+    scheme = initial_parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise FileServiceError(f"不支持的下载协议：{scheme or '空'}")
+    if "\\" in raw_initial_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_initial_url):
+        raise FileServiceError("下载地址包含非法字符")
+    if initial_parsed.username is not None or initial_parsed.password is not None:
+        raise FileServiceError("下载地址不能包含用户名或密码")
     target_path = Path(target)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     temp_root = Path(temp_dir) if temp_dir else target_path.parent
     temporary = _temp_path(temp_root, target_path)
     request_headers = dict(headers or {})
+    effective_verify_ssl = verify_ssl
     try:
-        # 手动逐跳跟随重定向：每一跳都重新校验协议与主机，
+        # 手动逐跳跟随重定向：每一跳都重新校验协议、用户信息与主机，
         # 阻止公网 30x 跳转到内网/元数据地址的 SSRF 变体。
-        current_url = str(url)
+        current_url = raw_initial_url
         response = None
         for _redirects in range(10):
-            if urlparse(current_url).scheme.lower() not in ("http", "https"):
+            if "\\" in current_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in current_url):
+                raise FileServiceError("下载重定向地址包含非法字符")
+            cur_parts = urlparse(current_url)
+            if cur_parts.scheme.lower() not in ("http", "https"):
                 raise FileServiceError(
-                    f"下载重定向到不支持的协议：{urlparse(current_url).scheme or '空'}"
+                    f"下载重定向到不支持的协议：{cur_parts.scheme or '空'}"
                 )
-            _reject_private_download_host(current_url)
+            if cur_parts.username is not None or cur_parts.password is not None:
+                raise FileServiceError("下载重定向地址不能包含用户名或密码")
+            hop_allowed = (
+                bool(allow_private_predicate(current_url))
+                if callable(allow_private_predicate)
+                else bool(allow_private_host)
+            )
+            if not hop_allowed:
+                _reject_private_download_host(current_url)
             response = requests.get(
                 current_url,
                 headers=request_headers,
                 timeout=timeout,
                 stream=True,
                 allow_redirects=False,
+                verify=effective_verify_ssl,
             )
             if response.is_redirect or response.is_permanent_redirect:
                 location = response.headers.get("Location")
@@ -255,11 +279,16 @@ def download_url_atomic(
                 if not location:
                     raise FileServiceError("下载重定向缺少 Location 头")
                 next_url = urljoin(current_url, location)
-                if urlparse(next_url).netloc.lower() != urlparse(current_url).netloc.lower():
+                next_parts = urlparse(next_url)
+                if (next_parts.scheme.lower(), next_parts.netloc.lower()) != (
+                    cur_parts.scheme.lower(),
+                    cur_parts.netloc.lower(),
+                ):
                     request_headers = {
                         k: v for k, v in request_headers.items()
                         if k.lower() not in ("authorization", "cookie")
                     }
+                    effective_verify_ssl = True
                 current_url = next_url
                 continue
             break
@@ -270,13 +299,26 @@ def download_url_atomic(
             response.raise_for_status()
             response_headers = getattr(response, "headers", {}) or {}
             _validate_content_length(response_headers.get("Content-Length"), max_bytes)
-            # stream 模式复制 response.raw 不会自动解压 gzip，需要显式开启解码
-            response.raw.decode_content = True
             with temporary.open("wb") as output:
-                _copy_response(response.raw, output, max_bytes)
+                iter_content = getattr(response, "iter_content", None)
+                if callable(iter_content):
+                    copied = 0
+                    for chunk in iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        copied += len(chunk)
+                        if copied > max_bytes:
+                            raise FileServiceError(
+                                f"下载文件超过大小上限：{max_bytes} 字节"
+                            )
+                        output.write(chunk)
+                else:
+                    # 兼容无 iter_content 方法的轻量测试桩
+                    response.raw.decode_content = True
+                    _copy_response(response.raw, output, max_bytes)
         _validate_non_empty(temporary)
         os.replace(temporary, target_path)
-    except requests.RequestException as exc:
+    except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as exc:
         raise FileServiceError(f"下载文件失败：{sanitize_error_message(exc)}") from exc
     finally:
         temporary.unlink(missing_ok=True)
@@ -359,10 +401,19 @@ class FileService:
             ).first()
         return dict(row._mapping) if row is not None else None
 
-    def _project_target(self, project_id: str) -> Path:
+    def _project_target(
+        self,
+        project_id: str,
+        *,
+        project_record: Mapping[str, Any] | None = None,
+    ) -> Path:
         if not project_id:
             raise FileServiceError("项目 ID 无效")
-        record = self._project_record(project_id)
+        record = (
+            dict(project_record)
+            if project_record is not None
+            else self._project_record(project_id)
+        )
         if record is None:
             return self._direct_child(self.projects_dir, project_id)
 

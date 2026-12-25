@@ -24,16 +24,29 @@ export function formatError(error: unknown) {
 
 export function parseJson<T>(value: unknown, fallback: T): T {
   if (value == null || value === "") return fallback;
-  if (typeof value !== "string") return value as T;
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return fallback;
+  let parsed: unknown = value;
+  if (typeof value === "string") {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return fallback;
+    }
   }
+  if (Array.isArray(fallback)) {
+    return (Array.isArray(parsed) ? parsed : fallback) as T;
+  }
+  if (fallback !== null && typeof fallback === "object") {
+    return (
+      parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : fallback
+    ) as T;
+  }
+  return parsed as T;
 }
 
 export function prettyJson(value: unknown) {
-  return JSON.stringify(parseJson(value, value), null, 2);
+  return JSON.stringify(parseJson(value, value), null, 2) ?? "";
 }
 
 export function makeDownloadName(name: string, extension: string) {

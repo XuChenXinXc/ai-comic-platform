@@ -135,6 +135,16 @@ _SPATIAL_PAIR_PATTERNS: tuple[tuple[str, str], ...] = (
     ("室外", "室内"),
     ("店门口", "店内"),
     ("楼外", "大堂"),
+    ("走廊", "办公室"),
+    ("走廊", "病房"),
+    ("走廊", "教室"),
+    ("院内", "屋内"),
+    ("院外", "院内"),
+    ("殿外", "殿内"),
+    ("堂外", "堂内"),
+    ("楼道", "屋内"),
+    ("车外", "车内"),
+    ("门廊", "室内"),
 )
 # 量词用惰性：贪婪匹配会把 end() 推到句尾的第二个「门」之后
 # （「他推开门走进店内，门在身后合上」→ tail 只剩「在身后合上」），
@@ -143,10 +153,64 @@ _DOOR_CROSSING_PATTERN = re.compile(
     r"(?:打开|推开|拉开|解开|开启|开了)[^。！？\n]{0,40}?(?:门|锁)"
     r"|(?:门|锁)[^。！？\n]{0,40}?(?:打开|推开|拉开|解开|开启|开了)"
 )
+_NON_ROOM_DOOR_OR_LOCK_PATTERN = re.compile(
+    r"(?:手机|屏幕|密码|抽屉|柜子?|衣柜|橱柜|冰箱|箱子?|行李箱|手提箱|保险箱|日记本|笔记本|电脑|平板|锁屏)[门的]?[门锁]"
+    r"|(?:柜门|抽屉锁|冰箱门|手机锁|屏幕锁|密码锁)"
+)
 # 「走进来」「进门」是进入本场自身空间（例如玄关场次里客人进门），不构成跨空间，
 # 因此在动词后排除「来」「门」。
 _ENTER_SPACE_VERB_PATTERN = re.compile(r"(?:走进|进入|跨进|冲进|跑进)(?![来门])")
-_INTERIOR_MENTION_PATTERN = re.compile(r"店里|店内|屋里|屋内|室内|大堂内")
+_NON_SPACE_ENTER_TARGETS = (
+    "界面",
+    "页面",
+    "聊天",
+    "系统",
+    "状态",
+    "模式",
+    "程序",
+    "应用",
+    "视野",
+    "眼帘",
+    "梦境",
+    "回忆",
+    "话题",
+    "正题",
+)
+_INTERIOR_MENTION_PATTERN = re.compile(
+    r"店里|店内|屋里|屋内|室内|大堂内|殿内|堂内|车内|办公室内|病房内|教室内|房间内|房内"
+)
+_INTERIOR_ROOM_KEYWORDS = (
+    "客厅",
+    "卧室",
+    "厨房",
+    "书房",
+    "餐厅",
+    "卫生间",
+    "浴室",
+    "阳台",
+    "玄关",
+    "办公室",
+    "会议室",
+    "病房",
+    "教室",
+    "公寓",
+    "宿舍",
+    "房间",
+    "屋内",
+    "室内",
+    "屋",
+    "室",
+    "房",
+    "厅",
+    "馆",
+    "店",
+    "阁",
+    "堂",
+    "殿",
+)
+_INTERIOR_NON_PERSON_MOTION_PATTERN = re.compile(
+    r"(?:风|冷风|寒风|微风|雨|光|阳光|月光|灯光|暖光|冷光|声音|雾|气息|烟|香味)[^。！？\n]{0,8}(?:吹|照|洒|透|灌|飘|涌|漫|传)进"
+)
 
 
 def _crossed_space_after_door(tail: str, scene_name: str) -> bool:
@@ -169,16 +233,41 @@ def _crossed_space_after_door(tail: str, scene_name: str) -> bool:
             trimmed = candidate.rstrip("内里中")
             if trimmed and trimmed != candidate and name.endswith(trimmed):
                 return True
+        if text[:2] in {"屋内", "屋里", "室内", "房内", "房间"}:
+            # 场次名本身是室内空间（且非门口/门外/走廊/过道等外部区域）时，「屋内/室内」指本场自身。
+            is_exterior_scene = any(
+                ext in name
+                for ext in (
+                    "门外",
+                    "门口",
+                    "屋外",
+                    "室外",
+                    "走廊",
+                    "楼道",
+                    "院外",
+                    "街",
+                )
+            )
+            if not is_exterior_scene and any(room in name for room in _INTERIOR_ROOM_KEYWORDS):
+                return True
         return False
 
     for match in _ENTER_SPACE_VERB_PATTERN.finditer(tail):
-        if _is_own_space(tail[match.end() : match.end() + 4]):
+        after = tail[match.end() : match.end() + 6]
+        if any(after.startswith(non_space) for non_space in _NON_SPACE_ENTER_TARGETS):
+            continue
+        if _is_own_space(after[:4]):
             continue
         return True
-    return any(
-        not _is_own_space(match.group())
-        for match in _INTERIOR_MENTION_PATTERN.finditer(tail)
-    )
+    for match in _INTERIOR_MENTION_PATTERN.finditer(tail):
+        if _is_own_space(match.group()):
+            continue
+        # 寒风吹进屋内、光透进室内等非人物移动描述不视为人物跨空间。
+        prefix = tail[max(0, match.start() - 16) : match.start()]
+        if _INTERIOR_NON_PERSON_MOTION_PATTERN.search(prefix):
+            continue
+        return True
+    return False
 
 
 def screenplay_spatial_issues(content: dict[str, Any]) -> list[str]:
@@ -205,11 +294,13 @@ def screenplay_spatial_issues(content: dict[str, Any]) -> list[str]:
                 )
                 if crossed or (left in scene_name and right in scene_name):
                     reasons.append(f"同时出现“{left}”与“{right}”")
-        door_match = _DOOR_CROSSING_PATTERN.search(action)
-        if door_match is not None:
+        for door_match in _DOOR_CROSSING_PATTERN.finditer(action):
+            if _NON_ROOM_DOOR_OR_LOCK_PATTERN.search(door_match.group()):
+                continue
             tail = action[door_match.end() : door_match.end() + 120]
             if _crossed_space_after_door(tail, scene.get("scene_name") or ""):
                 reasons.append("开门或开锁后进入了另一视觉空间")
+                break
         if reasons:
             issues.append(
                 f"场次 {scene.get('scene_no')}「{scene.get('scene_name') or '未命名'}」"
@@ -501,7 +592,7 @@ class WritingService:
                 _append("character", name)
             for name in analysis_content.get("key_props") or []:
                 _append("prop", name)
-            # 场景例外：分析里的 locations 是「公司」「苏棠公寓」这类粗粒度地点，
+            # 场景例外：分析里的 locations 是「公司」「主角公寓」这类粗粒度地点，
             # 而场景素材是按单一视觉空间建档的。素材库已有场景时把粗名混进清单，
             # 会诱导剧本写出粗粒度场次名，进而分裂出重复场景素材。
             # 因此只在素材库完全没有场景素材（首章）时才用分析地点兜底。
@@ -806,7 +897,10 @@ class WritingService:
         )
         if content is None:
             raise bad_request("必须提供 content 或 content_json")
-        NovelAnalysisOutput.model_validate(content)
+        try:
+            NovelAnalysisOutput.model_validate(content)
+        except ValidationError as exc:
+            raise bad_request(_screenplay_validation_error_detail(exc)) from exc
         saved = self._save_content(
             table=novel_analysis,
             chapter_record=chapter_record,
@@ -1063,10 +1157,12 @@ class WritingService:
             provider, config = self._provider(
                 provider_id or project_record.get("default_text_provider_id")
             )
-            dialogue_instructions = load_prompt("screenplay_dialogue_review").replace(
-                "target_refs", "dialogue_target_refs",
-            ).replace("checked_refs", "dialogue_checked_refs").replace(
-                "scenes", "screenplay.scenes",
+            dialogue_instructions = re.sub(
+                r"(?<!screenplay\.)\bscenes\b",
+                "screenplay.scenes",
+                load_prompt("screenplay_dialogue_review")
+                .replace("target_refs", "dialogue_target_refs")
+                .replace("checked_refs", "dialogue_checked_refs"),
             )
             system_prompt = (load_prompt("screenplay_source_review")
                              + "\n\n【同次输出的对白专项核对】\n" + dialogue_instructions
@@ -1081,7 +1177,8 @@ class WritingService:
                 expected_refs = {item["ref"] for item in batch}
                 dialogue_refs = {
                     item["ref"] for item in batch
-                    if any(mark in item["text"] for mark in '“"‘「')
+                    if any(mark in item["text"] for mark in '“"‘「『')
+                    or bool(re.search(r"[说问道答喊叫笑叹回][：:]", item["text"]))
                 }
                 payload = {
                     "items": batch, "target_refs": sorted(expected_refs),
@@ -1177,7 +1274,9 @@ class WritingService:
                 self._raise_if_job_stopped(job_id)
                 if isinstance(output, StoryReviewOutput):
                     advisory = {
-                        item.issue for item in output.findings if item.severity == "warning"
+                        item.issue
+                        for item in output.findings
+                        if item.severity == "warning" and item.kind in {"style", "uncertain"}
                     }
                     output.issues = [issue for issue in output.issues if issue not in advisory]
                 if review_cache is not None:
@@ -1327,13 +1426,12 @@ class WritingService:
                     f"【输出范围】\n仅返回场次 {scene_no} 的完整场次对象，"
                     "不返回 title、logline 或 scenes 外壳；scene_no 保持不变。"
                     "仅修正下列问题，当前场次其他正确的动作、问答、旁白与道具状态全部保留。\n\n"
-                    "【剧情复核问题】\n" + json_dumps(issues)
+                    f"【仅需修正的场次 {scene_no} 复核问题】\n" + json_dumps(issues)
                     + "\n\n【本章原文段落】\n"
                     + json_dumps(screenplay_source_passages(chapter_record["source_text"]))
                     + "\n\n【完整剧本】\n" + json_dumps(content)
                     + "\n\n【资产基准清单】\n"
                     + json_dumps(asset_registry)
-                    + f"\n\n【只修正场次 {scene_no} 的问题】\n" + json_dumps(issues)
                     + "\n\n【此前已修正的问题，不得回退】\n"
                     + json_dumps(previous_issues or [])
                 ),
@@ -1359,8 +1457,31 @@ class WritingService:
                 f"场次 {scene_no} 自动补齐未完成：" + sanitize_error_message(exc)
             ) from exc
 
+    def _ensure_no_active_writing_job(
+        self,
+        chapter_id: str,
+        job_types: tuple[str, ...],
+    ) -> None:
+        with self.database.engine.connect() as connection:
+            active = connection.execute(
+                select(job_table.c.id)
+                .where(
+                    job_table.c.chapter_id == chapter_id,
+                    job_table.c.job_type.in_(job_types),
+                    job_table.c.status.in_(
+                        ("queued", "running", "waiting_provider", "downloading")
+                    ),
+                )
+                .limit(1)
+            ).first()
+        if active is not None:
+            raise conflict("当前章节已有写作生成任务正在进行中，请等待完成后再试")
+
     def queue_analysis(self, chapter_id: str, options: dict[str, Any]) -> dict[str, Any]:
         chapter_record = self._chapter(chapter_id)
+        if not screenplay_source_passages(chapter_record["source_text"]):
+            raise bad_request("当前章节正文为空，请先填写小说正文后再生成小说分析")
+        self._ensure_no_active_writing_job(chapter_id, ("analyze_novel", "generate_screenplay"))
         project_record = self._project(chapter_record["project_id"])
         expected_revision = self._set_status(novel_analysis, chapter_id, "generating")
         assert expected_revision is not None
@@ -1386,6 +1507,12 @@ class WritingService:
 
     def queue_screenplay(self, chapter_id: str, options: dict[str, Any]) -> dict[str, Any]:
         chapter_record = self._chapter(chapter_id)
+        if not screenplay_source_passages(chapter_record["source_text"]):
+            raise bad_request("当前章节正文为空，请先填写小说正文后再生成剧本")
+        self._ensure_no_active_writing_job(
+            chapter_id,
+            ("analyze_novel", "generate_screenplay", "generate_screenplay_scene"),
+        )
         project_record = self._project(chapter_record["project_id"])
         expected_analysis_revision = None
         if not self._reusable_analysis(chapter_record):
@@ -1420,9 +1547,13 @@ class WritingService:
 
     def queue_screenplay_scene(self, chapter_id: str, options: dict[str, Any]) -> dict[str, Any]:
         chapter_record = self._chapter(chapter_id)
+        self._ensure_no_active_writing_job(
+            chapter_id,
+            ("generate_screenplay", "generate_screenplay_scene"),
+        )
         project_record = self._project(chapter_record["project_id"])
         current = self.get_screenplay(chapter_id)
-        scenes = current["content"].get("scenes", {})
+        scenes = current["content"].get("scenes", [])
         scene_no = options["scene_no"]
         if not any(scene.get("scene_no") == scene_no for scene in scenes):
             raise not_found("剧本场次")
@@ -1497,9 +1628,7 @@ class WritingService:
             + "\n".join(f"- {issue}" for issue in issues)
             + "\n\n【本章原文段落】\n"
             + json_dumps(source_passages)
-            + "\n\n【已有场景素材名称（拆分场次命名必须优先复用）】\n"
-            + json_dumps(asset_registry["scene"])
-            + "\n\n【资产基准清单（拆场后仍须保留关键道具）】\n"
+            + "\n\n【资产基准清单（scene 拆场命名优先复用，拆场后仍须保留关键道具）】\n"
             + json_dumps(asset_registry)
             + "\n\n【待修复的当前剧本】\n"
             + json_dumps(content)
@@ -1542,9 +1671,18 @@ class WritingService:
         chapter_record: dict[str, Any],
         params: dict[str, Any],
     ) -> dict[str, Any]:
+        project_record = self._project(chapter_record["project_id"])
+        style_hint = str(project_record.get("style_prompt") or "").strip()
+        ratio_hint = str(project_record.get("aspect_ratio") or "16:9").strip()
+        context_lines = [f"漫剧画幅：{ratio_hint}"]
+        if style_hint:
+            context_lines.append(f"项目画风：{style_hint}")
         output = await provider.generate_json(
             system_prompt=load_prompt("novel_analysis"),
-            user_prompt=f"本章正文：\n{chapter_record['source_text']}",
+            user_prompt=(
+                "\n".join(context_lines)
+                + f"\n\n本章正文：\n{chapter_record['source_text']}"
+            ),
             schema=NovelAnalysisOutput,
             params=text_task_params(NovelAnalysisOutput, config["params"], params),
         )
@@ -1593,7 +1731,7 @@ class WritingService:
             if isinstance(exc, _WritingJobStopped) or not self._job_active(job_id):
                 return self._skipped_result({}, reason=_JOB_STOPPED_REASON)
             if expected_revision is not None:
-                self._set_status(
+                updated = self._set_status(
                     novel_analysis,
                     chapter_id,
                     "failed",
@@ -1601,6 +1739,9 @@ class WritingService:
                     expected_revision=expected_revision,
                     job_id=job_id,
                 )
+                if updated is None:
+                    # 生成期间用户已编辑推进 revision，必须退出 generating 防止永久死锁。
+                    self._revert_generating_status(novel_analysis, chapter_id, job_id=job_id)
             raise
 
     async def handle_screenplay(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -1678,7 +1819,7 @@ class WritingService:
                 warnings.append(
                     "项目尚无场景素材：本次场次名以小说分析的地点为基准，"
                     "属于首章正常顺序。请确认场次名已按单一视觉空间拆分"
-                    "（如「苏棠公寓客厅」而非「苏棠公寓」），确认剧本后"
+                    "（如「主角公寓客厅」而非「主角公寓」），确认剧本后"
                     "素材提取会按这些场次名建档。"
                 )
                 scene_clause = (
@@ -1686,7 +1827,7 @@ class WritingService:
                     f"{json_dumps(asset_registry['scene'])}\n"
                     "  同一视觉空间必须逐字复用清单名；若清单里的地点包含多个房间或"
                     "室内外等不同视觉空间，按规则 5.4 拆分，并在清单名基础上加空间后缀"
-                    "（「苏棠公寓」→「苏棠公寓客厅」「苏棠公寓厨房」），不要另起无关新名。\n"
+                    "（「主角公寓」→「主角公寓客厅」「主角公寓厨房」），不要另起无关新名。\n"
                 )
             else:
                 scene_clause = (
@@ -1705,15 +1846,28 @@ class WritingService:
                 f"{json_dumps(asset_registry['prop'])}"
             )
             result: dict[str, Any] = {}
+            if not source_passages:
+                raise bad_request("当前章节正文为空，无法生成剧本")
+            established_scenes: list[str] = []
+            established_characters: list[str] = []
+            established_props: list[str] = []
             for start in range(0, len(source_passages), _SOURCE_EXTRACTION_BATCH_SIZE):
                 self._raise_if_job_stopped(job_id)
                 batch = source_passages[start : start + _SOURCE_EXTRACTION_BATCH_SIZE]
-                context = {
+                context: dict[str, Any] = {
                     "previous_scenes": result.get("scenes", [])[-2:],
                     "previous_passages": source_passages[max(0, start - 1) : start],
                     "next_passages": source_passages[start + len(batch) : start + len(batch) + 1],
                     "is_last_batch": start + len(batch) == len(source_passages),
                 }
+                if start > 0 and (
+                    established_scenes or established_characters or established_props
+                ):
+                    context["established_names"] = {
+                        "scenes": established_scenes,
+                        "characters": established_characters,
+                        "props": established_props,
+                    }
                 screenplay_params = text_task_params(
                     ScreenplayOutput, config["params"], input_data.get("params", {}),
                 )
@@ -1735,6 +1889,17 @@ class WritingService:
                     }
                 for scene in partial["scenes"]:
                     result["scenes"].append({**scene, "scene_no": len(result["scenes"]) + 1})
+                    scene_name = str(scene.get("scene_name") or "").strip()
+                    if scene_name and scene_name not in established_scenes:
+                        established_scenes.append(scene_name)
+                    for char_name in scene.get("characters") or []:
+                        cleaned = str(char_name or "").strip()
+                        if cleaned and cleaned not in established_characters:
+                            established_characters.append(cleaned)
+                    for prop_name in scene.get("props") or []:
+                        cleaned = str(prop_name or "").strip()
+                        if cleaned and cleaned not in established_props:
+                            established_props.append(cleaned)
             result = ScreenplayOutput.model_validate(result).model_dump(mode="json")
             result = clean_screenplay_props(result)
             result, issues, repair_rounds, _ = await self._review_and_repair_screenplay(
@@ -1774,7 +1939,7 @@ class WritingService:
             if isinstance(exc, _WritingJobStopped) or not self._job_active(job_id):
                 return self._skipped_result({}, reason=_JOB_STOPPED_REASON)
             if expected_analysis_revision is not None:
-                self._set_status(
+                updated_analysis = self._set_status(
                     novel_analysis,
                     chapter_id,
                     "failed",
@@ -1782,8 +1947,10 @@ class WritingService:
                     expected_revision=expected_analysis_revision,
                     job_id=job_id,
                 )
+                if updated_analysis is None:
+                    self._revert_generating_status(novel_analysis, chapter_id, job_id=job_id)
             if expected_revision is not None:
-                self._set_status(
+                updated_screenplay = self._set_status(
                     screenplay,
                     chapter_id,
                     "failed",
@@ -1791,6 +1958,8 @@ class WritingService:
                     expected_revision=expected_revision,
                     job_id=job_id,
                 )
+                if updated_screenplay is None:
+                    self._revert_generating_status(screenplay, chapter_id, job_id=job_id)
             raise
 
     async def handle_screenplay_scene(self, job: dict[str, Any]) -> dict[str, Any]:
@@ -1810,13 +1979,24 @@ class WritingService:
             source_passages = screenplay_source_passages(chapter_record["source_text"])
             analysis_content = self._chapter_analysis_content(chapter_record)
             asset_registry = self._chapter_asset_registry(chapter_record, analysis_content)
+            has_scene_assets = bool(
+                self._chapter_asset_registry(chapter_record, None).get("scene")
+            )
+            scene_list_hint = (
+                "核心场景清单/已有场景素材名称（scene_name 必须严格优先复用，不得改写）："
+                if has_scene_assets
+                else (
+                    "小说分析参考地点（素材库暂无场景素材，"
+                    "粗粒度地点请加空间后缀拆分为单一视觉空间）："
+                )
+            )
             user_prompt = (
                 "本章原文按段落编号如下；重生成场次的 source_refs 只能使用这些编号：\n"
                 f"{json_dumps(source_passages)}\n\n"
                 f"完整剧本：\n{json_dumps(current['content'])}\n\n"
                 "【小说正文确立的核心视觉资产基准（同一对象复用规范名，以原文事实为准）】：\n"
                 f"- 核心角色清单：\n{json_dumps(asset_registry['character'])}\n"
-                f"- 核心场景清单/已有场景素材名称（scene_name 必须严格优先复用，不得改写）：\n"
+                f"- {scene_list_hint}\n"
                 f"{json_dumps(asset_registry['scene'])}\n"
                 f"- 核心关键道具清单（同一物品复用规范名；原文明示但清单遗漏的关键物品须补入）：\n"
                 f"{json_dumps(asset_registry['prop'])}\n\n"
@@ -1876,7 +2056,7 @@ class WritingService:
             if isinstance(exc, _WritingJobStopped) or not self._job_active(job_id):
                 return self._skipped_result({}, reason=_JOB_STOPPED_REASON)
             if expected_revision is not None:
-                self._set_status(
+                updated = self._set_status(
                     screenplay,
                     chapter_id,
                     "failed",
@@ -1884,4 +2064,6 @@ class WritingService:
                     expected_revision=expected_revision,
                     job_id=job_id,
                 )
+                if updated is None:
+                    self._revert_generating_status(screenplay, chapter_id, job_id=job_id)
             raise

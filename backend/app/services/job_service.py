@@ -16,7 +16,9 @@ from app.jobs.repository import (
 )
 from app.jobs.runner import JobRunner, job_runner
 from app.models.tables import (
+    api_provider,
     asset_image,
+    chapter_composition,
     job,
     keyframe_version,
     novel_analysis,
@@ -24,7 +26,7 @@ from app.models.tables import (
     video_version,
 )
 from app.schemas import JobCreate
-from app.services.errors import conflict, not_found
+from app.services.errors import bad_request, conflict, not_found
 from app.services.utils import new_id, sanitize_error_message, utc_now
 
 _HIDDEN_RESULT_KEYS = {
@@ -129,6 +131,24 @@ class JobService:
         input_signature: str | None = None,
         depends_on: list[str] | None = None,
     ) -> dict[str, Any]:
+        if provider_id:
+            with self.repository.engine.connect() as connection:
+                provider_row = connection.execute(
+                    select(
+                        api_provider.c.id,
+                        api_provider.c.kind,
+                        api_provider.c.enabled,
+                    ).where(api_provider.c.id == provider_id)
+                ).first()
+            if provider_row is None:
+                raise bad_request(f"Provider 不存在：{provider_id}")
+            if provider_kind and provider_row.kind != provider_kind:
+                raise bad_request(
+                    f"Provider {provider_id} 类型为 {provider_row.kind}，"
+                    f"与任务类型 {provider_kind} 不符"
+                )
+            if not provider_row.enabled:
+                raise bad_request(f"Provider {provider_id} 已停用")
         if idempotency_key is None:
             idempotency_key = build_idempotency_key(
                 job_type=job_type,
@@ -220,6 +240,9 @@ class JobService:
             raise not_found("任务") from exc
         except JobStateError as exc:
             raise conflict(str(exc)) from exc
+        propagate = getattr(self.runner, "propagate_dependency_failure", None)
+        if callable(propagate):
+            propagate(record["id"], "上游依赖任务已取消")
         return self._public_record(record)
 
     def update_progress(
@@ -239,13 +262,35 @@ class JobService:
     ) -> None:
         target_type = record["target_type"]
         target_id = record["target_id"]
+        if record["job_type"] == "compose_chapter" and record.get("chapter_id"):
+            chapter_id = record["chapter_id"]
+            other_active = connection.execute(
+                select(chapter_composition.c.id)
+                .where(
+                    chapter_composition.c.chapter_id == chapter_id,
+                    chapter_composition.c.job_id != record["id"],
+                    chapter_composition.c.status.in_(("pending", "processing")),
+                )
+                .limit(1)
+            ).first()
+            if other_active is not None:
+                raise conflict("章节已有新的合成任务在进行中，无法重试旧合成任务")
+            connection.execute(
+                update(chapter_composition)
+                .where(
+                    chapter_composition.c.job_id == record["id"],
+                    chapter_composition.c.status == "failed",
+                )
+                .values(status="pending", error="", updated_at=utc_now())
+            )
+            return
         media_table = _MEDIA_TARGET_TABLES.get(target_type)
         if media_table is not None and target_id:
             result = connection.execute(
                 update(media_table)
                 .where(
                     media_table.c.id == target_id,
-                    media_table.c.status.in_(("failed", "interrupted")),
+                    media_table.c.status.in_(("failed", "interrupted", *NON_TERMINAL_STATUSES)),
                 )
                 .values(status="queued", error="")
             )
@@ -264,6 +309,21 @@ class JobService:
         *,
         connection: Any,
     ) -> None:
+        if record["job_type"] == "compose_chapter":
+            connection.execute(
+                update(chapter_composition)
+                .where(
+                    chapter_composition.c.job_id == record["id"],
+                    chapter_composition.c.status.in_(("pending", "processing")),
+                )
+                .values(
+                    status="failed",
+                    error=_CANCELLED_TARGET_ERROR,
+                    updated_at=utc_now(),
+                )
+            )
+            return
+
         target_type = record["target_type"]
         target_id = record["target_id"]
         media_table = _MEDIA_TARGET_TABLES.get(target_type)

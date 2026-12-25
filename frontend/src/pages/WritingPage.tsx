@@ -12,15 +12,17 @@ import {
 } from "lucide-react";
 import {
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from "react";
 import { useNavigate } from "react-router";
 import { toast } from "sonner";
 import { ApiError, api, queryKeys } from "../api/client";
 import { JsonEditor } from "../components/json-editor";
+import {
+  SafeBorderBeam,
+  SafeThinkingOrb,
+} from "../components/libraries/libraries-dev/safe-ai-visuals";
 import { ProjectRequired } from "../components/project-required";
 import {
   EmptyState,
@@ -36,13 +38,14 @@ import {
   Card,
   Input,
   Label,
-  Select,
   Tabs,
   Textarea,
 } from "../components/ui";
 import { useChapter } from "../hooks/use-chapter";
 import { useProject } from "../hooks/use-project";
-import { formatError, parseJson } from "../lib/utils";
+import { useGlobalBorderBeam } from "../hooks/use-shell-context";
+import { useTheme } from "../hooks/use-theme";
+import { formatError } from "../lib/utils";
 import type {
   ContentRecord,
   ScreenplayContent,
@@ -51,318 +54,118 @@ import type {
 } from "../types/api";
 import { ChapterRequired } from "../components/chapter-required";
 import { ChapterSelector } from "../components/chapter-selector";
-export type NullableResult<T> = { data: T | null; missing: boolean };
+import {
+  compactVisualBible,
+  emptyScreenplay,
+  isChapterMissing,
+  nullable,
+  parseDialogueLine,
+  recordContent,
+  recordVersion,
+  screenplayContent,
+  type NullableResult,
+  type WritingTab,
+} from "./writing/helpers";
+import {
+  VisualBibleDerivedPreview,
+  VisualBibleNumber,
+  VisualBibleSection,
+  VisualBibleText,
+  VisualBibleTriState,
+} from "./writing/visual-bible-editor";
 
-export async function nullable<T>(
-  promise: Promise<T>,
-): Promise<NullableResult<T>> {
-  try {
-    return { data: await promise, missing: false };
-  } catch (error) {
-    // 后端规则：章节不存在 → 404「章节不存在」；内容缺失 → 返回空记录（200），不抛 404。
-    // 因此 404 只能解释为章节缺失，不吞为普通空态。
-    if (error instanceof ApiError && error.status === 404) {
-      return { data: null, missing: true };
-    }
-    throw error;
-  }
-}
-
-function recordContent<T>(record?: ContentRecord<T> | null, fallback?: T): T {
-  if (!record) return fallback as T;
-  return parseJson(record.content ?? record.content_json, fallback as T);
-}
-
-export function isChapterMissing(
-  ...results: Array<NullableResult<unknown> | undefined>
-): boolean {
-  return results.some((result) => result?.missing === true);
-}
-
-const emptyScreenplay: ScreenplayContent = {
-  title: "",
-  logline: "",
-  scenes: [],
+export {
+  compactVisualBible,
+  isChapterMissing,
+  nullable,
+  parseDialogueLine,
+  type NullableResult,
 };
 
-type WritingTab = "analysis" | "screenplay";
-
-function recordVersion(record?: ContentRecord<unknown> | null) {
-  if (!record) return "missing";
-  return [
-    record.project_id,
-    record.revision,
-    record.updated_at,
-    record.status,
-  ].join(":");
-}
-
-function screenplayContent(
-  record?: ContentRecord<ScreenplayContent> | null,
-): ScreenplayContent {
-  const next = recordContent(record, emptyScreenplay);
-  return {
-    ...emptyScreenplay,
-    ...next,
-    scenes: Array.isArray(next?.scenes) ? next.scenes : [],
-  };
-}
-
-// 对白行按首个冒号切分说话人：仅当冒号前文本短（≤12 字符）且不含句末标点
-// （。！？，;）时才视为 speaker，否则整句作台词、speaker 为空。
-const SPEAKER_TERMINAL_PUNCTUATION = /[。！？，;]/;
-
-export function parseDialogueLine(line: string): {
-  speaker: string;
-  text: string;
-} {
-  const colonIndex = line.search(/[：:]/);
-  if (colonIndex > 0) {
-    const candidate = line.slice(0, colonIndex).trim();
-    const text = line.slice(colonIndex + 1).trim();
-    if (
-      candidate &&
-      candidate.length <= 12 &&
-      !SPEAKER_TERMINAL_PUNCTUATION.test(candidate)
-    ) {
-      return { speaker: candidate, text };
-    }
-  }
-  return { speaker: "", text: line.trim() };
-}
-
-// —— 视觉圣经 VisualBible 编辑面板 ——
-
-// 三态布尔与 boolean | null | undefined 互转：未设置 / 禁用 / 启用。
-function toTriState(value: boolean | null | undefined): string {
-  if (value === null || value === undefined) return "";
-  return value ? "true" : "false";
-}
-
-function fromTriState(value: string): boolean | undefined {
-  if (value === "") return undefined;
-  return value === "true";
-}
-
-/** 删除对象中值为 undefined 的键，仅保留已设置字段。 */
-function omitUnset<T extends Record<string, unknown>>(source: T): Partial<T> {
-  const result: Partial<T> = {};
-  (Object.keys(source) as Array<keyof T>).forEach((key) => {
-    if (source[key] !== undefined) result[key] = source[key];
-  });
-  return result;
-}
-
-/** 将编辑草稿压缩为仅含已设置字段的结构体；全空时返回 null（等价自动推导）。 */
-export function compactVisualBible(
-  draft: VisualBible | null,
-): VisualBible | null {
-  if (!draft) return null;
-  const pickString = (value: string | null | undefined) =>
-    value === null || value === undefined || value === "" ? undefined : value;
-  const pickBool = (value: boolean | null | undefined) =>
-    value === null || value === undefined ? undefined : value;
-  const pickNumber = (value: number | null | undefined) =>
-    value === null || value === undefined || Number.isNaN(value)
-      ? undefined
-      : value;
-
-  const line = omitUnset({
-    type: pickString(draft.line?.type),
-    thickness: pickString(draft.line?.thickness),
-    continuity: pickString(draft.line?.continuity),
-  });
-  const coloring = omitUnset({
-    method: pickString(draft.coloring?.method),
-    saturation: pickString(draft.coloring?.saturation),
-    color_count: pickString(draft.coloring?.color_count),
-  });
-  const shading = omitUnset({
-    method: pickString(draft.shading?.method),
-    gradient: pickString(draft.shading?.gradient),
-    realistic_shading: pickBool(draft.shading?.realistic_shading),
-  });
-  const material = omitUnset({
-    method: pickString(draft.material?.method),
-    pbr: pickBool(draft.material?.pbr),
-    photographic_reflection: pickBool(draft.material?.photographic_reflection),
-  });
-  const lighting = omitUnset({
-    realism: pickString(draft.lighting?.realism),
-    volumetric: pickBool(draft.lighting?.volumetric),
-    cinematic_glow: pickBool(draft.lighting?.cinematic_glow),
-  });
-  const depthOfField = omitUnset({
-    enabled: pickBool(draft.depth_of_field?.enabled),
-  });
-  const realism = omitUnset({
-    character: pickNumber(draft.realism?.character),
-    environment: pickNumber(draft.realism?.environment),
-  });
-
-  const bible: VisualBible = {};
-  if (Object.keys(line).length) bible.line = line;
-  if (Object.keys(coloring).length) bible.coloring = coloring;
-  if (Object.keys(shading).length) bible.shading = shading;
-  if (Object.keys(material).length) bible.material = material;
-  if (Object.keys(lighting).length) bible.lighting = lighting;
-  if (Object.keys(depthOfField).length) bible.depth_of_field = depthOfField;
-  if (Object.keys(realism).length) bible.realism = realism;
-  if (draft.texture !== undefined && draft.texture !== null && draft.texture !== "") {
-    bible.texture = draft.texture;
-  }
-  const forbiddenStyles = (draft.forbidden_styles || []).filter(Boolean);
-  if (forbiddenStyles.length) bible.forbidden_styles = forbiddenStyles;
-  return Object.keys(bible).length ? bible : null;
-}
-
-function VisualBibleSection({
-  title,
-  children,
-}: {
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <section>
-      <h4 className="mb-3 text-xs font-semibold uppercase tracking-wide text-muted">
-        {title}
-      </h4>
-      <div className="grid gap-4 sm:grid-cols-2">{children}</div>
-    </section>
-  );
-}
-
-function VisualBibleText({
+/** 保留输入中尾部逗号/顿号，失焦或外部变更时再同步格式化，避免输入分隔符被吞掉。 */
+function DelimitedInput({
   id,
-  label,
   value,
   placeholder,
   onChange,
 }: {
-  id: string;
-  label: string;
-  value: string;
+  id?: string;
+  value: string[];
   placeholder?: string;
-  onChange: (value: string) => void;
+  onChange: (items: string[]) => void;
 }) {
+  const formatted = value.join("、");
+  const [text, setText] = useState(formatted);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setText(formatted);
+  }, [formatted]);
   return (
-    <div>
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        id={id}
-        value={value}
-        placeholder={placeholder}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </div>
+    <Input
+      id={id}
+      value={text}
+      placeholder={placeholder}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        setText(formatted);
+      }}
+      onChange={(event) => {
+        const raw = event.target.value;
+        setText(raw);
+        onChange(
+          raw
+            .split(/[、,，]/)
+            .map((item) => item.trim())
+            .filter(Boolean),
+        );
+      }}
+    />
   );
 }
 
-function VisualBibleTriState({
-  id,
-  label,
+/** 多行文本域：输入过程中保留尾部空行与未输入完的新行，避免按 Enter 换行被立即吞掉。 */
+function BufferedLinesTextarea({
+  rows,
   value,
   onChange,
 }: {
-  id: string;
-  label: string;
-  value: boolean | null | undefined;
-  onChange: (value: boolean | undefined) => void;
+  rows: number;
+  value: string;
+  onChange: (raw: string) => void;
 }) {
+  const [text, setText] = useState(value);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!focusedRef.current) setText(value);
+  }, [value]);
   return (
-    <div>
-      <Label htmlFor={id}>{label}</Label>
-      <Select
-        id={id}
-        value={toTriState(value)}
-        onChange={(event) => onChange(fromTriState(event.target.value))}
-      >
-        <option value="">未设置</option>
-        <option value="false">禁用</option>
-        <option value="true">启用</option>
-      </Select>
-    </div>
-  );
-}
-
-function VisualBibleNumber({
-  id,
-  label,
-  value,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  value: number | null | undefined;
-  onChange: (value: number | undefined) => void;
-}) {
-  return (
-    <div>
-      <Label htmlFor={id}>{label}</Label>
-      <Input
-        id={id}
-        type="number"
-        min={0}
-        max={1}
-        step={0.1}
-        value={value ?? ""}
-        onChange={(event) => {
-          const raw = event.target.value;
-          onChange(raw === "" ? undefined : Number(raw));
-        }}
-      />
-    </div>
-  );
-}
-
-/** 自动推导模式下的只读回显：展示最终会编译进提示词的规范原文。 */
-function VisualBibleDerivedPreview({ projectId }: { projectId: string }) {
-  const { data, isLoading, isError } = useQuery({
-    queryKey: ["projects", projectId, "visual-bible-preview"],
-    queryFn: () => api.projects.visualBiblePreview(projectId),
-    enabled: Boolean(projectId),
-    staleTime: 30_000,
-  });
-  if (isLoading) {
-    return (
-      <div className="rounded-xl border border-line px-3 py-2.5 text-xs leading-5 text-muted">
-        正在推导当前画风的结构化约束…
-      </div>
-    );
-  }
-  if (isError || !data) {
-    return (
-      <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-5 text-amber-800 dark:border-amber-500/25 dark:bg-amber-500/10 dark:text-amber-300">
-        回显加载失败：无法获取当前画风的结构化推导结果，请刷新页面重试。
-      </div>
-    );
-  }
-  return (
-    <div className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs leading-5 text-sky-800 dark:border-sky-500/25 dark:bg-sky-500/10 dark:text-sky-300">
-      <p className="mb-1 font-semibold">
-        当前自动推导结果（依据「统一画风」，未保存也生效）
-      </p>
-      {!data.style_prompt?.trim() ? (
-        <p>
-          项目尚未保存统一画风：填写画风并点击「保存」后，这里会显示该画风自动推导出的结构化约束。
-        </p>
-      ) : data.rendered ? (
-        <p>
-          {data.rendered}
-        </p>
-      ) : (
-        <p>
-          当前画风未命中二维/水墨/写实/3D 类关键词，无结构化推导，仅使用画风原文。
-        </p>
-      )}
-    </div>
+    <Textarea
+      rows={rows}
+      value={text}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        setText(value);
+      }}
+      onChange={(event) => {
+        const raw = event.target.value;
+        setText(raw);
+        onChange(raw);
+      }}
+    />
   );
 }
 
 export function WritingPage() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const { dark } = useTheme();
+  const hasGlobalBorderBeam = useGlobalBorderBeam();
   const { activeProject, activeProjectId } = useProject();
   const { activeChapterId, activeChapter } = useChapter();
   const [tab, setTab] = useState<WritingTab>("screenplay");
@@ -400,20 +203,18 @@ export function WritingPage() {
   activeProjectIdRef.current = activeProjectId;
   const activeChapterIdRef = useRef(activeChapterId);
   activeChapterIdRef.current = activeChapterId;
-  // 记录上一个章节：切换章节时把未保存草稿保存到原章节，避免串写
+  // 记录上一个项目与章节：切换时把未保存草稿存回原项目/原章节，避免静默丢稿或串写。
+  const previousProjectIdRef = useRef(activeProjectId);
   const previousChapterIdRef = useRef(activeChapterId);
+  const hydratedChapterSourceIdRef = useRef<string>("");
   // 正文输入实时镜像：切换章节时用于把旧章节未保存正文存回原章节。
   const chapterSourceRef = useRef(chapterSource);
   chapterSourceRef.current = chapterSource;
-  // 画风输入 dirty 实时镜像：保存请求在途时判断是否有新输入，避免被响应回填覆盖。
-  const stylePromptDirtyRef = useRef(stylePromptDirty);
-  stylePromptDirtyRef.current = stylePromptDirty;
-  // 视觉圣经 dirty 实时镜像：保存请求在途时判断是否有新编辑，避免被响应回填覆盖。
-  const visualBibleDirtyRef = useRef(visualBibleDirty);
-  visualBibleDirtyRef.current = visualBibleDirty;
-  // 各章节已加载内容的状态（按 chapterId 记忆）：切章自动保存草稿时保持
-  // confirmed 不被静默降级为 ready。
-  const statusByChapterRef = useRef<Record<string, Record<WritingTab, string>>>({});
+  // 画风/视觉圣经输入实时镜像：保存请求在途时比对提交快照与最新值，仅当无新增编辑时才清 dirty。
+  const stylePromptRef = useRef(stylePrompt);
+  stylePromptRef.current = stylePrompt;
+  const visualBibleRef = useRef(visualBible);
+  visualBibleRef.current = visualBible;
   // 草稿所基于的修订号独立于查询缓存，后台刷新不能替旧草稿放行版本门禁。
   const loadedScreenplayRevision = useRef<Record<string, number>>({});
 
@@ -438,19 +239,25 @@ export function WritingPage() {
   const analysisRecord = analysisQuery.data?.data ?? null;
   const screenplayRecord = screenplayQuery.data?.data ?? null;
 
-  useLayoutEffect(() => {
-    setAnalysis({});
-    setScreenplay(emptyScreenplay);
+  useEffect(() => {
+    const previousProject = previousProjectIdRef.current;
+    previousProjectIdRef.current = activeProjectId;
+    if (!previousProject || previousProject === activeProjectId) return;
+    // 切项目前先保存旧项目未落库的统一画风，不丢弃草稿；
+    // 章节草稿由下方 activeChapterId 切换 effect 负责存回原章节。
+    if (stylePromptDirty && !stylePromptMutation.isPending) {
+      stylePromptMutation.mutate({
+        projectId: previousProject,
+        value: stylePromptRef.current,
+      });
+    }
     setStylePrompt("");
     setStylePromptDirty(false);
     setVisualBible(null);
     setVisualBibleDirty(false);
     setVisualBibleOpen(false);
-    setDirty({ analysis: false, screenplay: false });
-    setServerUpdateAvailable({ analysis: false, screenplay: false });
-    setAnalysisValid(true);
-    hydratedVersion.current = { analysis: "", screenplay: "" };
-    editRevision.current = { analysis: 0, screenplay: 0 };
+    // editRevision 单调递增不归零，防止在途保存回调与新项目/新章节修订号撞号。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProjectId]);
 
   useEffect(() => {
@@ -466,11 +273,17 @@ export function WritingPage() {
   }, [activeProject?.visual_bible, visualBibleDirty]);
 
   useEffect(() => {
-    // 只随章节切换重置正文；保存后服务端 source_text 变化不应覆盖本地内容。
-    setChapterSource(activeChapter?.source_text || "");
-    setChapterSourceDirty(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChapter?.id]);
+    const nextChapterId = activeChapter?.id || "";
+    if (hydratedChapterSourceIdRef.current !== nextChapterId) {
+      hydratedChapterSourceIdRef.current = nextChapterId;
+      setChapterSource(activeChapter?.source_text || "");
+      setChapterSourceDirty(false);
+      return;
+    }
+    if (!chapterSourceDirty) {
+      setChapterSource(activeChapter?.source_text || "");
+    }
+  }, [activeChapter?.id, activeChapter?.source_text, chapterSourceDirty]);
 
   useEffect(() => {
     if (
@@ -494,13 +307,6 @@ export function WritingPage() {
     }
     setAnalysis(recordContent(analysisRecord, {}));
     hydratedVersion.current.analysis = version;
-    if (analysisRecord?.chapter_id) {
-      const byChapter = statusByChapterRef.current;
-      byChapter[analysisRecord.chapter_id] = {
-        ...byChapter[analysisRecord.chapter_id],
-        analysis: analysisRecord.status || "",
-      };
-    }
     setServerUpdateAvailable((current) =>
       current.analysis ? { ...current, analysis: false } : current,
     );
@@ -529,13 +335,6 @@ export function WritingPage() {
     setScreenplay(screenplayContent(screenplayRecord));
     hydratedVersion.current.screenplay = version;
     loadedScreenplayRevision.current[activeChapterId] = screenplayRecord?.revision ?? 0;
-    if (screenplayRecord?.chapter_id) {
-      const byChapter = statusByChapterRef.current;
-      byChapter[screenplayRecord.chapter_id] = {
-        ...byChapter[screenplayRecord.chapter_id],
-        screenplay: screenplayRecord.status || "",
-      };
-    }
     setServerUpdateAvailable((current) =>
       current.screenplay ? { ...current, screenplay: false } : current,
     );
@@ -570,13 +369,13 @@ export function WritingPage() {
       projectId: string;
       value: string;
     }) => api.projects.update(projectId, { style_prompt: value }),
-    onSuccess: async (project, { projectId }) => {
-      if (activeProjectIdRef.current === projectId) {
-        // 仅在保存期间没有继续输入时才回填，避免覆盖在途编辑。
-        if (!stylePromptDirtyRef.current) {
-          setStylePrompt(project.style_prompt);
-          setStylePromptDirty(false);
-        }
+    onSuccess: async (project, { projectId, value }) => {
+      if (
+        activeProjectIdRef.current === projectId &&
+        stylePromptRef.current === value
+      ) {
+        setStylePrompt(project.style_prompt);
+        setStylePromptDirty(false);
       }
       await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       // 回显块读取已保存画风：显式失效预览查询，避免 30 秒缓存内看到旧推导。
@@ -595,13 +394,14 @@ export function WritingPage() {
       projectId: string;
       value: VisualBible | null;
     }) => api.projects.update(projectId, { visual_bible: value }),
-    onSuccess: async (project, { projectId }) => {
-      if (activeProjectIdRef.current === projectId) {
-        // 仅在保存期间没有继续编辑时才回填，避免覆盖在途编辑。
-        if (!visualBibleDirtyRef.current) {
-          setVisualBible(project.visual_bible ?? null);
-          setVisualBibleDirty(false);
-        }
+    onSuccess: async (project, { projectId, value }) => {
+      if (
+        activeProjectIdRef.current === projectId &&
+        JSON.stringify(compactVisualBible(visualBibleRef.current) ?? null) ===
+          JSON.stringify(value ?? null)
+      ) {
+        setVisualBible(project.visual_bible ?? null);
+        setVisualBibleDirty(false);
       }
       await queryClient.invalidateQueries({ queryKey: queryKeys.projects });
       // 视觉圣经保存/重置后同步刷新自动推导回显。
@@ -678,11 +478,11 @@ export function WritingPage() {
       const isCurrentChapter = activeChapterIdRef.current === chapterId;
       const hasNewerEdits =
         editRevision.current[contentType] !== submittedRevision;
-      const byChapter = statusByChapterRef.current;
-      byChapter[chapterId] = {
-        ...byChapter[chapterId],
-        [contentType]: record.status,
-      };
+
+      if (contentType === "screenplay") {
+        // 本次自身保存成功已推进服务端修订号，后续继续保存须携带新修订号，避免自触发 409。
+        loadedScreenplayRevision.current[chapterId] = record.revision;
+      }
 
       if (isCurrentChapter) {
         hydratedVersion.current[contentType] = recordVersion(record);
@@ -691,7 +491,6 @@ export function WritingPage() {
             setAnalysis(recordContent(record, {}));
             setAnalysisValid(true);
           } else {
-            loadedScreenplayRevision.current[chapterId] = record.revision;
             setScreenplay(
               screenplayContent(
                 record as ContentRecord<ScreenplayContent>,
@@ -722,29 +521,31 @@ export function WritingPage() {
     },
     onError: async (error, { chapterId, contentType, status, editRevision: submittedRevision }) => {
       toast.error(formatError(error));
-      if (contentType === "screenplay" && status === "confirmed") {
-        const payload = error instanceof ApiError ? error.details : null;
-        const saved = payload && typeof payload === "object" && "saved_screenplay" in payload
-          ? payload.saved_screenplay as ContentRecord<ScreenplayContent> | undefined
-          : undefined;
-        if (saved?.chapter_id === chapterId && typeof saved.revision === "number") {
-          queryClient.setQueryData(queryKeys.screenplay(chapterId), {
-            data: saved, missing: false,
-          });
-          if (activeChapterIdRef.current === chapterId) {
-            if (editRevision.current.screenplay === submittedRevision) {
-              // 这是本次提交产生的修正稿；没有新编辑时接续它，重试使用新修订号。
-              hydratedVersion.current.screenplay = recordVersion(saved);
-              loadedScreenplayRevision.current[chapterId] = saved.revision;
-              setScreenplay(screenplayContent(saved));
-              setDirty((current) => ({ ...current, screenplay: false }));
-              setServerUpdateAvailable((current) => ({ ...current, screenplay: false }));
-            } else {
-              setServerUpdateAvailable((current) => ({ ...current, screenplay: true }));
+      if (contentType === "screenplay") {
+        if (status === "confirmed") {
+          const payload = error instanceof ApiError ? error.details : null;
+          const saved = payload && typeof payload === "object" && "saved_screenplay" in payload
+            ? payload.saved_screenplay as ContentRecord<ScreenplayContent> | undefined
+            : undefined;
+          if (saved?.chapter_id === chapterId && typeof saved.revision === "number") {
+            queryClient.setQueryData(queryKeys.screenplay(chapterId), {
+              data: saved, missing: false,
+            });
+            if (activeChapterIdRef.current === chapterId) {
+              if (editRevision.current.screenplay === submittedRevision) {
+                // 这是本次提交产生的修正稿；没有新编辑时接续它，重试使用新修订号。
+                hydratedVersion.current.screenplay = recordVersion(saved);
+                loadedScreenplayRevision.current[chapterId] = saved.revision;
+                setScreenplay(screenplayContent(saved));
+                setDirty((current) => ({ ...current, screenplay: false }));
+                setServerUpdateAvailable((current) => ({ ...current, screenplay: false }));
+              } else {
+                setServerUpdateAvailable((current) => ({ ...current, screenplay: true }));
+              }
             }
           }
         }
-        // 普通版本冲突没有本次修正稿，仍保留本地编辑并提示用户选择。
+        // 无论是普通保存还是确认触发 409，都刷新剧本查询展示冲突状态并保留本地编辑。
         await queryClient.invalidateQueries({ queryKey: queryKeys.screenplay(chapterId) });
       }
     },
@@ -774,20 +575,20 @@ export function WritingPage() {
     if (dirty.analysis) tabsToSave.push("analysis");
     if (dirty.screenplay) tabsToSave.push("screenplay");
 
-    for (const tab of tabsToSave) {
-      // 保持原章节原状态：confirmed 的剧本不被静默降级为 ready。
-      const previousStatus =
-        statusByChapterRef.current[previous]?.[tab] || "";
-      saveMutation.mutate({
-        chapterId: previous,
-        status: previousStatus === "confirmed" ? "confirmed" : "ready",
-        contentType: tab,
-        content: tab === "analysis" ? analysis : screenplay,
-        editRevision: editRevision.current[tab],
-        expectedRevision: tab === "screenplay"
-          ? loadedScreenplayRevision.current[previous] ?? 0
-          : undefined,
-      });
+    if (!saveInFlight.current) {
+      for (const tab of tabsToSave) {
+        // 切章自动保存仅保存未落库草稿，避免在离章后台触发重型剧本确认复核。
+        saveMutation.mutate({
+          chapterId: previous,
+          status: "ready",
+          contentType: tab,
+          content: tab === "analysis" ? analysis : screenplay,
+          editRevision: editRevision.current[tab],
+          expectedRevision: tab === "screenplay"
+            ? loadedScreenplayRevision.current[previous] ?? 0
+            : undefined,
+        });
+      }
     }
     // 无论是否保存，都把本地草稿清空，防止旧章节内容残留显示在新章节上。
     setAnalysis({});
@@ -797,7 +598,7 @@ export function WritingPage() {
     setServerUpdateAvailable({ analysis: false, screenplay: false });
     setChapterSourceDirty(false);
     hydratedVersion.current = { analysis: "", screenplay: "" };
-    editRevision.current = { analysis: 0, screenplay: 0 };
+    // editRevision 保持单调递增（不归零），避免旧章节在途保存回调与新章节初值 0 撞号。
     // 该 effect 只在章节切换时运行，刻意不依赖 dirty/analysis/screenplay。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChapterId]);
@@ -1081,7 +882,6 @@ export function WritingPage() {
         projectId: activeProjectId,
         value: payload,
       });
-      setVisualBibleDirty(false);
       toast.success(payload ? "视觉圣经已保存" : "已重置为自动推导");
     } catch (error) {
       // 失败提示由 mutation 的 onError 统一处理；保留本地编辑等待重试。
@@ -1096,8 +896,6 @@ export function WritingPage() {
         projectId: activeProjectId,
         value: null,
       });
-      setVisualBible(null);
-      setVisualBibleDirty(false);
       toast.success("已重置为自动推导");
     } catch (error) {
       // 失败提示由 mutation 处理；重置失败时恢复服务端值，避免界面与服务端状态不一致。
@@ -1195,7 +993,7 @@ export function WritingPage() {
           }
         />
 
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/[0.06] bg-paper/80 px-3.5 py-2 shadow-card dark:border-white/[0.08] dark:bg-[#11141B]/80">
           <Tabs
             value={tab}
             onChange={(value) => setTab(value as typeof tab)}
@@ -1208,14 +1006,14 @@ export function WritingPage() {
             ]}
           />
           {currentRecord ? (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 pr-1">
               <StatusBadge status={
                 tab === "screenplay" && currentRecord.status === "confirmed" &&
                 (currentRecord.requires_source_review || dirty.screenplay || chapterSourceDirty)
                   ? "待复核"
                   : currentRecord.status
               } />
-              <span className="text-xs text-muted">
+              <span className="font-mono text-xs text-muted">
                 修订 R{currentRecord.revision}
               </span>
             </div>
@@ -1239,6 +1037,31 @@ export function WritingPage() {
         {stale ? (
           <div className="mb-5">
             <StaleNotice reason="小说正文已修改，当前文字结果基于旧来源。请核对后保留，或重新生成。" />
+          </div>
+        ) : null}
+
+        {screenplayRecord?.status === "generating" ? (
+          <div className="mb-5">
+            {/* 同屏最多激活 1 组 BorderBeam：顶部全局任务条已点亮时此处静面降级 */}
+            <SafeBorderBeam
+              active={!hasGlobalBorderBeam}
+              isDark={dark}
+              size="md"
+              colorVariant="ocean"
+              className="rounded-2xl"
+            >
+              <div className="flex items-center gap-3 rounded-2xl border border-vermilion/20 bg-paper px-4 py-3 dark:border-vermilion/30 dark:bg-[#111520]">
+                <SafeThinkingOrb state="searching" size={32} isDark={dark} />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-ink">
+                    AI 正在拆解章节剧情与场景对白…
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted">
+                    分析与剧本生成完成后会自动刷新，当前页面保持可阅读状态。
+                  </p>
+                </div>
+              </div>
+            </SafeBorderBeam>
           </div>
         ) : null}
 
@@ -1720,21 +1543,18 @@ export function WritingPage() {
                                 <Label htmlFor="vb-forbidden-styles">
                                   禁用风格 forbidden_styles（逗号或顿号分隔）
                                 </Label>
-                                <Input
+                                <DelimitedInput
                                   id="vb-forbidden-styles"
-                                  value={(
+                                  value={
                                     visualBible?.forbidden_styles ??
                                     derivedPreview?.forbidden_styles ??
                                     []
-                                  ).join("、")}
+                                  }
                                   placeholder="如：低多边形、赛博朋克"
-                                  onChange={(event) =>
+                                  onChange={(items) =>
                                     editVisualBible((current) => ({
                                       ...current,
-                                      forbidden_styles: event.target.value
-                                        .split(/[、,，]/)
-                                        .map((item) => item.trim())
-                                        .filter(Boolean),
+                                      forbidden_styles: items,
                                     }))
                                   }
                                 />
@@ -1878,29 +1698,19 @@ export function WritingPage() {
                               </div>
                               <div className="sm:col-span-2">
                                 <Label>出场人物（用顿号或逗号分隔）</Label>
-                                <Input
-                                  value={(scene.characters || []).join("、")}
-                                  onChange={(event) =>
-                                    updateScene(index, {
-                                      characters: event.target.value
-                                        .split(/[、,，]/)
-                                        .map((item) => item.trim())
-                                        .filter(Boolean),
-                                    })
+                                <DelimitedInput
+                                  value={scene.characters || []}
+                                  onChange={(items) =>
+                                    updateScene(index, { characters: items })
                                   }
                                 />
                               </div>
                               <div>
                                 <Label>关键物品（用顿号或逗号分隔）</Label>
-                                <Input
-                                  value={(scene.props || []).join("、")}
-                                  onChange={(event) =>
-                                    updateScene(index, {
-                                      props: event.target.value
-                                        .split(/[、,，]/)
-                                        .map((item) => item.trim())
-                                        .filter(Boolean),
-                                    })
+                                <DelimitedInput
+                                  value={scene.props || []}
+                                  onChange={(items) =>
+                                    updateScene(index, { props: items })
                                   }
                                 />
                               </div>
@@ -1923,15 +1733,10 @@ export function WritingPage() {
                               </div>
                               <div className="sm:col-span-2">
                                 <Label>原文段落编号（用顿号或逗号分隔）</Label>
-                                <Input
-                                  value={(scene.source_refs || []).join("、")}
-                                  onChange={(event) =>
-                                    updateScene(index, {
-                                      source_refs: event.target.value
-                                        .split(/[、,，]/)
-                                        .map((item) => item.trim())
-                                        .filter(Boolean),
-                                    })
+                                <DelimitedInput
+                                  value={scene.source_refs || []}
+                                  onChange={(items) =>
+                                    updateScene(index, { source_refs: items })
                                   }
                                 />
                               </div>
@@ -1983,20 +1788,25 @@ export function WritingPage() {
                               </div>
                               <div>
                                 <Label>对白（每行一条）</Label>
-                                <Textarea
+                                <BufferedLinesTextarea
                                   rows={5}
                                   value={(scene.dialogue || [])
-                                    .map((item) =>
-                                      typeof item === "string"
-                                        ? item
-                                        : `${String(item.speaker || item.character || "")}：${String(item.text || item.content || item.line || "")}`,
-                                    )
+                                    .map((item) => {
+                                      if (typeof item === "string") return item;
+                                      const speaker = String(
+                                        item.speaker || item.character || "",
+                                      ).trim();
+                                      const text = String(
+                                        item.text || item.content || item.line || "",
+                                      );
+                                      return speaker ? `${speaker}：${text}` : text;
+                                    })
                                     .join("\n")}
-                                  onChange={(event) =>
+                                  onChange={(raw) =>
                                     updateScene(index, {
-                                      dialogue: event.target.value
+                                      dialogue: raw
                                         .split("\n")
-                                        .filter(Boolean)
+                                        .filter((line) => line.trim())
                                         .map((line) => parseDialogueLine(line)),
                                     })
                                   }
@@ -2004,14 +1814,14 @@ export function WritingPage() {
                               </div>
                               <div>
                                 <Label>旁白（每行一条）</Label>
-                                <Textarea
+                                <BufferedLinesTextarea
                                   rows={5}
                                   value={(scene.narration || []).join("\n")}
-                                  onChange={(event) =>
+                                  onChange={(raw) =>
                                     updateScene(index, {
-                                      narration: event.target.value
+                                      narration: raw
                                         .split("\n")
-                                        .filter(Boolean),
+                                        .filter((line) => line.trim()),
                                     })
                                   }
                                 />

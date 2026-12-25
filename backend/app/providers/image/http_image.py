@@ -206,8 +206,11 @@ class HttpImageProvider(HttpProviderBase):
             filtered_params.pop(str(field), None)
         payload.update(filtered_params)
         effective_prompt = prompt
-        if multipart_references and options.get("reference_anchor_style") == "chinese":
+        anchor_style = str(options.get("reference_anchor_style") or "").strip().lower()
+        if reference_files and anchor_style == "chinese":
             effective_prompt = re.sub(r"@Image(\d+)", r"图片\1", prompt)
+        elif reference_files and anchor_style == "english":
+            effective_prompt = re.sub(r"@Image(\d+)", r"image \1", prompt)
         payload[str(options.get("prompt_field", "prompt"))] = effective_prompt
         if options.get("send_negative_prompt", True) and (
             negative_prompt or options.get("send_empty_negative_prompt", False)
@@ -223,7 +226,8 @@ class HttpImageProvider(HttpProviderBase):
             payload.setdefault("n", 1)
         if reference_files and not multipart_references:
             payload[str(options.get("references_field", "reference_images"))] = [
-                self._encode_reference(path, options) for path in reference_files
+                await asyncio.to_thread(self._encode_reference, path, options)
+                for path in reference_files
             ]
         if self.config.model:
             payload.setdefault(str(options.get("model_field", "model")), self.config.model)
@@ -255,6 +259,11 @@ class HttpImageProvider(HttpProviderBase):
             options=options,
             path_key="submit_status_path",
         )
+        if status == "failed":
+            error_raw = extract_path(response, str(options.get("error_path", "error")), "")
+            message_raw = extract_path(response, str(options.get("message_path", "message")), "")
+            detail = str(error_raw or message_raw or "图片生成提交被上游拒绝")[:300]
+            raise ProviderError(f"图片 Provider 提交失败：{detail}")
         result = self._result_values(response, options)
         if mode == "async" and not task_id:
             raise ProviderError("异步图片接口响应缺少 task_id")
@@ -424,23 +433,19 @@ class HttpImageProvider(HttpProviderBase):
         response: dict[str, Any],
         options: dict[str, Any],
     ) -> dict[str, str]:
+        raw_url = extract_path(
+            response,
+            str(options.get("result_url_path", "result.url")),
+            "",
+        )
+        raw_base64 = extract_path(
+            response,
+            str(options.get("result_base64_path", "result.base64")),
+            "",
+        )
         return {
-            "result_url": str(
-                extract_path(
-                    response,
-                    str(options.get("result_url_path", "result.url")),
-                    "",
-                )
-                or ""
-            ),
-            "content_base64": str(
-                extract_path(
-                    response,
-                    str(options.get("result_base64_path", "result.base64")),
-                    "",
-                )
-                or ""
-            ),
+            "result_url": "" if raw_url is None else str(raw_url),
+            "content_base64": "" if raw_base64 is None else str(raw_base64),
         }
 
     @staticmethod

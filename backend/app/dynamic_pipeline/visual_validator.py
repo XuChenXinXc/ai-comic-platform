@@ -97,12 +97,12 @@ FORBIDDEN_CJK_TERMS: tuple[str, ...] = (
     "景深",
 )
 _FORBIDDEN_LATIN_PATTERN = re.compile(
-    r"\b(?:"
+    r"(?<![A-Za-z0-9_])(?:"
     + "|".join(
         r"\s+".join(re.escape(part) for part in term.split())
         for term in sorted(FORBIDDEN_LATIN_TERMS, key=len, reverse=True)
     )
-    + r")\b",
+    + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
@@ -320,10 +320,18 @@ _VALIDATOR_DIAGNOSTIC_CODES = {
 }
 
 _GLOW_TERMS = ("光晕", "辉光", "泛光", "bloom")
+_BLOOM_BOUNDARY_RE = re.compile(r"(?<![A-Za-z0-9_])bloom(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
-def _style_disables_glow(style_source: str) -> bool:
-    """画风是否声明禁用辉光（「禁用电影级辉光」或「辉光…禁用/关闭」）。"""
+def _style_disables_glow(style_source: str, style: Any = None) -> bool:
+    """画风是否声明禁用辉光（结构化 cinematic_glow=False 或文本禁用声明）。"""
+    if isinstance(style, Mapping):
+        lighting = style.get("lighting")
+        if isinstance(lighting, Mapping) and lighting.get("cinematic_glow") is False:
+            return True
+    elif style is not None and hasattr(style, "lighting"):
+        if getattr(getattr(style, "lighting", None), "cinematic_glow", None) is False:
+            return True
     if not style_source:
         return False
     if "禁用电影级辉光" in style_source:
@@ -334,13 +342,7 @@ def _style_disables_glow(style_source: str) -> bool:
 
 
 def _style_exemption_text(style: Any) -> str:
-    """收集风格来源的全部文本（含结构化字段与禁止风格列表）作为豁免来源。
-
-    VisualBible 自己声明的内容（包括 forbidden_styles 中的 PBR/3D 等词）
-    不属于下游越权，必须豁免；否则渲染出的风格块会被自检误报。
-    注意：只收集正向/启用的声明，排除 global_negative_rules 负向排除规则，
-    避免负向要排除的禁词被反向当成正向豁免。
-    """
+    """收集风格来源的正向文本作为豁免来源（排除负向规则与 forbidden_styles）。"""
     if style is None:
         return ""
     if isinstance(style, Mapping):
@@ -353,7 +355,12 @@ def _style_exemption_text(style: Any) -> str:
     parts: list[str] = []
 
     def collect(value: Any, key: str = "") -> None:
-        if key in ("global_negative_rules", "negative_prompt", "negative_rules"):
+        if key in (
+            "global_negative_rules",
+            "negative_prompt",
+            "negative_rules",
+            "forbidden_styles",
+        ):
             return
         if isinstance(value, str):
             if value.strip():
@@ -411,10 +418,23 @@ def _cut_protocol_sections(prompt: str) -> str:
     """协议段（负向、运动风格锁、动画节奏锁）是约束文本而非内容，不参与正向扫描。"""
     body = prompt
     for label in (
-        "Negative", "Motion style lock", "Animation cadence lock",
-        "负向提示", "负向提示词", "负向约束", "运动风格锁", "动画节奏锁", "禁止出现",
+        "Negative prompt",
+        "Negative",
+        "Motion style lock",
+        "Animation cadence lock",
+        "负向提示词",
+        "负向提示",
+        "负向约束",
+        "运动风格锁",
+        "动画节奏锁",
+        "禁止出现",
     ):
-        match = re.search(rf"^\s*(?:【)?{label}(?:】)?\s*[:：]?", body, re.MULTILINE)
+        escaped = re.escape(label)
+        match = re.search(
+            rf"^\s*(?:【{escaped}】\s*[:：]?|{escaped}\s*[:：])",
+            body,
+            re.MULTILINE | re.IGNORECASE,
+        )
         if match:
             body = body[: match.start()]
     return body
@@ -424,36 +444,58 @@ def _positive_body(prompt: str) -> str:
     return _cut_protocol_sections(prompt or "")
 
 
-_NEGATION_PREFIXES = (
-    "无",
-    "不",
-    "禁",
-    "非",
-    "避免",
-    "排除",
-    "禁用",
-    "关闭",
+_CJK_NEGATION_RE = re.compile(
+    r"(?:"
+    r"禁用|禁止|不得|不要|不可|不能|无需|无须|避免|排除|关闭|取消|并非|不是|毫不|严禁|禁绝"
+    r"|非(?!常|凡|同)"
+    r"|不(?!同|断|时|少|久|光|过|论)"
+    r"|无(?!缝|边|限|数|比|论|意)"
+    r"|禁(?!城)"
+    r")"
 )
-_EN_NEGATION_RE = re.compile(r"\b(no|not|without)\b", re.IGNORECASE)
+_NEG_LIST_HEADER_RE = re.compile(
+    r"(?:禁止|禁用|避免|排除|不要|不得)(?:风格|元素|词|词汇|出现|包含)?\s*[:：][^\n。；;!！?？]*$"
+)
+_EN_NEGATION_RE = re.compile(r"\b(?:no|not|without|never|avoid)\b", re.IGNORECASE)
 _NEGATION_SUFFIXES = ("禁用", "关闭", "禁止")
 
 
 def _is_negated(text: str, start: int, end: int) -> bool:
-    """判断命中词是否处于否定语境（如「无体积光」「PBR 禁用」「禁用电影级辉光」）。"""
-    raw_before = text[max(0, start - 10) : start]
+    """判断命中词是否处于否定语境（如「无体积光」「PBR 禁用」「禁止风格：3D、PBR」）。"""
+    sent_raw = text[max(0, start - 64) : start]
+    sent_cut = max(
+        sent_raw.rfind("。"),
+        sent_raw.rfind("；"),
+        sent_raw.rfind(";"),
+        sent_raw.rfind("！"),
+        sent_raw.rfind("!"),
+        sent_raw.rfind("？"),
+        sent_raw.rfind("?"),
+        sent_raw.rfind("\n"),
+    )
+    sentence_before = sent_raw[sent_cut + 1 :] if sent_cut >= 0 else sent_raw
+    if _NEG_LIST_HEADER_RE.search(sentence_before):
+        return True
+
+    raw_before = text[max(0, start - 24) : start]
     last_punct_before = max(
         raw_before.rfind("。"),
         raw_before.rfind("；"),
         raw_before.rfind(";"),
         raw_before.rfind("！"),
+        raw_before.rfind("!"),
         raw_before.rfind("？"),
+        raw_before.rfind("?"),
+        raw_before.rfind("，"),
+        raw_before.rfind(","),
+        raw_before.rfind("、"),
         raw_before.rfind("\n"),
     )
     before = raw_before[last_punct_before + 1 :] if last_punct_before >= 0 else raw_before
-    if any(prefix in before for prefix in _NEGATION_PREFIXES) or _EN_NEGATION_RE.search(before):
+    if _CJK_NEGATION_RE.search(before) or _EN_NEGATION_RE.search(before):
         return True
 
-    raw_after = text[end : min(len(text), end + 10)]
+    raw_after = text[end : min(len(text), end + 16)]
     punct_candidates = [
         idx
         for idx in (
@@ -461,7 +503,12 @@ def _is_negated(text: str, start: int, end: int) -> bool:
             raw_after.find("；"),
             raw_after.find(";"),
             raw_after.find("！"),
+            raw_after.find("!"),
             raw_after.find("？"),
+            raw_after.find("?"),
+            raw_after.find("，"),
+            raw_after.find(","),
+            raw_after.find("、"),
             raw_after.find("\n"),
         )
         if idx >= 0
@@ -516,11 +563,31 @@ def _forbidden_hits(text: str) -> list[str]:
     return ordered
 
 
-def _contains_positive_claim(text: str, term: str) -> bool:
+def _contains_positive_claim(
+    text: str,
+    term: str,
+    *,
+    ignore_case: bool = False,
+) -> bool:
     """文本中是否以正向陈述出现该词；否定语境（「无景深」「禁用浅景深」）不计入。"""
+    if not text or not term:
+        return False
+    is_ascii = term.isascii() and any(ch.isalnum() for ch in term)
+    if is_ascii:
+        flags = re.IGNORECASE if ignore_case else 0
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])",
+            flags,
+        )
+        for match in pattern.finditer(text):
+            if not _is_negated(text, match.start(), match.end()):
+                return True
+        return False
+    haystack = text.casefold() if ignore_case else text
+    needle = term.casefold() if ignore_case else term
     start = 0
     while True:
-        index = text.find(term, start)
+        index = haystack.find(needle, start)
         if index < 0:
             return False
         if not _is_negated(text, index, index + len(term)):
@@ -531,12 +598,12 @@ def _contains_positive_claim(text: str, term: str) -> bool:
 def _conflict_hits(content: str, style_source: str) -> list[tuple[str, str]]:
     hits: list[tuple[str, str]] = []
     for first, second in _SEMANTIC_CONFLICT_PAIRS:
-        first_in_style = bool(style_source) and first in style_source
-        second_in_style = bool(style_source) and second in style_source
+        first_in_style = _contains_positive_claim(style_source, first, ignore_case=True)
+        second_in_style = _contains_positive_claim(style_source, second, ignore_case=True)
         if first_in_style and second_in_style:
             continue
-        first_in_content = _contains_positive_claim(content, first)
-        second_in_content = _contains_positive_claim(content, second)
+        first_in_content = _contains_positive_claim(content, first, ignore_case=True)
+        second_in_content = _contains_positive_claim(content, second, ignore_case=True)
         if first_in_content and second_in_content:
             hits.append((first, second))
             continue
@@ -564,23 +631,20 @@ _GENERIC_TERM_PREFIXES = {"背景", "画面", "材质", "真实", "光线", "光
 
 
 def _style_exempt_units(style_source: str) -> list[str]:
-    """画风原文中的概念单元，用于豁免下游复用的更长表达（如画风写「电影感」，下游写「电影感布光」）。
-
-    - 按标点/空白切分出的单元；
-    - 每个中文禁词的词根（前 2~3 字）若出现在画风原文中，视为画风已声明该概念。
-    过于通用的词（材质/光影/线条/背景/真实等）不做子串豁免，避免误放行真实冲突。
-    """
+    """画风原文中的正向概念单元，用于豁免下游复用的更长表达。"""
     units = [
         unit
         for unit in re.split(r"[\s，,。；;、]+", style_source)
-        if len(unit) >= 2 and unit not in _GENERIC_STYLE_UNITS
+        if len(unit) >= 2
+        and unit not in _GENERIC_STYLE_UNITS
+        and _contains_positive_claim(style_source, unit)
     ]
     roots = set()
     for term in FORBIDDEN_CJK_TERMS:
         root = term[:3] if len(term) >= 4 else term[:2]
         if root in _GENERIC_TERM_PREFIXES:
             continue
-        if root in style_source:
+        if _contains_positive_claim(style_source, root):
             roots.add(root)
     return [*units, *roots]
 
@@ -601,15 +665,23 @@ def validate_visual_prompt(
     diagnostics: list[dict[str, Any]] = []
 
     hits = _forbidden_hits(content)
-    folded_source = style_source.casefold()
     folded_units = [unit.casefold() for unit in _style_exempt_units(style_source)]
+
+    def _unit_exempts_term(unit: str, term_folded: str) -> bool:
+        if not unit:
+            return False
+        # 英文短词（如 "real"、"red"）必须整词匹配，避免误豁免 "realistic skin" / "red camera"。
+        if re.fullmatch(r"[a-z0-9._-]+", unit):
+            return bool(re.search(rf"(?<![a-z0-9]){re.escape(unit)}(?![a-z0-9])", term_folded))
+        return unit in term_folded
+
     exempt = {
         term
         for term in hits
-        if folded_source
+        if style_source
         and (
-            term.casefold() in folded_source
-            or any(unit in term.casefold() for unit in folded_units)
+            _contains_positive_claim(style_source, term, ignore_case=True)
+            or any(_unit_exempts_term(unit, term.casefold()) for unit in folded_units)
         )
     }
     violations = [term for term in hits if term.casefold() not in {e.casefold() for e in exempt}]
@@ -637,13 +709,18 @@ def validate_visual_prompt(
 
     # 画风禁用电影级辉光时，正文出现发光词会被生成模型理解为 bloom/glow，
     # 与负向约束直接冲突：提示改为「高亮逆光区域 / 明亮背景」等中性描述。
-    if _style_disables_glow(style_source):
-        folded_content = content.casefold()
+    if _style_disables_glow(style_source, style):
         glow_hits: list[str] = []
         for term in _GLOW_TERMS:
+            if term == "bloom":
+                for match in _BLOOM_BOUNDARY_RE.finditer(content):
+                    if not _is_negated(content, match.start(), match.end()):
+                        if term not in glow_hits:
+                            glow_hits.append(term)
+                continue
             start = 0
             while True:
-                index = folded_content.find(term.casefold(), start)
+                index = content.find(term, start)
                 if index < 0:
                     break
                 if not _is_negated(content, index, index + len(term)):
@@ -685,6 +762,7 @@ def is_visual_validator_code(code: str) -> bool:
 
 __all__ = [
     "ANIMATION_CADENCE_LOCK_TEXT",
+    "ANIMATION_CADENCE_LOCK_TEXT_2D_CINEMATIC",
     "ANIMATION_CADENCE_LOCK_TEXT_3D",
     "ANIMATION_CADENCE_LOCK_TEXT_PHOTOREAL",
     "ANIMATION_CADENCE_LOCK_TEXT_UNKNOWN",

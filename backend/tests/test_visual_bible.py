@@ -300,8 +300,23 @@ def test_compile_keyframe_prompt_注入结构化约束() -> None:
 
     assert "结构化画风规范：" in prompt
     assert "景深：禁用" in prompt
-    assert "negative prompt:" in prompt
-    assert "PBR" in prompt
+    assert "negative prompt:" not in prompt
+    prompt_with_neg = compile_keyframe_prompt(
+        style_prompt="东方粗笔重彩·写意水墨二维国漫风",
+        aspect_ratio="16:9",
+        image_prompt="少女推门走入大殿",
+        anchors=[],
+        shot_context={
+            "characters": "林小满",
+            "scene_name": "大殿",
+            "shot_type": "中景",
+            "camera_angle": "平视",
+        },
+        negative_prompt="",
+        include_negative=True,
+    )
+    assert "negative prompt:" in prompt_with_neg
+    assert "PBR" in prompt_with_neg
 
 
 def test_compile_video_prompt_注入结构化约束() -> None:

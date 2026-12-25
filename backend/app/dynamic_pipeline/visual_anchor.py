@@ -102,7 +102,6 @@ _BASE_TWO_D_FORBIDDEN_STYLES = [
     "3D",
     "photorealistic",
     "PBR",
-    "cel-shading",
     "concept art",
     "oil painting",
 ]
@@ -119,26 +118,65 @@ def _derive_structured_style(style_prompt: str) -> dict[str, Any]:
     if not prompt:
         return {}
     folded = prompt.casefold()
-    two_dimensional = any(
-        key in folded for key in ("二维", "国漫", "漫画", "动漫", "2d", "漫风", "仿真人")
+    # 先剥离明确否定的 3D/写实/真人声明（如「非3D」「不是真人」「无写实」），
+    # 避免被反向关键词触发写实分支。
+    affirmative = re.sub(
+        r"(?:非|不是|无|禁用|禁止|避免|排除)\s*(?:3d|三维|cg渲染|游戏cg|建模|真人|实拍|摄影|写实)",
+        "",
+        folded,
     )
-    ink = any(key in folded for key in ("水墨", "写意", "国画"))
-    semi_realistic = "半写实" in folded
-    realistic = (
-        ("写实" in folded and not semi_realistic)
-        or ("真人" in folded and "仿真人" not in folded)
-        or any(
-            key in folded
-            for key in ("3d", "三维", "实拍", "摄影", "电影级", "cg渲染")
+    two_dimensional = any(
+        key in folded
+        for key in (
+            "二维",
+            "国漫",
+            "漫画",
+            "动漫",
+            "2d",
+            "漫风",
+            "仿真人",
+            "二次元",
+            "日漫",
+            "韩漫",
+            "美漫",
+            "番剧",
+            "条漫",
+            "网漫",
+            "厚涂",
+            "伪厚涂",
+            "2.5d",
+            "赛璐璐",
+            "平涂",
+            "轻小说",
         )
     )
-    if realistic:
+    ink = any(key in folded for key in ("水墨", "写意", "国画"))
+    painterly = any(key in folded for key in ("厚涂", "伪厚涂", "2.5d"))
+    semi_realistic = "半写实" in folded
+    explicit_3d = any(
+        key in affirmative for key in ("3d", "三维", "cg渲染", "游戏cg", "建模")
+    )
+    realistic = (
+        ("写实" in affirmative and not semi_realistic)
+        or ("真人" in affirmative and "仿真人" not in affirmative)
+        or explicit_3d
+        or any(key in affirmative for key in ("实拍", "摄影"))
+    )
+    # 仅包含电影感词（如「电影级二维国漫」「电影级水墨」）不应劫持二维/水墨分支；
+    # 除非同时明确要求 3D/写实/实拍，否则按二维/水墨分支处理。
+    non_photoreal_override = (
+        (two_dimensional or ink)
+        and not explicit_3d
+        and "写实" not in affirmative
+        and "实拍" not in affirmative
+        and "真人" not in affirmative
+    )
+    if realistic and not non_photoreal_override:
         # 写实/3D 画风不套用二维禁则，改为锁定「摄影写实 / 三维CG」的正向指纹：
         # 用户自由文本（style_prompt）仍然唯一可信，但推导出的结构化字段把宽泛的
         # 写实语义压成一组稳定视觉参数，防止逐镜滑向二维手绘或真人实拍互相漂移。
-        realistic_3d = any(
-            key in folded for key in ("3d", "三维", "cg渲染", "游戏cg", "建模")
-        )
+        # 复用已剥离否定声明的 explicit_3d，避免「真人写实，非3D」被误判为三维 CG。
+        realistic_3d = explicit_3d
         cinematic = "电影级" in folded or "影视级" in folded or "电影感" in folded
         if realistic_3d:
             # 渲染描述压缩：每个渲染概念只声明一次。媒介与排除（CG 动画质感、
@@ -263,17 +301,18 @@ def _derive_structured_style(style_prompt: str) -> dict[str, Any]:
             "realistic_shading": None if semi_realistic else False,
         },
     }
-    # 赛璐璐/平涂类画风禁用 cel-shading 会反向禁用自身表达方式，
-    # 画风原文声明该词时从默认禁则中剔除。
+    # 普通二维/国漫/赛璐璐不禁用 cel-shading（避免正向描线平涂与负向禁 cel-shading 互搏）；
+    # 仅在水墨、半写实或厚涂/2.5D（需要柔光体积明暗、忌硬边赛璐璐切块）时加入禁用列表。
     forbidden_styles = copy.deepcopy(_BASE_TWO_D_FORBIDDEN_STYLES)
-    if "赛璐璐" in folded or "平涂" in folded:
-        forbidden_styles = [
-            item for item in forbidden_styles if item.casefold() != "cel-shading"
-        ]
+    if (
+        (ink or semi_realistic or painterly)
+        and "赛璐璐" not in folded
+        and "平涂" not in folded
+    ):
+        forbidden_styles.append("cel-shading")
     result["forbidden_styles"] = forbidden_styles
-    if not ink and not semi_realistic:
-        # 普通二维（国漫/漫画/动漫/2d/漫风）默认：清晰描线 + 平涂上色，
-        # 让视觉圣经面板的线条/上色分组也有推导回显，而不是永远空白。
+    if not ink and not semi_realistic and not painterly:
+        # 普通二维（国漫/漫画/动漫/2d/漫风/二次元/日漫/韩漫/赛璐璐）默认：清晰描线 + 平涂上色
         result["line"] = {
             "type": "清晰描线",
             "thickness": "中等",
@@ -284,6 +323,43 @@ def _derive_structured_style(style_prompt: str) -> dict[str, Any]:
             "saturation": "自然",
             "color_count": "自然",
         }
+    elif painterly and not semi_realistic and not ink:
+        # 2.5D / 厚涂 / 伪厚涂漫剧：柔和笔触塑形 + 体积光影层次，保持动漫五官比例
+        result["line"] = {
+            "type": "细腻柔和勾线",
+            "thickness": "细",
+            "continuity": "连贯",
+        }
+        result["coloring"] = {
+            "method": "厚涂叠加柔和渐变上色",
+            "saturation": "中高",
+            "color_count": "丰富过渡",
+        }
+        result["shading"] = {
+            "method": "柔光体积明暗",
+            "gradient": "柔和渐变",
+            "realistic_shading": True,
+        }
+        result["material"] = {
+            "method": "厚涂绘画质感",
+            "pbr": False,
+            "photographic_reflection": False,
+        }
+        result["lighting"] = {
+            "realism": "动漫层次光影",
+            "volumetric": None,
+            "cinematic_glow": None,
+        }
+        result["depth_of_field"] = {"enabled": True}
+        result["realism"] = {"character": 0.65, "environment": 0.7}
+        result["texture"] = "精致厚涂笔触、通透光影过渡、细腻人物刻画"
+        result["render_fingerprint"] = (
+            "人物采用精致国风/二次元厚涂动漫造型，保留鲜明动漫五官比例与高辨识度剪影；"
+            "皮肤与发丝为通透哑光厚涂手绘质感，线条细腻柔和融入光影；"
+            "明暗采用柔和体积渐变而非硬边赛璐璐切块，场景富有空气感与色彩层次；"
+            "整体为高端2.5D厚涂漫剧动画质感，不是真人实拍，不是3D游戏CG。"
+        )
+        return result
     if semi_realistic:
         # 半写实仿真人漫风：主体仍是二维绘画，但保留写实明暗、真实比例与
         # 细腻肤色渲染；「影视级/电影感」变体额外放开写实电影布光与浅景深，
@@ -329,7 +405,7 @@ def _derive_structured_style(style_prompt: str) -> dict[str, Any]:
         result["render_fingerprint"] = (
             "人物采用接近真人比例的半写实人漫造型，五官真实但保留轻微漫画概括；"
             "皮肤为细腻哑光手绘质感，不出现真人毛孔摄影质感；"
-            "轮廓线极弱，仅在局部结构转折处可见；"
+            "线条细腻克制，仅在五官与结构转折处清晰收边；"
             "头发采用成束塑形与细碎发丝结合；"
             "衣物保持真实褶皱但带适度绘制概括；"
             "场景材质真实但不过度PBR化；"
@@ -632,13 +708,13 @@ def build_visual_style_spec(
     """
 
     values = copy.deepcopy(_DEFAULT_STYLE)
-    structured_supplied = False
+    explicit_fields: set[str] = set()
     if overrides:
         for key, value in overrides.items():
             # 结构化字段直接作为结构化覆盖（值为 Mapping 时）；其余键按别名走旧字段。
             if key in _STRUCTURED_STYLE_FIELDS and isinstance(value, Mapping):
                 values[key] = copy.deepcopy(dict(value))
-                structured_supplied = True
+                explicit_fields.add(key)
                 continue
             field_name = _STYLE_OVERRIDE_ALIASES.get(key, key)
             if field_name not in VisualStyleSpec.model_fields or field_name in {
@@ -648,13 +724,48 @@ def build_visual_style_spec(
                 continue
             if value is not None:
                 values[field_name] = copy.deepcopy(value)
+                explicit_fields.add(field_name)
     values["style_version"] = _text(style_version) or "dynamic-style-v1"
     supplemental = _text(style_prompt)
     values["style_prompt"] = supplemental or None
-    if not structured_supplied and supplemental:
+    if supplemental:
         derived = _derive_structured_style(supplemental)
         for field, field_value in derived.items():
-            values[field] = copy.deepcopy(field_value)
+            if field not in explicit_fields:
+                values[field] = copy.deepcopy(field_value)
+            elif (
+                field in _STRUCTURED_STYLE_FIELDS
+                and isinstance(field_value, Mapping)
+                and isinstance(values.get(field), Mapping)
+            ):
+                merged_sub = copy.deepcopy(dict(field_value))
+                for sub_key, sub_val in dict(values[field]).items():
+                    if sub_val is not None:
+                        merged_sub[sub_key] = copy.deepcopy(sub_val)
+                values[field] = merged_sub
+        # 仅当 forbidden_styles 来自自动推导时，剔除与用户显式结构化覆写互斥的项；
+        # 若用户自己显式填写了互斥的 forbidden_styles，保留给 model_validator 严格报错。
+        if "forbidden_styles" not in explicit_fields and isinstance(
+            values.get("forbidden_styles"), list
+        ):
+            material_val = values.get("material")
+            lighting_val = values.get("lighting")
+            dof_val = values.get("depth_of_field")
+            drop_lower: set[str] = set()
+            if isinstance(material_val, Mapping) and material_val.get("pbr") is True:
+                drop_lower.add("pbr")
+            if isinstance(lighting_val, Mapping) and lighting_val.get("cinematic_glow") is True:
+                drop_lower.update({"电影光", "cinematic"})
+            if isinstance(dof_val, Mapping) and dof_val.get("enabled") is True:
+                drop_lower.update(
+                    {"无景深", "no depth of field", "景深", "浅景深", "depth of field", "bokeh"}
+                )
+            if drop_lower:
+                values["forbidden_styles"] = [
+                    item
+                    for item in values["forbidden_styles"]
+                    if str(item).casefold() not in drop_lower
+                ]
     return VisualStyleSpec.model_validate(values)
 
 

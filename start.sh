@@ -13,12 +13,12 @@ if [ ! -d "backend" ] || [ ! -d "frontend" ]; then
     exit 1
 fi
 
-# 加载 .env 配置（如果存在）。使用 `set -a` 让 source 的变量自动 export，
-# 比 `xargs` 解析对含空格 / $ / 引号的值更安全。
+# 加载 .env 配置（如果存在）。剥离 Windows CRLF 的 \r 后逐行导出，
+# 兼容 Git Bash 与含空格 / $ / 引号的值。
 if [ -f ".env" ]; then
     set -a
-    # shellcheck disable=SC1091
-    . "./.env"
+    # shellcheck disable=SC1090
+    . <(tr -d '\r' < "./.env")
     set +a
 fi
 
@@ -27,6 +27,35 @@ APP_HOST="${APP_HOST:-127.0.0.1}"
 APP_PORT="${APP_PORT:-8012}"
 FRONTEND_HOST="${FRONTEND_HOST:-127.0.0.1}"
 FRONTEND_PORT="${FRONTEND_PORT:-3000}"
+
+format_url_host() {
+    case "$1" in
+        0.0.0.0|"::"|"[::]") echo "127.0.0.1" ;;
+        *:*)
+            case "$1" in
+                \[*\]) echo "$1" ;;
+                *) echo "[$1]" ;;
+            esac
+            ;;
+        *) echo "$1" ;;
+    esac
+}
+
+BACKEND_CLIENT_HOST="$(format_url_host "${APP_HOST}")"
+FRONTEND_CLIENT_HOST="$(format_url_host "${FRONTEND_HOST}")"
+PROJECT_ROOT="$(pwd)"
+
+# 同步前端代理目标与后端 CORS 白名单，避免修改端口后前后端无法通信。
+export VITE_BACKEND_URL="http://${BACKEND_CLIENT_HOST}:${APP_PORT}"
+EXTRA_ORIGIN="http://${FRONTEND_CLIENT_HOST}:${FRONTEND_PORT}"
+if [ -n "${APP_CORS_ORIGINS:-}" ]; then
+    case ",${APP_CORS_ORIGINS}," in
+        *",${EXTRA_ORIGIN},"*) ;;
+        *) export APP_CORS_ORIGINS="${APP_CORS_ORIGINS},${EXTRA_ORIGIN}" ;;
+    esac
+else
+    export APP_CORS_ORIGINS="http://127.0.0.1:3000,http://localhost:3000,${EXTRA_ORIGIN}"
+fi
 
 # 检查 Python 环境。venv 的可执行文件目录随平台不同：
 # POSIX 是 .venv/bin，Windows（含 Git Bash 下创建的 venv）是 .venv/Scripts。
@@ -58,10 +87,10 @@ if ! command -v ffmpeg &> /dev/null; then
     echo ""
 fi
 
-# 启动后端
-echo "🔧 启动后端服务器 (http://${APP_HOST}:${APP_PORT})..."
+# 启动后端（使用绝对路径，便于 stop.sh 精准识别所属项目进程）
+echo "🔧 启动后端服务器 (http://${BACKEND_CLIENT_HOST}:${APP_PORT})..."
 cd backend
-"${VENV_PYTHON}" -m uvicorn app.main:app --reload --host "${APP_HOST}" --port "${APP_PORT}" > ../backend.log 2>&1 &
+"${PROJECT_ROOT}/backend/${VENV_PYTHON}" -m uvicorn app.main:app --reload --host "${APP_HOST}" --port "${APP_PORT}" > ../backend.log 2>&1 &
 BACKEND_PID=$!
 cd ..
 
@@ -69,24 +98,32 @@ echo "   后端 PID: $BACKEND_PID"
 echo "   日志: backend.log"
 echo ""
 
-# 等待后端启动
-sleep 3
+# 轮询等待后端就绪（最多 30 秒，兼容冷启动与数据库迁移）
+BACKEND_READY=0
+for _ in $(seq 1 30); do
+    if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+        break
+    fi
+    if curl -fsS "http://${BACKEND_CLIENT_HOST}:${APP_PORT}/api/health" > /dev/null 2>&1; then
+        BACKEND_READY=1
+        break
+    fi
+    sleep 1
+done
 
-# 检查后端是否启动成功
-if curl -s "http://${APP_HOST}:${APP_PORT}/api/health" > /dev/null; then
+if [ "$BACKEND_READY" -eq 1 ]; then
     echo "✅ 后端启动成功"
 else
     echo "❌ 后端启动失败，请查看 backend.log"
-    kill $BACKEND_PID 2>/dev/null || true
+    kill "$BACKEND_PID" 2>/dev/null || true
     exit 1
 fi
 
 # 启动前端
 echo ""
-echo "🎨 启动前端服务器 (http://${FRONTEND_HOST}:${FRONTEND_PORT})..."
+echo "🎨 启动前端服务器 (http://${FRONTEND_CLIENT_HOST}:${FRONTEND_PORT})..."
 cd frontend
-# 前端开发服务器的 host/port 配置通过 vite.config.ts 或环境变量控制
-npm run dev > ../frontend.log 2>&1 &
+npm run dev -- --host "${FRONTEND_HOST}" --port "${FRONTEND_PORT}" > ../frontend.log 2>&1 &
 FRONTEND_PID=$!
 cd ..
 
@@ -94,15 +131,24 @@ echo "   前端 PID: $FRONTEND_PID"
 echo "   日志: frontend.log"
 echo ""
 
-# 等待前端启动
-sleep 5
+# 轮询等待前端就绪（最多 30 秒）
+FRONTEND_READY=0
+for _ in $(seq 1 30); do
+    if ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
+        break
+    fi
+    if curl -fsS "http://${FRONTEND_CLIENT_HOST}:${FRONTEND_PORT}" > /dev/null 2>&1; then
+        FRONTEND_READY=1
+        break
+    fi
+    sleep 1
+done
 
-# 检查前端是否启动成功
-if curl -s http://127.0.0.1:3000 > /dev/null; then
+if [ "$FRONTEND_READY" -eq 1 ]; then
     echo "✅ 前端启动成功"
 else
     echo "❌ 前端启动失败，请查看 frontend.log"
-    kill $BACKEND_PID $FRONTEND_PID 2>/dev/null || true
+    kill "$BACKEND_PID" "$FRONTEND_PID" 2>/dev/null || true
     exit 1
 fi
 
@@ -112,9 +158,9 @@ echo "🎉 AI 漫剧平台启动完成！"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 echo "📍 访问地址："
-echo "   前端界面: http://127.0.0.1:3000"
-echo "   后端 API: http://localhost:${APP_PORT}"
-echo "   API 文档: http://localhost:${APP_PORT}/docs"
+echo "   前端界面: http://${FRONTEND_CLIENT_HOST}:${FRONTEND_PORT}"
+echo "   后端 API: http://${BACKEND_CLIENT_HOST}:${APP_PORT}"
+echo "   API 文档: http://${BACKEND_CLIENT_HOST}:${APP_PORT}/docs"
 echo ""
 echo "📋 进程信息："
 echo "   后端 PID: $BACKEND_PID"
@@ -124,7 +170,7 @@ echo "🛑 停止服务："
 echo "   kill $BACKEND_PID $FRONTEND_PID"
 echo "   或者运行: ./stop.sh"
 echo ""
-echo "📖 使用指南: USAGE_GUIDE.md"
+echo "📖 说明文档: README.md"
 echo ""
 echo "按 Ctrl+C 查看日志，或直接打开浏览器访问..."
 

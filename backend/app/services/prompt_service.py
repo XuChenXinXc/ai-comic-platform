@@ -36,10 +36,8 @@ _NEGATIVE_PROMPT_LABEL = "negative prompt: "
 _FIXED_VISUAL_ASPECT_RATIOS = {
     "character": "3:2",
     "prop": "3:2",
-    "scene": "16:9",
-    "keyframe": "16:9",
-    "video": "16:9",
 }
+_DEFAULT_SCENE_ASPECT_RATIO = "16:9"
 # 用户/模型可控字段拼进提示词前的清洗：换行与制表符会切断版面段落结构，
 # 书名号/尖括号/引号可被用来伪造标题或指令行；正常中文标点与圆括号保留。
 _FIELD_LINE_BREAK_RE = re.compile(r"[\r\n\t\u2028\u2029]+")
@@ -69,7 +67,11 @@ _SCENE_LABEL_PREFIX_PATTERN = re.compile(r"^\s*(?:场景|场次)\s*\d+\s*[:：\s
 _NON_PLACE_JUNK_PATTERN = re.compile(
     r"动作|旁白|对白|台词|景别|机位|运镜|镜头|节拍|剧本|分镜|吐槽|改稿"
 )
-_SCENE_CLAUSE_PATTERN = re.compile(r"[^。！？；;\n]+[。！？；;]?\s*")
+_SCENE_CLAUSE_PATTERN = re.compile(r"[^。！？；;，,\n]+[。！？；;，,]?\s*")
+_SCENE_PERSON_NEGATION_PATTERN = re.compile(
+    r"(?:无|没有|不含|不出现|不得出现|禁止出现|禁止|严禁)[^，,。！？；;\n]{0,4}"
+    r"(?:人物|角色|人群|路人|行人|人影|身影|人形|人体)"
+)
 _SCENE_PERSON_MARKERS = (
     "人物",
     "角色",
@@ -80,6 +82,11 @@ _SCENE_PERSON_MARKERS = (
     "身影",
     "人形",
     "人体",
+)
+_SCENE_ARCHITECTURE_STATE_PATTERN = re.compile(
+    r"(?:从[\u4e00-\u9fff]{1,8}(?:进入|离开))"
+    r"|(?:(?:木门|房门|铁门|大门|玻璃门|拉门|推拉门|卷帘门|门扇|门|窗户|百叶窗|窗帘|纱帘|门帘|幕布|窗)"
+    r"(?:半|微|全|已|向外|向内|向侧)?(?:打开|拉开|推开|关上))"
 )
 _SCENE_PERSON_ACTION_MARKERS = (
     "站在",
@@ -160,7 +167,10 @@ def _sanitize_prompt_field(value: Any) -> str:
 
 
 def resolve_visual_aspect_ratio(target_type: str, fallback: str) -> str:
-    return _FIXED_VISUAL_ASPECT_RATIOS.get(target_type, fallback)
+    if target_type in _FIXED_VISUAL_ASPECT_RATIOS:
+        return _FIXED_VISUAL_ASPECT_RATIOS[target_type]
+    cleaned = str(fallback or "").strip()
+    return cleaned or _DEFAULT_SCENE_ASPECT_RATIO
 
 
 def style_anchor(
@@ -344,12 +354,17 @@ def _scene_environment_text(value: Any, fallback: str) -> str:
     if not text:
         return fallback
     clauses = _SCENE_CLAUSE_PATTERN.findall(text)
-    filtered = [
-        clause.strip()
-        for clause in clauses
-        if not any(marker in clause for marker in _SCENE_NON_ENVIRONMENT_MARKERS)
-        and _SCENE_PERSON_OWNED_OBJECT_PATTERN.search(clause) is None
-    ]
+    filtered: list[str] = []
+    for clause in clauses:
+        # 豁免明确否定语境（「无人物」「无路人」）与纯空间门窗/动线状态
+        # （如「木门半打开」「从玄关进入客厅」）。
+        check_text = _SCENE_PERSON_NEGATION_PATTERN.sub("", clause)
+        check_text = _SCENE_ARCHITECTURE_STATE_PATTERN.sub("", check_text)
+        if (
+            not any(marker in check_text for marker in _SCENE_NON_ENVIRONMENT_MARKERS)
+            and _SCENE_PERSON_OWNED_OBJECT_PATTERN.search(check_text) is None
+        ):
+            filtered.append(clause.strip())
     return "".join(filtered).strip() or fallback
 
 
@@ -382,6 +397,10 @@ _PHOTOREAL_NEGATIVE_TERMS = (
     "真人摄影",
     "产品摄影",
     "真实建筑摄影",
+    "写实PBR",
+    "镜面反射",
+    "透明折射",
+    "逼真材质贴图",
 )
 
 
@@ -394,13 +413,13 @@ def resolve_asset_negative_prompt(
     # 材质/光影表达方式由项目统一画风决定。
     defaults = {
         "character": "多人、身份漂移、脸型变化、发型变化、服装不一致、畸形手指、"
-        "除指定人物资料卡外的其他文字、数字、英文、标识、签名、水印、乱码或无意义符号、"
+        "环境背景、场景布景、文字、数字、英文、标识、签名、水印、乱码、"
         "真人摄影、产品摄影、3D建模渲染、写实PBR、镜面反射、透明折射、逼真材质贴图",
-        "prop": "完整人物、人物脸、多件物品、结构错误、比例错误、材质漂移、"
+        "prop": "完整人物、人物脸、断手、手部、多件物品、结构错误、比例错误、材质漂移、"
         "文字、水印、真人摄影、产品摄影、3D建模渲染、写实PBR、镜面反射、透明折射、"
         "逼真材质贴图",
         "scene": f"{_SCENE_REQUIRED_NEGATIVE_PROMPT}、空间结构矛盾、门窗家具漂移、"
-        "视角冲突、文字、水印、招牌店名、门头文字、真实建筑摄影、产品摄影、"
+        "俯视平面图、箭头标注、视角冲突、文字、水印、招牌店名、门头文字、真实建筑摄影、产品摄影、"
         "3D建模渲染、写实PBR、镜面反射、透明折射、逼真材质贴图",
     }
     default_prompt = defaults.get(
@@ -418,16 +437,22 @@ def resolve_asset_negative_prompt(
             merged_items.append(item)
     if style_spec is not None:
         medium = style_medium_of(style_spec)
-        if medium == "3d":
+        if medium == "3d" or bool(getattr(style_spec.material, "pbr", False)):
             # 画风正向启用 PBR/3D 渲染：剔除会反向禁用三维渲染表达的默认负向词，
             # 风格排除（真人实拍、二维平涂等）由画风指纹与 forbidden_styles 承担。
             # 无自定义负向时同样生效，否则纯默认负向仍会与正向主画风互相否定。
             merged_items = [
                 item for item in merged_items if item not in _PBR_RENDER_NEGATIVE_TERMS
             ]
-        elif medium == "photoreal":
+        if medium == "photoreal" or (
+            medium == "3d"
+            and any(
+                token in str(style_spec.style_prompt or "")
+                for token in ("真人", "实拍", "写实摄影")
+            )
+        ):
             # 真人写实画风：正向指纹要求真人实拍质感，剔除默认负向中的
-            # 真人摄影类排除词，避免同一条提示词正负互斥。
+            # 真人摄影与写实材质排除词，避免同一条提示词正负互斥。
             merged_items = [
                 item for item in merged_items if item not in _PHOTOREAL_NEGATIVE_TERMS
             ]
@@ -441,6 +466,609 @@ def _expression_items(value: Any) -> list[str]:
     return [part.strip() for part in str(value or "").split("、") if part.strip()]
 
 
+def _asset_render_rules(style_medium: str) -> dict[str, str]:
+    """按项目画风媒介返回设定图渲染与材质降维句，避免与三维/真人画风互斥。"""
+    if style_medium == "photoreal":
+        return {
+            "character_render_line": (
+                "全画面保持清晰，材质、肤质、毛发与织物均呈现自然真实的质感与细腻纹理，"
+                "阴影过渡自然通透，避免死黑、画面脏灰或过度修图塑胶感。"
+            ),
+            "prop_render_line": (
+                "画面整体清晰通透，材质严格遵循真实物理质感"
+                "（金属、木质、皮革、玻璃或织物均按现实物理光影与纹理呈现），"
+                "结构边缘受控明确，避免脏暗与死黑。"
+            ),
+            "scene_render_line": (
+                "全画面清晰通透，遵循自然真实的空间纵深与物理透视；"
+                "木材、石材、金属、玻璃等材质均呈现真实可信的质感与细微纹理，"
+                "环境光过渡自然，暗部保留结构细节，避免画面脏暗或阴影死黑。"
+            ),
+            "prop_material_discipline": (
+                "金属、玻璃、塑料、屏幕等材质只记录真实物理结构事实"
+                "（是否透明、是否发光、表面光滑/磨砂或哑光、颜色与磨损）；"
+                "按真实物理材质与自然光影呈现质感，不额外指定主观渲染滤镜或夸张特效。"
+            ),
+            "prop_main_material_rule": (
+                "主体材质的光滑度、反光与透明表现遵循真实物理质感与材质事实"
+                "（光滑/哑光/透明/发光）受控呈现。"
+            ),
+        }
+    if style_medium == "3d":
+        return {
+            "character_render_line": (
+                "全画面保持清晰，材质以统一的三维卡通或半写实渲染质感呈现，"
+                "人物比例、脸部特征与服装体块结构严谨一致，表面质感统一，"
+                "阴影通透干净，避免阴影死黑、画面脏灰或材质混乱。"
+            ),
+            "prop_render_line": (
+                "画面整体清晰通透，材质以统一的三维材质质感呈现"
+                "（金属、木质、皮革与晶石保持一致的高光衰减与粗糙度），"
+                "结构边缘受控明确，避免脏暗与死黑。"
+            ),
+            "scene_render_line": (
+                "全画面清晰通透，以清晰稳定的三维空间透视表现纵深；"
+                "木材、石材、金属、玻璃等材质保持统一的三维表面质感与环境反射逻辑，"
+                "环境光过渡自然，暗部保留结构细节，避免画面脏暗或阴影死黑。"
+            ),
+            "prop_material_discipline": (
+                "金属、玻璃、塑料、屏幕等材质只记录结构事实：是否透明、是否发光、表面光滑或哑光、"
+                "颜色与磨损；光影与材质渲染遵循项目统一三维画风。"
+            ),
+            "prop_main_material_rule": (
+                "主体材质的光滑度、反光与透明表现按材质事实（光滑/哑光/透明/发光）"
+                "并遵循项目统一三维材质表现受控呈现。"
+            ),
+        }
+    if style_medium == "unknown":
+        return {
+            "character_render_line": (
+                "全画面保持清晰，材质与光影严格遵循项目既定画风，"
+                "人物比例、五官与服装结构一致，阴影通透干净，避免画面脏灰。"
+            ),
+            "prop_render_line": (
+                "画面整体清晰通透，材质与光影严格遵循项目既定画风，"
+                "结构边缘明确，避免脏暗与死黑。"
+            ),
+            "scene_render_line": (
+                "全画面清晰通透，空间透视稳定，材质与光影严格遵循项目既定画风，"
+                "环境光过渡自然，暗部保留结构细节。"
+            ),
+            "prop_material_discipline": (
+                "保持物品真实结构特征（光滑/哑光、透明/不透明、发光/不发光与固有色磨损），"
+                "呈现方式严格遵循项目既定画风。"
+            ),
+            "prop_main_material_rule": (
+                "主体材质表现遵循项目既定画风，结构与质感自然统一。"
+            ),
+        }
+    return {
+        "character_render_line": (
+            "全画面保持清晰，材质以二维笔触与色块概括，人物比例与五官结构遵循设定板；"
+            "发丝与织物以概括笔触表达，阴影通透干净，避免阴影死黑、画面脏灰或塑料感。"
+        ),
+        "prop_render_line": (
+            "画面整体清晰通透，材质以二维笔触与色块概括"
+            "（金属、木质、皮革与晶石只用概括的线条与色块表达质感），"
+            "结构边缘受控明确，避免脏暗与死黑。"
+        ),
+        "scene_render_line": (
+            "全画面清晰通透，以二维笔触与色块表现空间纵深；"
+            "木材、石材、金属、玻璃等材质只以笔触与色块概括，环境光过渡自然，"
+            "暗部保留结构细节，避免画面脏暗或阴影死黑。"
+        ),
+        "prop_material_discipline": (
+            "保持金属、玻璃、木质、布料与玉石的真实结构特征与固定磨损，材质表现遵循项目二维画风概括呈现。"
+        ),
+        "prop_main_material_rule": (
+            "主体材质的光滑度、哑光或半透明质感遵循项目统一二维画风自然呈现。"
+        ),
+    }
+
+
+def _clean_detail_text(detail: str) -> str:
+    detail_clean = detail.rstrip("。") if detail else detail
+    if not detail_clean or detail_clean == _PROFILE_NO_DETAIL_SENTINEL:
+        return ""
+    return detail_clean
+
+
+def _build_character_sheet_context(
+    *,
+    name: str,
+    profile: dict[str, Any],
+    detail: str,
+    consistency_keywords: list[str],
+    composition: str,
+    negative_prompt: str,
+    style_medium: str = "2d",
+) -> dict[str, Any]:
+    """统一构造角色设定图上下文，供模板渲染器与内置兜底函数共用。"""
+    concept = _profile_value(profile, "concept", "identity", fallback="")
+    title_suffix = f"・{concept}" if concept and concept != name else ""
+    age = _profile_value(profile, "age", fallback="")
+    gender = _profile_value(profile, "gender", fallback="")
+    identity = _profile_value(profile, "identity", fallback="")
+    worldview = _profile_value(profile, "worldview", "world", fallback="")
+    personality = _profile_value(profile, "personality", fallback="")
+    core = _profile_value(profile, "core", "concept", fallback="")
+    appearance = _profile_value(profile, "appearance", "face", fallback="")
+    hair = _profile_value(profile, "hair", fallback="")
+    eyes = _profile_value(profile, "eyes", fallback="")
+    normal_expression = _profile_value(profile, "normal_expression", "acting_traits", fallback="")
+    body = _profile_value(profile, "body", fallback="")
+    immutable = _profile_value(profile, "immutable_features", fallback="")
+    costume = _profile_value(profile, "costume", fallback="")
+    main_color = _profile_value(profile, "main_color", "color", fallback="")
+    accent_color = _profile_value(profile, "accent_color", fallback="")
+    material = _profile_value(profile, "costume_material", "material", fallback="")
+    upper = _profile_value(profile, "upper", "top", fallback="")
+    lower = _profile_value(profile, "lower", "bottom", fallback="")
+    outer = _profile_value(profile, "outer", "outerwear", fallback="")
+    shoes = _profile_value(profile, "shoes", "footwear", fallback="")
+    accessories = _profile_value(profile, "accessories", fallback="")
+
+    identity_parts = [name]
+    if age and gender:
+        identity_parts.append(f"一位{age}的{gender}角色")
+    elif age:
+        identity_parts.append(f"一位{age}的角色")
+    elif gender:
+        identity_parts.append(f"一位{gender}角色")
+    if identity:
+        identity_parts.append(f"身份为{identity}")
+    if worldview:
+        identity_parts.append(f"生活在{worldview}中")
+    if len(identity_parts) == 1:
+        identity_parts.append("核心角色")
+    identity_lines = ["，".join(identity_parts) + "。"]
+    if personality:
+        identity_lines.append(f"性格关键词为{personality}。")
+    if core and core != identity:
+        identity_lines.append(f"人物核心：{core}。")
+
+    appearance_parts: list[str] = []
+    if hair:
+        appearance_parts.append(f"发型{hair}")
+    if appearance:
+        appearance_parts.append(f"外貌{appearance}")
+    if eyes and eyes != appearance:
+        appearance_parts.append(eyes)
+    if normal_expression:
+        appearance_parts.append(f"常态表情{normal_expression}")
+    if body:
+        appearance_parts.append(f"身形{body}")
+    appearance_lines: list[str] = []
+    if appearance_parts:
+        appearance_lines.append("；".join(appearance_parts) + "。")
+    if immutable:
+        appearance_lines.append(
+            f"不可变视觉锚点：{immutable}；"
+            "固定不对称特征（如特定单侧耳钉、痣、发缝朝向、伤痕或饰品佩戴侧），"
+            "多角度严格保持方位与解剖学一致，严禁左右镜像颠倒。"
+        )
+    else:
+        appearance_lines.append(
+            "固定不对称特征（如特定单侧耳钉、痣、发缝朝向、伤痕或饰品佩戴侧），"
+            "多角度严格保持方位与解剖学一致，严禁左右镜像颠倒。"
+        )
+
+    costume_main_parts: list[str] = []
+    if costume:
+        costume_main_parts.append(f"角色穿着{costume}")
+    if main_color:
+        costume_main_parts.append(f"主色调为{main_color}")
+    if accent_color:
+        costume_main_parts.append(f"辅以{accent_color}少量点缀")
+    if material:
+        costume_main_parts.append(f"材质为{material}")
+    layer_parts: list[str] = []
+    for prefix, value in (
+        ("上装为", upper),
+        ("下装为", lower),
+        ("外搭为", outer),
+        ("鞋履为", shoes),
+        ("配饰", accessories),
+    ):
+        if value and value != costume:
+            layer_parts.append(f"{prefix}{value}")
+    costume_lines: list[str] = []
+    if costume_main_parts:
+        costume_lines.append("，".join(costume_main_parts) + "。")
+    if layer_parts:
+        costume_lines.append("；".join(layer_parts) + "。")
+    costume_lines.extend(
+        [
+            "角色采用标准无道具站姿：双臂自然下垂，双手自然放松，"
+            "不持武器或其他大型道具；如有核心道具，另出独立物品设定图。",
+            "整体造型与项目统一画风锚定完全一致，具有鲜明辨识度，"
+            "同时适合后续AI漫剧分镜图和视频生成时保持角色一致性。",
+        ]
+    )
+
+    info_lines = [f"角色姓名：{name}"]
+    if identity:
+        info_lines.append(f"身份定位：{identity}")
+    if core and core != identity:
+        info_lines.append(f"人物核心：{core}")
+
+    expression_raw = profile.get("expression_group") or profile.get("acting_traits")
+    expression_items = _expression_items(expression_raw)
+    expression_count = len(expression_items) or _DEFAULT_EXPRESSION_COUNT
+    expression_group = _profile_value(
+        profile,
+        "expression_group",
+        "acting_traits",
+        fallback=normal_expression,
+    )
+    if expression_items and expression_group:
+        expression_lead = (
+            f"右下约58%×45%区域排列{expression_count}个面部特写，分别为{expression_group}。"
+        )
+    elif expression_group:
+        expression_lead = (
+            f"右下约58%×45%区域排列{expression_count}个面部特写，基准情绪为{expression_group}。"
+        )
+    else:
+        expression_lead = (
+            f"右下约58%×45%区域排列{expression_count}个核心面部特写，展现日常自然微情绪变化。"
+        )
+    expression_line = (
+        f"{expression_lead}{expression_count}个面部特写必须保持完全一致的脸型、骨相、五官比例、年龄感、"
+        "肤色、发型和发色，涵盖正面与微侧角度，眼神光（catch-lights）与视线朝向明确，"
+        "生动传神地展现角色在漫剧中的情绪起伏与微表情张力，同时保持五官身份稳定不崩坏。"
+    )
+    expression_guard_line = (
+        f"主人物立绘、三视图和{expression_count}个面部特写必须严格表现为同一个{name}。"
+        "所有模块保持完全一致的脸型、骨相比例、五官、年龄感、肤色、身体比例、"
+        "发型结构、发色、服装款式、服装颜色、材质和核心视觉识别点。"
+    )
+
+    if costume and main_color:
+        costume_guard_prefix = (
+            f"三视图与特写小图必须严格保持主立绘的{costume}与{main_color}服装固有色，"
+        )
+    elif costume:
+        costume_guard_prefix = f"三视图与特写小图必须严格保持主立绘的{costume}服装款式与固有色，"
+    elif main_color:
+        costume_guard_prefix = f"三视图与特写小图必须严格保持主立绘的{main_color}服装固有色，"
+    else:
+        costume_guard_prefix = "三视图与特写小图必须严格保持主立绘的服装款式与固有色，"
+
+    color_fact_line = "采用均匀柔和的自然正面漫射光，清楚呈现人物五官轮廓、发色与服装固有色。"
+    if main_color and accent_color:
+        color_fact_line += f"角色核心配色为主色{main_color}、点缀色{accent_color}。"
+    elif main_color:
+        color_fact_line += f"角色核心主色为{main_color}。"
+    elif accent_color:
+        color_fact_line += f"角色点缀色以{accent_color}为核心。"
+
+    render_rules = _asset_render_rules(style_medium)
+    return {
+        "name": name,
+        "title_suffix": title_suffix,
+        "identity_section": "\n".join(identity_lines),
+        "appearance_section": "\n".join(appearance_lines),
+        "costume_section": "\n".join(costume_lines),
+        "detail": _clean_detail_text(detail),
+        "info_card_lines": "\n".join(info_lines),
+        "expression_line": expression_line,
+        "expression_guard_line": expression_guard_line,
+        "costume_guard_prefix": costume_guard_prefix,
+        "anchors": "、".join(consistency_keywords),
+        "composition": composition.rstrip("。") if composition else "",
+        "color_fact_line": color_fact_line,
+        "character_render_line": render_rules["character_render_line"],
+        "negative_prompt": negative_prompt,
+    }
+
+
+def _build_prop_sheet_context(
+    *,
+    name: str,
+    profile: dict[str, Any],
+    detail: str,
+    consistency_keywords: list[str],
+    composition: str,
+    negative_prompt: str,
+    style_medium: str = "2d",
+) -> dict[str, Any]:
+    """统一构造物品设定图上下文，供模板渲染器与内置兜底函数共用。"""
+    description = _profile_value(profile, "description", fallback="")
+    concept = _profile_value(profile, "concept", "description", fallback="")
+    title_suffix = f"・{concept}" if concept and concept != name else ""
+    worldview = _profile_value(profile, "worldview", "world", fallback="")
+    category = _profile_value(profile, "category", fallback="")
+    owner = _profile_value(profile, "owner", "user", fallback="")
+    plot_function = _profile_value(profile, "plot_function", fallback="")
+    silhouette = _profile_value(profile, "silhouette", "description", fallback="")
+    dimensions = _profile_value(profile, "dimensions", "size", fallback="")
+    weight = _profile_value(profile, "weight", fallback="")
+    special_features = _profile_value(profile, "special_features", fallback="")
+    front = _profile_value(profile, "front_structure", fallback="")
+    side = _profile_value(profile, "side_structure", fallback="")
+    back = _profile_value(profile, "back_structure", fallback="")
+    other = _profile_value(profile, "other_structure", fallback="")
+    key_position = _profile_value(profile, "key_structure_position", fallback="")
+    material = _profile_value(profile, "material", fallback="")
+    secondary_material = _profile_value(profile, "secondary_material", fallback="")
+    color = _profile_value(profile, "color", "main_color", fallback="")
+    accent_color = _profile_value(profile, "accent_color", fallback="")
+    surface = _profile_value(profile, "surface_texture", fallback="")
+    wear = _profile_value(profile, "wear", "usage_marks", fallback="")
+    detail_zone = _profile_value(profile, "detail_zone", fallback="") or special_features
+    scale = _profile_value(profile, "scale_reference", fallback="")
+
+    summary_parts = [name]
+    if worldview and category:
+        summary_parts.append(f"属于{worldview}中的{category}")
+    elif category:
+        summary_parts.append(f"属于{category}")
+    elif worldview:
+        summary_parts.append(f"属于{worldview}世界观中的道具")
+    if owner:
+        summary_parts.append(f"主要由{owner}使用")
+    if plot_function:
+        summary_parts.append(f"用于{plot_function}")
+    if len(summary_parts) == 1:
+        summary_parts.append("剧情关键道具")
+    core_lines = ["，".join(summary_parts) + "。"]
+
+    shape_parts: list[str] = []
+    if silhouette:
+        shape_parts.append(f"整体轮廓{silhouette}")
+    if dimensions:
+        shape_parts.append(f"尺寸约{dimensions}")
+    if weight:
+        shape_parts.append(f"重量感{weight}")
+    if shape_parts:
+        core_lines.append("，".join(shape_parts) + "。")
+    if special_features:
+        core_lines.append(f"核心视觉识别点包括：{special_features}。")
+
+    structure_parts: list[str] = []
+    for label, value in (
+        ("正面", front),
+        ("侧面", side),
+        ("背面", back),
+        ("顶部/底部/内部", other),
+        ("按钮、接口、纹样、把手等位于", key_position),
+    ):
+        if value:
+            structure_parts.append(f"{label}{value}")
+    if structure_parts:
+        structure_line = "；".join(structure_parts) + "。"
+    elif description and description != silhouette:
+        structure_line = f"整体外观：{description}。"
+    else:
+        structure_line = ""
+
+    material_parts: list[str] = []
+    for label, value in (
+        ("主体材质", material),
+        ("辅助材质", secondary_material),
+        ("主色", color),
+        ("点缀色", accent_color),
+        ("表面质感", surface),
+        ("固定磨损", wear),
+    ):
+        if value:
+            material_parts.append(f"{label}{value}")
+    material_line = "；".join(material_parts) + "。" if material_parts else ""
+
+    info_lines = [f"物品名称：{name}"]
+    if concept and concept != name:
+        info_lines.append(f"物品意象：{concept}")
+    if category:
+        info_lines.append(f"物品类别：{category}")
+    if owner:
+        info_lines.append(f"所属角色：{owner}")
+    if plot_function:
+        info_lines.append(f"主要用途：{plot_function}")
+    if material:
+        info_lines.append(f"核心材质：{material}")
+    if special_features:
+        info_lines.append(f"视觉识别点：{special_features}")
+    elif description and description != concept:
+        info_lines.append(f"外观摘要：{description}")
+
+    detail_zone_line = (
+        f"三个局部细节：{detail_zone}。"
+        if detail_zone
+        else "三个局部细节：清晰展示核心结构接缝、材质纹理与标志性细节特征。"
+    )
+    scale_line = (
+        f"展示物品标准尺寸标注与使用比例参考：{scale}。所有比例参考中的物品外观必须保持完全一致。"
+        if scale
+        else "展示物品标准尺寸标注与常见手部或参照物使用比例参考。"
+        "所有比例参考中的物品外观必须保持完全一致。"
+    )
+    render_rules = _asset_render_rules(style_medium)
+    return {
+        "name": name,
+        "title_suffix": title_suffix,
+        "core_setting_lines": "\n".join(core_lines),
+        "structure_line": structure_line,
+        "material_line": material_line,
+        "prop_material_discipline": render_rules["prop_material_discipline"],
+        "detail": _clean_detail_text(detail),
+        "info_card_lines": "\n".join(info_lines),
+        "prop_main_material_rule": render_rules["prop_main_material_rule"],
+        "detail_zone_line": detail_zone_line,
+        "scale_line": scale_line,
+        "anchors": "、".join(consistency_keywords),
+        "composition": composition.rstrip("。") if composition else "",
+        "prop_render_line": render_rules["prop_render_line"],
+        "negative_prompt": negative_prompt,
+    }
+
+
+def _build_scene_sheet_context(
+    *,
+    name: str,
+    profile: dict[str, Any],
+    detail: str,
+    consistency_keywords: list[str],
+    composition: str,
+    negative_prompt: str,
+    style_medium: str = "2d",
+    aspect_ratio: str = "16:9",
+) -> dict[str, Any]:
+    """统一构造场景设定图上下文（过滤所有人物相关描述），供模板渲染器与内置函数共用。"""
+    worldview = _scene_profile_value(profile, "worldview", "world", fallback="")
+    place_type = _scene_profile_value(profile, "place_type", "indoor_outdoor", fallback="")
+    layout = _scene_profile_value(profile, "space_keywords", "layout", fallback="")
+    scale = _scene_profile_value(profile, "scale", "shape_scale", fallback="")
+    furnishings = _scene_profile_value(profile, "furnishings", fallback="")
+    architecture = _scene_profile_value(profile, "architecture", fallback="")
+    regions = _scene_profile_value(profile, "regions", "layout", fallback="")
+    entrance = _scene_profile_value(profile, "entrance_position", fallback="")
+    windows = _scene_profile_value(profile, "window_position", fallback="")
+    movement = _scene_profile_value(profile, "movement_path", fallback="")
+    wall_material = _scene_profile_value(profile, "wall_material", fallback="")
+    floor_material = _scene_profile_value(profile, "floor_material", fallback="")
+    furniture_material = _scene_profile_value(profile, "furniture_material", fallback="")
+    glass_metal = _scene_profile_value(profile, "glass_metal_material", fallback="")
+    special_material = _scene_profile_value(profile, "special_material", fallback="")
+    color_mood = _scene_profile_value(profile, "color_mood", fallback="")
+    main_color = _scene_profile_value(profile, "main_color", "color_mood", fallback=color_mood)
+    accent_color = _scene_profile_value(profile, "accent_color", fallback="")
+    time_of_day = _scene_profile_value(profile, "time_of_day", fallback="")
+    weather = _scene_profile_value(profile, "weather", fallback="")
+    light_direction = _scene_profile_value(
+        profile, "light_direction", "lighting", "main_light", fallback=""
+    )
+    main_view = _scene_profile_value(profile, "main_view", fallback="主场景透视图（无人空镜）")
+    standard_view_1 = _scene_profile_value(
+        profile, "standard_view_1", fallback="正向全景（无人空镜）"
+    )
+    standard_view_2 = _scene_profile_value(
+        profile, "standard_view_2", fallback="反向或侧向全景（无人空镜）"
+    )
+    detail_zone = _scene_profile_value(profile, "detail_zone", fallback="") or furnishings
+
+    core_lines: list[str] = []
+    if worldview and place_type:
+        core_lines.append(f"{name}，位于{worldview}中的{place_type}。")
+    elif place_type:
+        core_lines.append(f"{name}，{place_type}。")
+    elif worldview:
+        core_lines.append(f"{name}，位于{worldview}。")
+    else:
+        core_lines.append(f"{name}，纯环境场景资产。")
+    space_parts: list[str] = []
+    if layout:
+        space_parts.append(f"空间关键词为{layout}")
+    if scale:
+        space_parts.append(f"空间规模{scale}")
+    if architecture:
+        space_parts.append(f"建筑与室内风格为{architecture}")
+    if space_parts:
+        core_lines.append("；".join(space_parts) + "。")
+    if furnishings:
+        core_lines.append(f"核心视觉识别点包括：{furnishings}。")
+
+    spatial_lines = ["以入口、主要空间轴线与主场景透视方向为统一方向基准。"]
+    if regions and regions != layout:
+        spatial_lines.append(f"主要区域：{regions}。")
+    nav_parts: list[str] = []
+    if entrance:
+        nav_parts.append(f"入口{entrance}")
+    if windows:
+        nav_parts.append(f"窗户/自然光入口{windows}")
+    nav_parts.append("表演活动区按主要区域和动线预留为空置空间")
+    if movement:
+        nav_parts.append(f"动线{movement}")
+    spatial_lines.append("；".join(nav_parts) + "。")
+    spatial_lines.append("所有通道宽度合理，符合真实使用逻辑。")
+
+    material_parts: list[str] = []
+    for label, value in (
+        ("墙面", wall_material),
+        ("地面", floor_material),
+        ("家具", furniture_material),
+        ("金属/玻璃", glass_metal),
+        ("特殊材质", special_material),
+    ):
+        if value:
+            material_parts.append(f"{label}{value}")
+    material_section_lines = (
+        "；".join(material_parts) + "。"
+        if material_parts
+        else "墙面、地面与核心陈设材质遵循上述建筑与环境设定，质感统一固定。"
+    )
+
+    color_parts: list[str] = []
+    if main_color:
+        color_parts.append(f"主色{main_color}")
+    if accent_color:
+        color_parts.append(f"点缀色{accent_color}")
+    color_prefix = (
+        f"固有色：{'，'.join(color_parts)}"
+        if color_parts
+        else "固有色：遵循场景真实固有色"
+    )
+    color_fact_text = (
+        f"{color_prefix}，保持 60:30:10 色彩层次平衡"
+        "（主空间色60%、辅助结构色30%、视觉焦点点缀色10%），"
+        "整体色调协调统一，便于后续各机位分镜保持色彩连贯。"
+    )
+
+    environment_detail = _clean_detail_text(_scene_environment_text(detail, ""))
+    environment_composition = _scene_environment_text(composition, "")
+    environment_keywords = [
+        kw for kw in (_scene_environment_text(item, "") for item in consistency_keywords) if kw
+    ]
+
+    info_lines = [f"场景名称：{name}"]
+    if place_type:
+        info_lines.append(f"场景定位：{place_type}")
+    if worldview:
+        info_lines.append(f"时代与世界观：{worldview}")
+    if layout:
+        info_lines.append(f"空间关键词：{layout}")
+    if furnishings:
+        info_lines.append(f"核心视觉识别点：{furnishings}")
+
+    detail_zone_line = (
+        f"三个关键区域细节：{detail_zone}。"
+        if detail_zone
+        else "三个关键区域细节：展示核心陈设细节、墙地材质交接与门窗光影区域细节。"
+    )
+    light_parts: list[str] = []
+    if time_of_day:
+        light_parts.append(f"时间：{time_of_day}")
+    if weather:
+        light_parts.append(f"天气：{weather}")
+    if light_direction:
+        light_parts.append(f"光源方向：{light_direction}")
+    lighting_facts = (
+        "；".join(light_parts) + "。各视图保持统一受光方向，空间结构与材质层次清晰通透。"
+        if light_parts
+        else "柔和自然环境光，各视图保持统一受光方向，空间结构与材质层次清晰通透。"
+    )
+    render_rules = _asset_render_rules(style_medium)
+    return {
+        "name": name,
+        "aspect_ratio": aspect_ratio or _DEFAULT_SCENE_ASPECT_RATIO,
+        "core_setting_lines": "\n".join(core_lines),
+        "spatial_relation_lines": "\n".join(spatial_lines),
+        "material_section_lines": material_section_lines,
+        "color_fact_text": color_fact_text,
+        "environment_detail": environment_detail,
+        "info_card_lines": "\n".join(info_lines),
+        "main_view": main_view,
+        "standard_view_1": standard_view_1,
+        "standard_view_2": standard_view_2,
+        "detail_zone_line": detail_zone_line,
+        "anchors": "、".join(environment_keywords),
+        "composition": environment_composition.rstrip("。") if environment_composition else "",
+        "lighting_facts": lighting_facts,
+        "scene_render_line": render_rules["scene_render_line"],
+        "negative_prompt": negative_prompt,
+    }
+
+
 def _character_setting_sheet(
     *,
     name: str,
@@ -449,69 +1077,23 @@ def _character_setting_sheet(
     consistency_keywords: list[str],
     composition: str,
     negative_prompt: str,
+    style_medium: str = "2d",
 ) -> str:
-    concept = _profile_value(profile, "concept", "identity", fallback="核心角色")
-    age = _profile_value(profile, "age", fallback="年龄以素材资料为准")
-    gender = _profile_value(profile, "gender", fallback="性别以素材资料为准")
-    identity = _profile_value(profile, "identity", fallback="核心角色")
-    worldview = _profile_value(profile, "worldview", "world", fallback="本项目世界观")
-    personality = _profile_value(profile, "personality", fallback="以素材资料为准")
-    core = _profile_value(profile, "core", "concept", fallback=identity)
-    appearance = _profile_value(profile, "appearance", "face", fallback="脸部特征以素材资料为准")
-    hair = _profile_value(profile, "hair", fallback="发型以素材资料为准")
-    eyes = _profile_value(profile, "eyes", "appearance", fallback="眼睛特征以素材资料为准")
-    normal_expression = _profile_value(
-        profile,
-        "normal_expression",
-        "acting_traits",
-        fallback="自然克制",
+    ctx = _build_character_sheet_context(
+        name=name,
+        profile=profile,
+        detail=detail,
+        consistency_keywords=consistency_keywords,
+        composition=composition,
+        negative_prompt=negative_prompt,
+        style_medium=style_medium,
     )
-    body = _profile_value(profile, "body", fallback="身形以素材资料为准")
-    immutable = _profile_value(profile, "immutable_features", fallback="固定识别特征以素材资料为准")
-    costume = _profile_value(profile, "costume", fallback="服装以素材资料为准")
-    main_color = _profile_value(profile, "main_color", "color", fallback="服装主色以素材资料为准")
-    accent_color = _profile_value(profile, "accent_color", fallback="服装点缀色以素材资料为准")
-    material = _profile_value(
-        profile, "costume_material", "material", fallback="服装材质以素材资料为准"
-    )
-    upper = _profile_value(profile, "upper", "top", fallback=costume)
-    lower = _profile_value(profile, "lower", "bottom", fallback=costume)
-    outer = _profile_value(profile, "outer", "outerwear", fallback=costume)
-    shoes = _profile_value(profile, "shoes", "footwear", fallback=costume)
-    accessories = _profile_value(profile, "accessories", fallback=immutable)
-    expression_group = _profile_value(
-        profile,
-        "expression_group",
-        "acting_traits",
-        fallback=normal_expression,
-    )
-    expression_items = _expression_items(
-        profile.get("expression_group") or profile.get("acting_traits")
-    )
-    expression_count = len(expression_items) or _DEFAULT_EXPRESSION_COUNT
-    anchors = "、".join(consistency_keywords)
-    detail_clean = detail.rstrip("。") if detail else detail
-    has_detail = bool(detail_clean) and detail_clean != _PROFILE_NO_DETAIL_SENTINEL
     paragraphs = [
-        f"《{name}・{concept} 角色基础设定稿》",
-        "角色身份设定：\n"
-        f"{name}，一位{age}的{gender}角色，身份为{identity}，生活在{worldview}中。\n"
-        f"性格关键词为{personality}。\n"
-        f"人物核心：{core}。",
-        "外貌锁定：\n"
-        f"发型{hair}；外貌{appearance}；{eyes}；常态表情{normal_expression}；"
-        f"身形{body}。\n"
-        f"不可变视觉锚点：{immutable}。",
-        "服装锁定：\n"
-        f"角色穿着{costume}，主色调为{main_color}，辅以{accent_color}少量点缀，"
-        f"材质为{material}。\n"
-        f"上装为{upper}；下装为{lower}；外搭为{outer}；鞋履为{shoes}；"
-        f"配饰{accessories}。\n"
-        "角色采用标准无道具站姿：双臂自然下垂，双手自然放松，"
-        "不持武器或其他大型道具；如有核心道具，另出独立物品设定图。\n"
-        "整体造型与项目统一画风锚定完全一致，具有鲜明辨识度，"
-        "同时适合后续AI漫剧分镜图和视频生成时保持角色一致性。",
-        f"细节补充：{detail_clean}。" if has_detail else "",
+        f"《{ctx['name']}{ctx['title_suffix']} 角色基础设定稿》",
+        f"角色身份设定：\n{ctx['identity_section']}",
+        f"外貌锁定：\n{ctx['appearance_section']}",
+        f"服装锁定：\n{ctx['costume_section']}",
+        f"细节补充：{ctx['detail']}。" if ctx["detail"] else "",
         "版式结构：\n"
         "整张角色设定展板使用与项目统一画风协调的干净底色（默认纯白；水墨、国画"
         "或古风类画风使用宣纸米白或留白底色），背景干净、明亮、极简、通透。"
@@ -519,7 +1101,7 @@ def _character_setting_sheet(
         "所有人物模块均置于统一设定稿底色中，不出现任何环境、布景或场景元素。\n"
         "仅使用极细分隔线建立版面秩序，分隔线颜色与项目统一画风协调，"
         "不使用厚重边框、大面积色块、复杂花纹或抢眼装饰。\n"
-        f"采用3:2横向宽幅、分块拼接式专业角色设定面板排版。画面只展示{name}同一名角色，"
+        f"采用3:2横向宽幅、分块拼接式专业角色设定面板排版。画面只展示{ctx['name']}同一名角色，"
         "不出现其他人物。\n"
         "面板只保留人物介绍、主人物立绘、三视图和核心面部特写四类信息，"
         "不加入服装拆解、配饰拆解、发型拆解、道具拆解、场景插图或意境参考图。\n"
@@ -527,50 +1109,38 @@ def _character_setting_sheet(
         "各模块内容：\n"
         "左上角叠放或邻接一个非常简洁的人物信息卡，不遮挡身体，"
         "与左侧主人物立绘形成一个完整区域。人物资料卡内容为：\n"
-        f"角色姓名：{name}\n"
-        f"身份定位：{identity}\n"
-        f"人物核心：{core}\n"
+        f"{ctx['info_card_lines']}\n"
         "人物资料卡采用现代官方设定稿式排版，标题、姓名和正文具有清晰的字号层级，"
-        "文字区域留白舒适、排列整齐。中文文字尽量清晰、准确、可读，"
-        "不要乱码、错字、重复文字或无意义符号。\n"
-        f"主人物立绘位于画面左侧主体区域，并在该区域内部居中完整站立，占整张画面约42%。"
+        "文字区域留白舒适、排列整齐。信息栏文字简洁清晰、不要乱码、错字、重复文字或无意义符号。\n"
+        "主人物立绘位于画面左侧主体区域，并在该区域内部居中完整站立，占整张画面约42%。"
         "完整展示头部、五官、发型、服装、鞋履和随身配饰；"
         "人物从头顶到脚底全部处于画面内，不裁切头部、手臂、腿部或鞋履，"
         "不被人物资料卡和其他模块遮挡。\n"
         "右上约58%×55%区域规整排列三张标准全身视图，依次为正面全身、标准侧面全身、"
         "背面全身。三张视图人物比例稍小，但必须完整展示鞋子。"
         "三张视图采用统一自然站姿、统一身体比例、统一服装、统一发型和统一光照，"
-        "清楚展示人物正面轮廓、侧面结构、背部造型和服装前后结构；"
+        "清楚展示人物正面轮廓、侧面结构、背部造型和服装前后结构"
+        "（背部清晰展示后背剪裁、衣领后侧、腰带扣或背部配饰细节，以供后续转身及过肩镜头严格参考）；"
         "每张视图均保持完整全身，不裁切、不遮挡、不采用夸张透视。\n"
-        f"右下约58%×45%区域排列{expression_count}个面部特写，"
-        f"分别为{expression_group}。"
-        f"{expression_count}个面部特写必须保持完全一致的脸型、骨相、五官比例、年龄感、"
-        "肤色、发型和发色，仅通过眼神、眉形、眼睑和嘴角的细微变化表现状态差异，"
-        "表情自然细腻，不夸张、不低幼、不颜艺化。",
+        f"{ctx['expression_line']}",
         "角色一致性要求：\n"
-        f"主人物立绘、三视图和{expression_count}个面部特写必须严格表现为同一个{name}。"
-        "所有模块保持完全一致的脸型、五官比例、年龄感、肤色、身体比例、发型结构、发色、"
-        "服装款式、服装颜色、材质和核心视觉识别点。\n"
+        f"{ctx['expression_guard_line']}\n"
         "不得生成不同版本的角色，不得改变年龄、脸型、服装或发型，不得随机增加或删除配饰。"
-        + f"三视图与特写小图必须严格保持主立绘的{costume}与{main_color}服装固有色，"
-        "严禁任何模块更换为白色或其他颜色服装，严禁脱去外搭或露异色内衬，整张设定板服装颜色绝对统一。"
-        + (f"一致性锚点：{anchors}。" if anchors else ""),
-        f"【角色身份唯一性】整张设定板不是多个相似人物，而是同一人物{name}的多角度、"
+        + ctx["costume_guard_prefix"]
+        + "严禁任何模块更换为白色或其他颜色服装，严禁脱去外搭或露异色内衬，"
+        "整张设定板服装颜色绝对统一。"
+        + (f"一致性锚点：{ctx['anchors']}。" if ctx["anchors"] else ""),
+        f"【角色身份唯一性】整张设定板不是多个相似人物，而是同一人物{ctx['name']}的多角度、"
         "多表情记录。所有模块共享同一角色身份编码。禁止因视角、表情或尺寸变化导致"
         "脸型重绘、年龄变化、美型程度变化、发量变化、发际线变化或服装重新设计。",
-        f"构图补充：{composition.rstrip('。')}。" if composition else "",
-        "灯光与色彩氛围：\n"
-        "只陈述光源方向与时间等事实，不写布光、氛围、造型气质或妆容画法；"
-        "光影表达方式完全由项目统一画风决定。"
-        f"角色固有色以{main_color}和{accent_color}为核心。",
+        f"构图补充：{ctx['composition']}。" if ctx["composition"] else "",
+        f"灯光与色彩氛围：\n{ctx['color_fact_line']}",
         "画质与成图要求：\n"
-        "全画面保持清晰，材质以二维笔触与色块概括，人物比例与五官结构遵循设定板；"
-        "发丝与织物以概括笔触表达，阴影通透干净，"
-        "避免阴影死黑、画面脏灰或塑料感。无景深模糊，无低清缩略图感，无杂色噪点，无脏污背景。\n"
+        f"{ctx['character_render_line']}无景深模糊，无低清缩略图感，无杂色噪点，无脏污背景。\n"
         "无其他人物，无不同版本角色，无重复头部，无多余肢体，无手脚缺失，无错误手指，"
         "无肢体粘连，无五官错位，无年龄漂移，无比例失衡，无服装变化，无发型变化，"
         "无服装穿模。版面模块对齐，间距统一，信息完整但不拥挤，留白舒适，视觉层级明确。",
-        f"{_NEGATIVE_PROMPT_LABEL}{negative_prompt}" if negative_prompt else "",
+        f"{_NEGATIVE_PROMPT_LABEL}{ctx['negative_prompt']}" if ctx["negative_prompt"] else "",
     ]
     return "\n\n".join(paragraph for paragraph in paragraphs if paragraph.strip())
 
@@ -583,61 +1153,36 @@ def _prop_setting_sheet(
     consistency_keywords: list[str],
     composition: str,
     negative_prompt: str,
+    style_medium: str = "2d",
 ) -> str:
-    concept = _profile_value(profile, "concept", "description", fallback="剧情道具")
-    worldview = _profile_value(profile, "worldview", "world", fallback="本项目世界观")
-    category = _profile_value(profile, "category", fallback="剧情道具")
-    owner = _profile_value(profile, "owner", "user", fallback="剧情角色")
-    plot_function = _profile_value(profile, "plot_function", fallback="推动当前剧情")
-    description = _profile_value(profile, "description", fallback="外观以素材资料为准")
-    silhouette = _profile_value(
-        profile, "silhouette", "description", fallback="整体轮廓以素材资料为准"
+    ctx = _build_prop_sheet_context(
+        name=name,
+        profile=profile,
+        detail=detail,
+        consistency_keywords=consistency_keywords,
+        composition=composition,
+        negative_prompt=negative_prompt,
+        style_medium=style_medium,
     )
-    dimensions = _profile_value(profile, "dimensions", "size", fallback="与使用场景相符")
-    weight = _profile_value(profile, "weight", fallback="符合材质与结构的重量感")
-    special_features = _profile_value(
-        profile, "special_features", fallback="关键结构以素材资料为准"
-    )
-    front = _profile_value(profile, "front_structure", "description", fallback=description)
-    side = _profile_value(profile, "side_structure", "description", fallback=description)
-    back = _profile_value(profile, "back_structure", "description", fallback=description)
-    other = _profile_value(profile, "other_structure", fallback=special_features)
-    key_position = _profile_value(profile, "key_structure_position", fallback=special_features)
-    material = _profile_value(profile, "material", fallback="主体材质以素材资料为准")
-    secondary_material = _profile_value(
-        profile, "secondary_material", fallback="辅助材质以素材资料为准"
-    )
-    color = _profile_value(profile, "color", "main_color", fallback="主色以素材资料为准")
-    accent_color = _profile_value(profile, "accent_color", fallback="点缀色以素材资料为准")
-    surface = _profile_value(profile, "surface_texture", fallback="表面质感以素材资料为准")
-    wear = _profile_value(profile, "wear", "usage_marks", fallback="固定使用痕迹以素材资料为准")
-    detail_zone = _profile_value(profile, "detail_zone", fallback=special_features)
-    scale = _profile_value(profile, "scale_reference", fallback="与成年人手掌的比例以素材资料为准")
-    anchors = "、".join(consistency_keywords)
-    detail_clean = detail.rstrip("。") if detail else detail
-    has_detail = bool(detail_clean) and detail_clean != _PROFILE_NO_DETAIL_SENTINEL
     paragraphs = [
-        f"《{name}・{concept} 完整道具设定稿》",
-        "核心物品设定：\n"
-        f"{name}，属于{worldview}中的{category}，主要由{owner}使用，用于{plot_function}。\n"
-        f"整体轮廓{silhouette}，尺寸约{dimensions}，重量感{weight}。\n"
-        f"核心视觉识别点包括：{special_features}。",
-        "外观结构与细节：\n"
-        f"正面{front}；侧面{side}；背面{back}；顶部/底部/内部{other}；"
-        f"按钮、接口、纹样、把手等位于{key_position}。\n"
-        "所有结构的位置符合真实使用逻辑，物品可以被正常握持、佩戴或摆放，"
-        "不出现无法操作或结构矛盾的部分。",
-        "材质与色彩设定：\n"
-        f"主体材质{material}；辅助材质{secondary_material}；主色{color}，"
-        f"点缀色{accent_color}；表面质感{surface}；固定磨损{wear}。\n"
-        "所有纹样、接缝、按钮、接口、结构、磨损位置和配色必须固定，"
-        "便于后续AI漫剧分镜图与视频生成保持一致。",
-        "材质降维（只记录事实，不写画法）：\n"
-        "金属、玻璃、塑料、屏幕等材质只记录结构事实：是否透明、是否发光、表面光滑或哑光、"
-        "颜色与磨损。\n"
-        "不使用真实PBR反射、镜面高光、透明折射、逼真材质贴图等渲染表达；"
-        "材质表达方式完全由项目统一画风决定。",
-        f"细节补充：{detail_clean}。" if has_detail else "",
+        f"《{ctx['name']}{ctx['title_suffix']} 完整道具设定稿》",
+        f"核心物品设定：\n{ctx['core_setting_lines']}",
+        (
+            f"外观结构与细节：\n{ctx['structure_line']}\n"
+            "所有结构的位置符合真实使用逻辑，物品可以被正常握持、佩戴或摆放，"
+            "不出现无法操作或结构矛盾的部分。"
+            if ctx["structure_line"]
+            else ""
+        ),
+        (
+            f"材质与色彩设定：\n{ctx['material_line']}\n"
+            "所有纹样、接缝、按钮、接口、结构、磨损位置和配色必须固定，"
+            "便于后续AI漫剧分镜图与视频生成保持一致。"
+            if ctx["material_line"]
+            else ""
+        ),
+        f"材质降维（只记录事实，不写画法）：\n{ctx['prop_material_discipline']}",
+        f"细节补充：{ctx['detail']}。" if ctx["detail"] else "",
         "版面背景与整体要求：\n"
         "整张物品设定展板使用与项目统一画风协调的干净底色（默认纯白；水墨、国画"
         "或古风类画风使用宣纸米白或留白底色），背景干净、明亮、极简、通透。"
@@ -645,54 +1190,44 @@ def _prop_setting_sheet(
         "仅使用极细分隔线建立版面秩序，分隔线颜色与项目统一画风协调。"
         "整体呈现本项目统一画风下的官方道具设定面板质感。",
         "版面排布结构：\n"
-        f"采用3:2横向宽幅、分块拼接式专业道具设定面板。画面只展示同一件{name}，"
+        f"采用3:2横向宽幅、分块拼接式专业道具设定面板。画面只展示同一件{ctx['name']}，"
         "不出现其他无关道具，不出现完整人物角色，不出现完整环境场景。\n"
         "面板只保留物品介绍、主物品展示图、标准多视图、三个关键细节"
         "和尺寸使用比例参考。",
         "左上角物品介绍区：\n"
         "在画面左上角设置简洁、规整的物品资料卡。\n"
         "物品资料卡内容为：\n"
-        f"物品名称：{name}\n"
-        f"物品意象：{concept}\n"
-        f"物品类别：{category}\n"
-        f"所属角色：{owner}\n"
-        f"主要用途：{plot_function}\n"
-        f"核心材质：{material}\n"
-        f"视觉识别点：{special_features}\n"
+        f"{ctx['info_card_lines']}\n"
         "资料卡采用官方道具设定稿式排版，标题与正文层级清晰，文字区域留白舒适。"
-        "中文尽量清晰、准确、可读，不要乱码、错字或无意义符号。",
+        "信息栏文字简洁清晰、不要乱码、错字或无意义符号。",
         "左侧主物品展示图：\n"
-        f"左侧主体区域放置一张尺寸最大的{name}立体展示图，占整张画面约40%至45%。\n"
+        f"左侧主体区域放置一张尺寸最大的{ctx['name']}立体展示图，占整张画面约40%至45%。\n"
         "采用四十五度略微俯视视角，同时展示正面、顶部和侧面结构，完整表现物品轮廓、"
         "厚度和关键部件。\n"
         "物品不裁切、不遮挡、不变形，不使用夸张透视，是整张面板的视觉中心。"
-        "主体材质的光滑度、反光与透明表现只按材质事实（光滑/哑光/透明/发光）受控呈现，"
-        "不使用真实PBR反射、镜面高光、透明折射或逼真材质贴图，"
-        "材质表达方式完全由项目统一画风决定。",
+        f"{ctx['prop_main_material_rule']}",
         "右上区域标准多视图：\n"
         "右上区域规整排列四个标准视图：正面视图、侧面视图、背面视图、顶部或底部视图。\n"
         "四个视图保持完全一致的尺寸比例、轮廓、结构、颜色、材质、磨损和部件位置，"
         "不得出现不同型号或不同版本。",
-        f"右侧中部关键细节：\n三个局部细节：{detail_zone}。",
-        "右下区域尺寸与使用比例：\n"
-        f"展示物品标准尺寸标注与使用比例参考：{scale}。"
-        "所有比例参考中的物品外观必须保持完全一致。",
+        f"右侧中部关键细节：\n{ctx['detail_zone_line']}",
+        f"右下区域尺寸与使用比例：\n{ctx['scale_line']}",
         "物品一致性要求：\n"
-        f"主物品图、多视图、关键细节和比例参考必须严格表现为同一件{name}。"
+        f"主物品图、多视图、关键细节和比例参考必须严格表现为同一件{ctx['name']}。"
         "所有模块保持完全一致的形状、尺寸比例、颜色、材质、结构、磨损和划痕。\n"
         "不得生成不同型号，不得随机改变颜色，不得增减部件，不得改变磨损痕迹的位置、"
-        "方向或长度。" + (f"一致性锚点：{anchors}。" if anchors else ""),
-        f"构图补充：{composition.rstrip('。')}。" if composition else "",
+        "方向或长度。"
+        + (f"一致性锚点：{ctx['anchors']}。" if ctx["anchors"] else ""),
+        f"构图补充：{ctx['composition']}。" if ctx["composition"] else "",
         "灯光与画质：\n"
         "灯光只用于清楚展示物品轮廓、厚度与材质等事实，光影表达方式完全由项目统一画风决定，"
         "不指定主光、轮廓光等布光方案。\n"
-        "画面整体清晰通透，材质以二维笔触与色块概括（金属、木质、皮革与晶石只用概括的线条"
-        "与色块表达质感），结构边缘受控明确，避免脏暗与死黑。"
+        f"{ctx['prop_render_line']}"
         "全画面无景深模糊，无低清区域，无多余物品，无不同型号，无重复部件，"
         "无结构错位，无悬浮零件，无错误透视，无材质混乱，无随机文字或品牌标志。"
         "整张设定面板背景底色保持统一（默认纯白；水墨、国画或古风类画风使用"
         "宣纸米白或留白底色），版面模块对齐，间距统一，留白舒适。",
-        f"{_NEGATIVE_PROMPT_LABEL}{negative_prompt}" if negative_prompt else "",
+        f"{_NEGATIVE_PROMPT_LABEL}{ctx['negative_prompt']}" if ctx["negative_prompt"] else "",
     ]
     return "\n\n".join(paragraph for paragraph in paragraphs if paragraph.strip())
 
@@ -705,88 +1240,34 @@ def _scene_setting_sheet(
     consistency_keywords: list[str],
     composition: str,
     negative_prompt: str,
+    style_medium: str = "2d",
 ) -> str:
-    worldview = _scene_profile_value(profile, "worldview", "world", fallback="本项目世界观")
-    place_type = _scene_profile_value(profile, "place_type", "indoor_outdoor", fallback="剧情地点")
-    layout = _scene_profile_value(
-        profile,
-        "space_keywords",
-        "layout",
-        fallback="空间布局以素材资料为准",
+    ctx = _build_scene_sheet_context(
+        name=name,
+        profile=profile,
+        detail=detail,
+        consistency_keywords=consistency_keywords,
+        composition=composition,
+        negative_prompt=negative_prompt,
+        style_medium=style_medium,
     )
-    scale = _scene_profile_value(
-        profile, "scale", "shape_scale", fallback="形状与尺度以素材资料为准"
-    )
-    furnishings = _scene_profile_value(profile, "furnishings", fallback="固定陈设以素材资料为准")
-    architecture = _scene_profile_value(
-        profile, "architecture", fallback="建筑/室内风格以素材资料为准"
-    )
-    regions = _scene_profile_value(profile, "regions", "layout", fallback=layout)
-    entrance = _scene_profile_value(profile, "entrance_position", fallback="以主视角为准")
-    windows = _scene_profile_value(profile, "window_position", fallback="以主视角为准")
-    movement = _scene_profile_value(profile, "movement_path", fallback="遵循主要区域动线")
-    wall_material = _scene_profile_value(profile, "wall_material", fallback=architecture)
-    floor_material = _scene_profile_value(profile, "floor_material", fallback=architecture)
-    furniture_material = _scene_profile_value(profile, "furniture_material", fallback=architecture)
-    glass_metal = _scene_profile_value(
-        profile, "glass_metal_material", fallback="按场景资料保持一致"
-    )
-    special_material = _scene_profile_value(profile, "special_material", fallback="无额外特殊材质")
-    color_mood = _scene_profile_value(profile, "color_mood", fallback="主色与点缀色以素材资料为准")
-    main_color = _scene_profile_value(profile, "main_color", "color_mood", fallback=color_mood)
-    accent_color = _scene_profile_value(profile, "accent_color", fallback="以场景资料为准")
-    # 视觉语义重解释治理（Phase 2）：场景只陈述受控事实（时间/天气/光源方向/固有色），
-    # 不输出主辅光效果、氛围或色彩气质等自由艺术指导，表达方式由项目统一画风决定。
-    time_of_day = _scene_profile_value(profile, "time_of_day", fallback="昼夜时间以场景资料为准")
-    weather = _scene_profile_value(profile, "weather", fallback="天气以场景资料为准")
-    light_direction = _scene_profile_value(
-        profile, "light_direction", "lighting", "main_light", fallback="光源方向以场景资料为准"
-    )
-    main_view = _scene_profile_value(profile, "main_view", fallback="主场景透视图（无人空镜）")
-    standard_view_1 = _scene_profile_value(
-        profile, "standard_view_1", fallback="正向全景（无人空镜）"
-    )
-    standard_view_2 = _scene_profile_value(
-        profile, "standard_view_2", fallback="反向或侧向全景（无人空镜）"
-    )
-    detail_zone = _scene_profile_value(profile, "detail_zone", fallback=furnishings)
-    environment_detail = _scene_environment_text(detail, "按上述资料补充环境细节")
-    environment_composition = _scene_environment_text(composition, "")
-    environment_keywords = []
-    for keyword in consistency_keywords:
-        environment_keyword = _scene_environment_text(keyword, "")
-        if environment_keyword:
-            environment_keywords.append(environment_keyword)
-    anchors = "、".join(environment_keywords)
     paragraphs = [
-        f"《{name}・完整场景设定稿》",
+        f"《{ctx['name']}・完整场景设定稿》",
         "【空镜要求：无人纯背景空镜】\n"
         "这是供后续分镜复用的纯环境场景资产，不是剧情分镜。所有视图必须为空场景，"
         "禁止出现人物、人群、路人、行人、人影、人形、剪影、倒影或镜面中的人物以及人体局部。\n"
         "下方资料中出现的任何人物姓名、人物动作、角色站位、人物视角或人物持有物，"
         "都只能用于理解空间尺度和动线，不得成为画面内容。",
-        "核心场景设定：\n"
-        f"{name}，位于{worldview}中的{place_type}。\n"
-        f"空间关键词为{layout}；空间规模{scale}；建筑与室内风格为{architecture}。\n"
-        f"核心视觉识别点包括：{furnishings}。",
-        "空间结构与区域关系：\n"
-        "以入口、主要空间轴线与主场景透视方向为统一方向基准。\n"
-        f"主要区域：{regions}。\n"
-        f"入口{entrance}；窗户/自然光入口{windows}；"
-        f"表演活动区按主要区域和动线预留为空置空间；动线{movement}。\n"
-        "所有通道宽度合理，符合真实使用逻辑。",
+        f"核心场景设定：\n{ctx['core_setting_lines']}",
+        f"空间结构与区域关系：\n{ctx['spatial_relation_lines']}",
         "建筑、家具与陈设：\n"
-        f"墙面{wall_material}；地面{floor_material}；家具{furniture_material}；"
-        f"金属/玻璃{glass_metal}；特殊材质{special_material}。\n"
+        f"{ctx['material_section_lines']}\n"
         "家具尺寸、门窗高度、桌椅比例和空间尺度符合真实使用逻辑。"
         "所有核心陈设的位置、外观、颜色和数量固定，"
         "不得随机增加无关陈设、装饰或复杂文字标识。"
         "任何招牌、门头、指示牌或屏幕只保留色块与材质，不出现店名、logo、英文或符号。",
-        "材质与色彩设定：\n"
-        f"固有色：主色{main_color}，点缀色{accent_color}（只记录墙体、家具与陈设的固有颜色事实，"
-        "如「门为暗朱红」）。"
-        "色彩表达方式完全由项目统一画风决定，不使用杂乱无规律的颜色。",
-        f"环境补充细节：{environment_detail}。" if environment_detail else "",
+        f"材质与色彩设定：\n{ctx['color_fact_text']}",
+        f"环境补充细节：{ctx['environment_detail']}。" if ctx["environment_detail"] else "",
         "版面背景与整体要求：\n"
         "整张场景设定展板使用与项目统一画风协调的干净底色（默认纯白；水墨、国画"
         "或古风类画风使用宣纸米白或留白底色），背景干净、明亮、极简、通透。"
@@ -794,61 +1275,63 @@ def _scene_setting_sheet(
         "仅使用极细分隔线建立版面秩序，分隔线颜色与项目统一画风协调。"
         "整体呈现本项目统一画风下的官方场景设定面板质感。",
         "版面排布结构：\n"
-        f"采用16:9横向宽幅、分块拼接式专业场景设定面板。画面只展示{name}这一个场景，"
+        f"采用16:9横向宽幅、分块拼接式专业场景设定面板。画面只展示{ctx['name']}这一个场景，"
         "不出现其他无关场景，不出现人物角色或人体残影。\n"
         "面板只保留场景介绍、主场景图、两个标准观察角度、俯视平面布局图"
         "和三个关键区域细节，不加入剧情分镜、人物动作、无关意境插图或大量装饰性小图。",
         "左上角场景介绍区：\n"
         "在画面左上角设置简洁、规整的场景资料卡。\n"
         "场景资料卡内容为：\n"
-        f"场景名称：{name}\n"
-        f"场景定位：{place_type}\n"
-        f"时代与世界观：{worldview}\n"
-        f"空间关键词：{layout}\n"
-        f"核心视觉识别点：{furnishings}\n"
+        f"{ctx['info_card_lines']}\n"
         "资料卡采用官方场景设定稿式排版，标题与正文层级清晰，"
-        "文字区域留白舒适、排列整齐。中文尽量清晰、准确、可读，"
-        "不要乱码、错字或无意义符号。",
+        "文字区域留白舒适、排列整齐。信息栏文字简洁清晰、不要乱码、错字或无意义符号。",
         "左侧主场景图：\n"
-        f"左侧主体区域放置一张尺寸最大的完整场景透视图，占整张画面约40%至45%。\n"
-        f"构图：{main_view}。\n"
+        "左侧主体区域放置一张尺寸最大的完整场景透视图，占整张画面约40%至45%。\n"
+        f"构图：{ctx['main_view']}。\n"
         "使用适度广角全景，不使用夸张超广角，不产生严重透视畸变，不遮挡关键区域。"
         "主场景图不出现人物。",
         "右上区域标准观察角度：\n"
-        f"第一个视角：{standard_view_1}。\n"
-        f"第二个视角：{standard_view_2}。\n"
+        f"第一个视角：{ctx['standard_view_1']}。\n"
+        f"第二个视角：{ctx['standard_view_2']}。\n"
         "两个视角必须表现为完全相同的场景，保持一致的门窗位置、家具摆放、装饰数量、"
         "材质、颜色、空间比例和光照方向。",
         "右侧中部俯视平面布局图：\n"
-        "放置一张简洁清晰的俯视平面布局图，使用简洁箭头标示主要通行路线与角色常用站位。"
-        "平面图风格简洁专业，不做复杂装饰，不改变实际空间结构。",
+        "放置一张简洁清晰的俯视平面布局图，使用简洁线条与方向箭头标示主要通行路线与主要功能区域范围"
+        "（平面图同样保持无人空置）。平面图风格简洁专业，不做复杂装饰，不改变实际空间结构。",
         "右下区域关键区域细节：\n"
-        f"三个关键区域细节：{detail_zone}。\n"
+        f"{ctx['detail_zone_line']}\n"
         "所有细节必须与主场景图完全一致，不得额外增加、删除或移动陈设。",
         "场景一致性要求：\n"
         "主场景图、两个观察角度、俯视平面布局图和三个关键区域细节必须严格表现为同一个场景。"
         "所有模块保持完全一致的空间尺寸、门窗结构、家具造型、家具位置、装饰数量、颜色、"
         "材质、磨损痕迹和核心视觉识别点。\n"
         "不得生成不同版本的房间，不得改变空间朝向，不得让门窗或家具在不同视图中随机移动，"
-        "不得出现镜像颠倒或空间结构冲突。" + (f"一致性锚点：{anchors}。" if anchors else ""),
-        f"构图补充：{environment_composition.rstrip('。')}。" if environment_composition else "",
+        "不得出现镜像颠倒或空间结构冲突。"
+        + (f"一致性锚点：{ctx['anchors']}。" if ctx["anchors"] else ""),
+        f"构图补充：{ctx['composition']}。" if ctx["composition"] else "",
         "灯光与时间事实：\n"
-        f"只陈述时间{time_of_day}、天气{weather}与光源方向{light_direction}等受控事实；"
-        "不写主光效果、辅光、氛围或色彩气质等自由艺术指导，"
-        "光影与色彩表达方式完全由项目统一画风决定。\n"
+        f"{ctx['lighting_facts']}\n"
         "各视图保持一致的光照方向，画面清楚展示空间结构和材质事实，"
         "不让暗部吞没陈设结构。",
         "画质与成图要求：\n"
-        "全画面清晰通透，以二维笔触与色块表现空间纵深；"
-        "木材、石材、金属、玻璃等材质只以笔触与色块概括，环境光过渡自然，"
-        "暗部保留结构细节，避免画面脏暗或阴影死黑。"
+        f"{ctx['scene_render_line']}"
         "全画面无景深模糊，无低清缩略图感，无脏污背景，无人物，无人体残影，"
         "无错误透视，无弯曲墙面，无悬浮家具。\n"
         "最终检查：所有面板均不得出现人物、人影、剪影、倒影中的人物或人体局部。"
         "版面模块对齐，间距统一，信息完整但不拥挤，留白舒适，视觉层级明确。",
-        f"{_NEGATIVE_PROMPT_LABEL}{negative_prompt}" if negative_prompt else "",
+        f"{_NEGATIVE_PROMPT_LABEL}{ctx['negative_prompt']}" if ctx["negative_prompt"] else "",
     ]
     return "\n\n".join(paragraph for paragraph in paragraphs if paragraph.strip())
+
+
+def _sanitize_prompt_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _sanitize_prompt_field(value)
+    if isinstance(value, list):
+        return [_sanitize_prompt_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_prompt_value(v) for k, v in value.items()}
+    return value
 
 
 def compile_asset_prompt(
@@ -863,22 +1346,29 @@ def compile_asset_prompt(
     consistency_keywords: list[str],
     composition: str,
     use_template: bool = True,
+    include_negative: bool = False,
     visual_bible: dict[str, Any] | None = None,
 ) -> str:
-    # 素材名与用户补充细节由用户/模型可控，拼进提示词前先清洗，
-    # 避免换行或书名号把内容顶出标题、伪造指令行（模板与内置两条路径共用清洗结果）。
+    # 素材名、profile、构图与一致性锚点均由用户/模型可控，拼进提示词前统一清洗，
+    # 避免换行或书名号把内容顶出标题、伪造指令行或造成模板与内置兜底分叉。
     asset_name = _sanitize_prompt_field(asset_name)
     prompt = _sanitize_prompt_field(prompt)
+    profile = _sanitize_prompt_value(profile) if isinstance(profile, dict) else {}
+    consistency_keywords = [
+        _sanitize_prompt_field(item) for item in consistency_keywords if str(item or "").strip()
+    ]
+    composition = _sanitize_prompt_field(composition)
     style_spec = compile_visual_bible(style_prompt, visual_bible)
+    style_medium = style_medium_of(style_spec)
     effective_negative_prompt = merge_visual_bible_negative(
         resolve_asset_negative_prompt(asset_type, negative_prompt, style_spec),
         style_spec,
     )
     effective_aspect_ratio = resolve_visual_aspect_ratio(asset_type, aspect_ratio)
     detail = _asset_detail(prompt, profile)
-    if use_template and asset_type in {"character", "prop", "scene"}:
-        # 设定图正文优先由落盘模板渲染；内置函数保留为 use_template=False 的回退路径。
-        # 延迟导入避免与 prompt_template_renderer 顶部的 prompt_service 导入成环。
+    if asset_type in {"character", "prop", "scene"}:
+        # 统一走落盘模板单一真源（templates/*_sheet.md），消除模板与内置字符串双写漂移；
+        # 负向词默认走独立 negative_prompt 通道，避免在 GPT-Image/Flux 上引发负向召唤。
         from app.services.prompt_template_renderer import render_asset_body
 
         body = render_asset_body(
@@ -886,48 +1376,30 @@ def compile_asset_prompt(
             asset_name=asset_name,
             profile=profile,
             prompt=prompt,
-            negative_prompt=effective_negative_prompt,
+            negative_prompt=effective_negative_prompt if include_negative else "",
             consistency_keywords=consistency_keywords,
             composition=composition,
+            style_medium=style_medium,
+            aspect_ratio=effective_aspect_ratio,
         )
-        return apply_content_safety(
-            join_non_empty(
-                [
-                    style_anchor(
-                        style_prompt,
-                        effective_aspect_ratio,
-                        visual_bible=visual_bible,
-                    ),
-                    body,
-                ]
-            )
-        )
-    template = {
-        "character": _character_setting_sheet,
-        "prop": _prop_setting_sheet,
-        "scene": _scene_setting_sheet,
-    }.get(asset_type)
-    if template is None:
-        body = join_non_empty(
-            [detail, f"{_NEGATIVE_PROMPT_LABEL}{effective_negative_prompt}"]
-        )
-    else:
-        body = template(
-            name=asset_name,
-            profile=profile,
-            detail=detail,
-            consistency_keywords=consistency_keywords,
-            composition=composition,
-            negative_prompt=effective_negative_prompt,
-        )
-    return apply_content_safety(
-        join_non_empty(
-            [
-                style_anchor(style_prompt, effective_aspect_ratio, visual_bible=visual_bible),
-                body,
-            ]
-        )
-    )
+        parts = [
+            style_anchor(
+                style_prompt,
+                effective_aspect_ratio,
+                visual_bible=visual_bible,
+            ),
+            body,
+        ]
+        if include_negative and effective_negative_prompt:
+            parts.append(f"{_NEGATIVE_PROMPT_LABEL}{effective_negative_prompt}")
+        return apply_content_safety(join_non_empty(parts))
+    parts = [
+        style_anchor(style_prompt, effective_aspect_ratio, visual_bible=visual_bible),
+        detail,
+    ]
+    if include_negative and effective_negative_prompt:
+        parts.append(f"{_NEGATIVE_PROMPT_LABEL}{effective_negative_prompt}")
+    return apply_content_safety(join_non_empty(parts))
 
 
 def compile_keyframe_prompt(
@@ -940,12 +1412,14 @@ def compile_keyframe_prompt(
     negative_prompt: str = "",
     continuity_instruction: str = "",
     visual_bible: dict[str, Any] | None = None,
+    include_negative: bool = False,
 ) -> str:
     style_spec = compile_visual_bible(style_prompt, visual_bible)
     effective_negative_prompt = merge_visual_bible_negative(negative_prompt, style_spec)
     effective_aspect_ratio = resolve_visual_aspect_ratio("keyframe", aspect_ratio)
     opening_frame = _value(shot_context.get("opening_frame"), image_prompt)
-    characters = _value(shot_context.get("characters"), "当前分镜角色")
+    raw_characters = _value(shot_context.get("characters"), "")
+    characters = raw_characters or "当前分镜角色"
     props = _value(shot_context.get("props"), "")
     positions = _value(shot_context.get("positions"), "")
     expressions = _value(shot_context.get("expressions"), "")
@@ -953,14 +1427,28 @@ def compile_keyframe_prompt(
     voice_over = _value(shot_context.get("voice_over"), "")
     shot_type = _value(shot_context.get("shot_type"), "中景")
     camera_angle = _value(shot_context.get("camera_angle"), "平视")
-    # 无人空镜：本镜未绑定角色、也没有对白/画外音（此时画面确实无人），
-    # 或景别明确标记「空镜」时，所有人物相关要求（人物体量占比、表情、
-    # 双手与手持道具等）一律不适用，避免与空镜定义冲突。
-    empty_shot = "空镜" in shot_type or not bool(
-        _value(shot_context.get("characters"), "")
-        or _value(shot_context.get("dialogue"), "")
-        or _value(shot_context.get("voice_over"), "")
+    # 无人空镜：仅在未绑定角色且无画内对白时判定为空镜，
+    # 避免「主角站在空无一人的走廊里」这类含「无人/空无一人」词眼的有角色镜头被抹杀人物描写。
+    has_character_or_dialogue = bool(raw_characters or dialogue)
+    explicit_empty = "空镜" in shot_type or any(
+        marker in f"{opening_frame}{image_prompt}"
+        for marker in ("空镜", "空无一人", "无人", "纯景")
     )
+    empty_shot = (not has_character_or_dialogue) and (explicit_empty or not voice_over)
+    # 静态关键帧不写入逐字台词（避免文生图模型画出气泡或字幕），仅保留说话人提示。
+    dialogue_speakers: list[str] = []
+    for entry in shot_context.get("dialogue_entries") or []:
+        if isinstance(entry, Mapping):
+            sp = str(entry.get("speaker") or "").strip()
+            if sp and sp not in dialogue_speakers:
+                dialogue_speakers.append(sp)
+    if not dialogue_speakers and dialogue:
+        for chunk in re.split(r"[；;]+", dialogue):
+            if "：" in chunk or ":" in chunk:
+                sp = chunk.split("：", 1)[0].split(":", 1)[0].strip()
+                if sp and sp not in dialogue_speakers:
+                    dialogue_speakers.append(sp)
+    speaker_hint = f"（{'、'.join(dialogue_speakers)}）" if dialogue_speakers else ""
     # frame_description 只作静态构图参考；动作时间轴（action）属于视频提示词，
     # 不得作为关键帧的「焦点」内容。
     composition = _value(shot_context.get("composition"), "")
@@ -1003,6 +1491,7 @@ def compile_keyframe_prompt(
         f"\n本镜为{shot_type}，人物仍需保持清晰可辨识的体量，约占画面高度的1/5至1/4，"
         "可明确识别其发型、服装与手持道具，不得缩成远景小黑点。"
         if not empty_shot
+        and has_character_or_dialogue
         and ("全景" in shot_type or "远景" in shot_type)
         and "大远景" not in shot_type
         else ""
@@ -1019,28 +1508,29 @@ def compile_keyframe_prompt(
         if costume_clauses
         else ""
     )
+    vertical_framing_rule = (
+        "\n竖屏构图：主体居中偏上，善用前后景纵深，底部预留字幕安全区。"
+        if effective_aspect_ratio in {"9:16", "2:3", "3:4"}
+        else "\n横屏构图：善用16:9三分法空间纵深与前景层次，画面主次分明。"
+    )
     paragraphs = [
         "【参考】\n"
         + style_anchor(style_prompt, effective_aspect_ratio, visual_bible=visual_bible)
         + "\n"
         + "\n".join(anchors)
         + (
-            "\n只使用以上当前分镜涉及的角色、场景和道具素材图锁定身份与空间，"
-            "不得引入其他镜头的人物、场景或道具。"
+            "\n只使用以上参考图锁定本镜人物身份、服装、空间结构与道具外观。"
             if anchors
-            else "\n当前分镜没有可用绑定参考图，按文字描述生成并保持内部一致。"
+            else "\n按文字描述生成并保持画面内部一致。"
         )
         + (
-            "\n参考图职责隔离：角色图、场景图与物品图只提供身份、服装、空间结构与"
-            "道具外观等事实信息；参考图自带的渲染质感、笔触、材质与光影风格"
-            "不得覆盖【参考】段画风指纹，最终画面严格按画风指纹渲染。"
+            "\n参考图职责隔离：参考图只提供身份、服装、空间结构与道具外观等事实信息，"
+            "最终渲染质感严格按【参考】段画风指纹执行。"
             if anchors
             else ""
         )
         + (
-            "\n【角色参考图基准】：若绑定的角色素材图为包含三视图或表情特写的设定展板，"
-            "必须以左侧/主体区域的完整主立绘服装与固有颜色为唯一基准；"
-            "严禁参考特写小图、局部视图或底色中的浅色/异色服装，人物服装款式与颜色必须严格保持一致。"
+            "\n若角色参考图为设定板，以左侧完整主立绘的五官、发型与服装主色为唯一基准。"
             if any(
                 "角色" in anchor or "character" in anchor or "五官" in anchor or "发型" in anchor
                 for anchor in anchors
@@ -1049,56 +1539,60 @@ def compile_keyframe_prompt(
         ),
         "【剧情时刻】\n"
         f"{image_prompt.rstrip('。')}。\n"
-        "本镜画面完全由【首帧关键构图】确定，剧情时刻中的完整行为链（先…再…、随后、然后、正在…等）只作为剧情上下文，不得进入画面；"
+        "本镜画面完全由【首帧关键构图】确定，行为链只作上下文；"
         + (
-            "精确呈现人物现在在哪里、现在什么姿势、现在看哪里与此刻神态，时间过程留给后续视频。"
+            "精确锁定人物现在在哪里、现在什么姿势、现在看哪里与此刻神态。"
             if not empty_shot
             else "精确呈现场景此刻的空间结构、陈设与光线状态。"
         ),
         "【人物与动作】\n"
         + (
-            f"人物：{characters}。"
-            + costume_line
+            (
+                (f"人物：{characters}。" if raw_characters else "")
+                + costume_line
+                + (
+                    f"\n站位、朝向与视线：{positions}。严格保持上述左右站位与视线方向，不镜像翻转。"
+                    if positions
+                    else ""
+                )
+                + (
+                    f"\n对白与口型状态：本镜含画内对白{speaker_hint}。"
+                    "本帧锁定对白开始前的短暂停顿瞬间，画面中所有人物均闭口，不呈现说话口型。"
+                    if dialogue
+                    else ""
+                )
+                + (
+                    "\n画外音（后期配音，画面人物闭口）：本镜配音来自录音或旁白，"
+                    "画面中所有人物全程闭口，不产生说话口型。"
+                    if voice_over
+                    else ""
+                )
+            ).lstrip("\n")
+            if not empty_shot
+            else "本镜为无人空镜：画面纯环境无人，无人物、行人或人影。"
             + (
-                f"\n站位、朝向与视线：{positions}。画面中人物的左右位置关系、朝向与视线落点"
-                "必须与上述描述一致，不得左右颠倒或镜像翻转。"
-                if positions
-                else ""
-            )
-            + (
-                f"\n对白与口型状态：本镜对白为「{dialogue}」。"
-                "本帧锁定对白开始前的短暂停顿瞬间，画面中所有人物均闭口，不呈现说话口型。"
-                if dialogue
-                else ""
-            )
-            + (
-                f"\n画外音（后期配音，画面人物闭口）：{voice_over.rstrip('。')}。"
-                "本镜台词来自录音或旁白，画面中所有人物全程闭口，不产生说话口型。"
+                "\n（本镜音频为画外音/旁白，画面保持无人空镜。）"
                 if voice_over
                 else ""
             )
-            if not empty_shot
-            else "本镜为无人空镜：画面中不出现任何人物、路人、行人、人影或人体局部，"
-            "人物站位、朝向、表情、口型与手持道具等要求一律不适用。"
         ),
         "【场景与空间关系】\n"
         + time_place_clause
         + f"场景：{raw_scene_name}。"
         + (
-            "空间结构、门窗位置、家具摆放与陈设布局沿用绑定参考图，"
-            "门窗开启方向、铰链侧、门锁侧与室内—走廊/室外的方位关系必须和参考图完全一致；"
-            "不得随机改变房间朝向、移动陈设、增加无关物品或其他人物，不得将场景镜像翻转。"
+            f"空间档案：{str(shot_context.get('scene_info')).strip().rstrip('。')}。"
+            if str(shot_context.get("scene_info") or "").strip()
+            and str(shot_context.get("scene_info") or "").strip() not in raw_scene_name
+            else ""
+        )
+        + (
+            "空间结构、门窗朝向与陈设布局严格沿用场景参考图，不镜像翻转。"
             if any("锁定场景空间结构" in anchor for anchor in anchors)
-            else "空间结构、门窗位置、家具摆放与陈设布局按本提示词文字设定生成，"
-            "并保证各模块内部一致；不得随机改变房间朝向、移动陈设、增加无关物品或其他人物，"
-            "不得将场景镜像翻转。"
+            else "空间结构、门窗朝向与陈设布局按设定保持清晰稳定，不镜像翻转。"
         ),
         (
             "【关键物品】\n"
-            f"物品：{props}。"
-            "有绑定参考图的物品严格沿用参考图的外观、尺寸、颜色与磨损痕迹；"
-            "未绑定参考图的物品按描述生成，采用普通无品牌外观，不出现Logo、文字、标签。"
-            "物品不放大、不缩小、不变形、不漂浮、不穿模、不遮挡人物关键动作。"
+            f"物品：{props}。沿用参考图外观、尺寸与配色，比例自然且稳固接触。"
             if props
             else ""
         ),
@@ -1110,16 +1604,15 @@ def compile_keyframe_prompt(
             else ""
         )
         + f"首帧关键构图：{opening_frame.rstrip('。')}。\n"
-        "本帧只呈现首帧关键构图所描述的、已经稳定达成的这一个静态状态，不得提前呈现动作完成结果。"
-        f"{wide_shot_body_rule}\n"
-        "用途：生成当前分镜唯一的分镜图，并作为图生视频严格第0秒起始帧。",
+        "本帧只呈现首帧关键构图所描述的静态瞬间，不得提前呈现动作完成结果。"
+        f"{wide_shot_body_rule}{vertical_framing_rule}\n"
+        "用途：生成当前分镜唯一的分镜图，并作为图生视频第0秒起始帧。",
         (
             "【人物神态与情绪】\n"
             + (
-                f"{expressions}。表情自然细腻、克制真实，不使用夸张颜艺，"
-                "不瞪大双眼，不张大嘴，情绪强度适中。"
+                f"{expressions}。情绪传神鲜明、眼神光清晰，贴合漫剧表演张力且五官身份稳定。"
                 if expressions
-                else "人物表情自然克制，情绪强度适中，不使用夸张颜艺。"
+                else "表情自然传神、眼神光清晰，五官身份稳定。"
             )
             if not empty_shot
             else ""
@@ -1129,46 +1622,31 @@ def compile_keyframe_prompt(
         f"{_value(shot_context.get('color_tone'), '统一色调')}"
         + (f"，环境细节：{environment_details}" if environment_details else "")
         + "。\n"
-        "光线符合场景设定的真实光源逻辑，"
         + (
-            "清晰照亮人物五官、双手与关键物品，"
+            "光线清晰照亮人物五官、双手与关键物品，暗部保留清晰层次；"
             if not empty_shot
-            else "清晰照亮场景结构与关键陈设，"
+            else "光线清晰照亮场景结构与陈设层次；"
         )
-        + "不让暗部吞没剧情信息，不产生无来源的强光或过度戏剧化阴影。\n"
-        "光源与色温允许随剧情变化，但渲染方式、皮肤质感、线稿强度、阴影软硬与"
-        "景深逻辑等画风指纹保持不变；色温变化不等于画风变化。",
-        "【画面美术质感】\n"
-        "严格按照【参考】段画风指纹渲染，各镜指纹恒定，不因场景、灯光或新增角色参考图"
-        "而改变；"
+        + "色温变化不等于画风变化，严格按照【参考】段画风指纹渲染。\n"
         + (
-            "面部和手部结构准确，场景空间清晰，材质区分明确，光影符合场景逻辑。\n"
-            if not empty_shot
-            else "场景空间清晰，材质区分明确，光影符合场景逻辑。\n"
-        )
-        + (
-            "人物双手与关键手持道具清晰可见，手指结构完整，不被衣袖、道具或画面边缘裁切。\n"
+            "人物双手与手持道具清晰完整，手指结构准确，不被边缘裁切。"
             if not empty_shot
             else ""
         )
         + completion_precision_line,
         f"【连续性要求】\n{continuity_instruction}" if continuity_instruction.strip() else "",
         "【成图限制】\n"
-        "画面只表现当前一个剧情瞬间，不制作多格漫画，不制作设定展板，"
-        "不制作动作分解图，不在同一画面重复展示同一角色，"
-        "不做角色海报、概念插画封面或设定展示页构图。\n"
+        "单张完整叙事画面，不制作多格漫画，不制作设定展板，不制作动作分解图，"
+        "不在同一画面重复展示同一角色，不做角色海报、概念插画封面或设定展示页构图。\n"
         + (
             "只出现本镜绑定的角色，不出现背景行人、看客、路人或模糊人影。\n"
             if not empty_shot
             else "本镜为无人空镜，不出现任何人物、行人、看客、路人或模糊人影。\n"
         )
-        + "无人物漂浮，无物品漂浮，无穿模，无物品尺寸异常，无家具移动，无门窗错位，"
-        "无场景镜像翻转，无错误透视，无服装变色，无不同颜色服装。\n"
-        "画面中不出现字幕、对白、对话框、旁白文字、水印、品牌标志、"
-        "文件文字、乱码或无意义符号。"
+        + "画面中不出现字幕、对话框、旁白文字、水印、标志或乱码。"
         + (
             f"\n{_NEGATIVE_PROMPT_LABEL}{effective_negative_prompt}"
-            if effective_negative_prompt.strip()
+            if include_negative and effective_negative_prompt.strip()
             else ""
         ),
     ]
@@ -1182,6 +1660,7 @@ def shot_template_context(
     asset_names: dict[str, str],
     prev_end_state: str = "",
     character_costumes: dict[str, str] | None = None,
+    scene_info: str = "",
 ) -> dict[str, Any]:
     dialogue_parts: list[str] = []
     dialogue_entries: list[dict[str, str]] = []
@@ -1284,9 +1763,20 @@ def shot_template_context(
         "focus": current.get("action", ""),
         # frame_description 只用作构图参考，不再重复充当光线与环境细节
         "composition": current.get("frame_description", ""),
-        "lighting": "",
+        "lighting": (
+            str(current.get("lighting") or "").strip()
+            or next(
+                (
+                    part.strip().removeprefix("光线时段").strip("：: ")
+                    for part in str(scene_info or "").split("；")
+                    if part.strip().startswith("光线时段")
+                ),
+                "",
+            )
+        ),
         "color_tone": "遵循项目统一色彩规范",
         "environment_details": "",
+        "scene_info": scene_info,
         "positions": "；".join(position_parts),
         "expressions": "；".join(expression_parts),
         "dialogue": "；".join(dialogue_parts),
@@ -1376,15 +1866,26 @@ def _replace_speech_clause(
     text: str,
     dialogue_entries: list[dict[str, str]],
     unconsumed: set[int],
+    *,
+    _depth: int = 0,
 ) -> str:
     """用结构化对白序号替换自由文本中的说话人/引号，避免角色串台。
 
     口型编号优先绑定引号原文能精确命中的未消费条目；匹配不到时退化为
-    按出现顺序取下一个未消费条目。
+    按出现顺序取下一个未消费条目。支持单时间分段内连续多句对白与先引号后说话词。
     """
     speech_match = _SPEECH_CUE_PATTERN.search(text)
     quoted = _QUOTED_TEXT_PATTERN.search(text)
     if not speech_match and not quoted:
+        return text.strip()
+
+    # 无对白且无引号时，孤立方式副词（如「轻声叹了口气」「低声啜泣」）不构成开口台词。
+    if (
+        not dialogue_entries
+        and not quoted
+        and speech_match
+        and speech_match.group(0) in _MANNER_CUE_OPENINGS
+    ):
         return text.strip()
 
     if (
@@ -1394,16 +1895,54 @@ def _replace_speech_clause(
     ):
         return f"{text[:speech_match.start()]}环境声{text[speech_match.end() :]}"
 
-    boundary = speech_match.start() if speech_match else quoted.start()
+    # 判断 speech_match 与 quoted 是否相邻成对（包含先引号后说话动词的写法）。
+    if speech_match and quoted:
+        if quoted.start() < speech_match.start():
+            gap = speech_match.start() - quoted.end()
+            if gap <= 12:
+                boundary = quoted.start()
+                suffix_start = speech_match.end()
+                pair_quoted = quoted
+                pair_speech = speech_match
+            else:
+                boundary = quoted.start()
+                suffix_start = quoted.end()
+                pair_quoted = quoted
+                pair_speech = None
+        else:
+            gap = quoted.start() - speech_match.end()
+            if gap <= 12:
+                boundary = speech_match.start()
+                suffix_start = quoted.end()
+                pair_quoted = quoted
+                pair_speech = speech_match
+            else:
+                boundary = speech_match.start()
+                suffix_start = speech_match.end()
+                pair_quoted = None
+                pair_speech = speech_match
+    elif speech_match:
+        boundary = speech_match.start()
+        suffix_start = speech_match.end()
+        pair_quoted = None
+        pair_speech = speech_match
+    else:
+        assert quoted is not None
+        boundary = quoted.start()
+        suffix_start = quoted.end()
+        pair_quoted = quoted
+        pair_speech = None
+
     prefix = _clean_speech_prefix(text[:boundary], {item["speaker"] for item in dialogue_entries})
-    suffix_start = quoted.end() if quoted and quoted.start() >= boundary else (
-        speech_match.end() if speech_match else boundary
-    )
     suffix = text[suffix_start:].strip(" ，,；;")
+    if suffix and _depth < 6 and (
+        _SPEECH_CUE_PATTERN.search(suffix) or _QUOTED_TEXT_PATTERN.search(suffix)
+    ):
+        suffix = _replace_speech_clause(suffix, dialogue_entries, unconsumed, _depth=_depth + 1)
 
     selected: int | None = None
-    if quoted:
-        selected = _match_dialogue_by_quote(quoted.group("text"), dialogue_entries, unconsumed)
+    if pair_quoted:
+        selected = _match_dialogue_by_quote(pair_quoted.group("text"), dialogue_entries, unconsumed)
     if selected is None and unconsumed:
         selected = min(unconsumed)
     if selected is None:
@@ -1411,11 +1950,8 @@ def _replace_speech_clause(
     else:
         unconsumed.discard(selected)
         replacement = f"按第{selected + 1}句对白执行对应口型"
-    if not quoted and speech_match and selected is not None:
-        # 裸说话动词（无引号原文）：把动词本身保留成自然的开口动作，直接接在
-        # 主语前缀之后、其余动作用逗号衔接；否则分号会把句子切成
-        # 「她；口型与第1句对白同步；话」这类互相独立的碎片指令。
-        cue = _MANNER_CUE_OPENINGS.get(speech_match.group(0), speech_match.group(0))
+    if not pair_quoted and pair_speech and selected is not None:
+        cue = _MANNER_CUE_OPENINGS.get(pair_speech.group(0), pair_speech.group(0))
         suffix = re.sub(r"^[道话][，,]?", "", suffix)
         result = f"{prefix}{cue}，{replacement}" if prefix else f"{cue}，{replacement}"
         if suffix:
@@ -1458,18 +1994,41 @@ def _sanitize_video_prompt_speech(
     return "；".join(cleaned_clauses)
 
 
-# 这些视频模型只接受整数秒时长（且最短 6 秒）；预览与实际入队必须使用同一
-# 有效时长编译时间轴，否则页面展示与提交给模型的提示词对不上。
+# 这些视频模型只接受整数秒时长（按模型区分上下限与固定时长）；预览与实际入队
+# 必须使用同一有效时长编译时间轴，否则页面展示与提交给模型的提示词对不上。
 _INTEGER_DURATION_VIDEO_MODELS = {
     "grok-imagine-1.5-video-apimart",
     "grok-imagine-1.5-video-ext",
 }
 _MIN_INTEGER_VIDEO_DURATION_SEC = 6
+_SEEDANCE_VIDEO_MODELS = {
+    "doubao-seedance-2.0",
+    "doubao-seedance-2.0-fast",
+    "doubao-seedance-2.0-mini",
+    "seedance-2.0",
+    "seedance-2.0-fast",
+    "seedance-2.0-mini",
+}
 
 
-def effective_video_duration(model: str, duration_sec: float) -> float | int:
-    if model.strip().lower() in _INTEGER_DURATION_VIDEO_MODELS:
+def effective_video_duration(
+    model: str,
+    duration_sec: float,
+    *,
+    provider_params: Mapping[str, Any] | None = None,
+) -> float | int:
+    normalized = model.strip().lower()
+    params = provider_params or {}
+    forced = params.get("force_duration_sec")
+    if forced is not None:
+        return int(float(forced))
+    protocol = str(params.get("protocol") or "").strip().lower()
+    if protocol == "tianyue":
+        return 15
+    if normalized in _INTEGER_DURATION_VIDEO_MODELS:
         return max(_MIN_INTEGER_VIDEO_DURATION_SEC, math.ceil(duration_sec))
+    if normalized in _SEEDANCE_VIDEO_MODELS:
+        return max(4, min(15, round(duration_sec)))
     return duration_sec
 
 
@@ -1483,6 +2042,7 @@ def _render_with_director_plan(
     negative_prompt: str,
     visual_bible: dict[str, Any] | None = None,
     audio_driven: bool = False,
+    duration_sec: float = 0.0,
 ) -> str:
     """用导演计划渲染 10 段最终提示词；时间轴为空或结构非法时返回空串由调用方回退。"""
 
@@ -1498,6 +2058,11 @@ def _render_with_director_plan(
     initial_state = _value(shot_context.get("opening_frame"), "")
     end_state = _value(shot_context.get("ending_frame"), "")
     shot_type = _value(shot_context.get("shot_type"), "中景")
+    characters = [
+        str(item).strip()
+        for item in (shot_context.get("characters") or [])
+        if str(item).strip()
+    ]
     hard_constraints: list[str] = []
     cleaned_negative = re.sub(
         r"^禁止出现\s*[:：]\s*",
@@ -1525,7 +2090,14 @@ def _render_with_director_plan(
         prev_end_state=_value(shot_context.get("prev_end_state"), ""),
         scene_name=_value(shot_context.get("scene_name"), ""),
         # 单角色镜头不渲染「其余角色保持聆听」，避免诱导模型补出第二个倾听者。
-        multi_character=len(shot_context.get("characters") or []) > 1,
+        multi_character=len(characters) > 1,
+        duration_sec=duration_sec,
+        camera_angle=str(shot_context.get("camera_angle") or ""),
+        camera_move=str(shot_context.get("camera_move") or ""),
+        positions=str(shot_context.get("positions") or ""),
+        expressions=str(shot_context.get("expressions") or ""),
+        voice_over=str(shot_context.get("voice_over") or ""),
+        characters=characters,
     )
 
 
@@ -1568,6 +2140,7 @@ def compile_video_prompt(
             negative_prompt=effective_negative_prompt,
             visual_bible=visual_bible,
             audio_driven=audio_driven,
+            duration_sec=duration_sec,
         )
         if rendered:
             return apply_content_safety(rendered)

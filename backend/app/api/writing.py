@@ -1,6 +1,13 @@
-from fastapi import APIRouter, Depends, status
+from typing import Annotated
 
-from app.api.schemas import GenerateRequest, ScreenplaySceneGenerateRequest, TextContentUpdate
+from fastapi import APIRouter, Depends, Path, status
+
+from app.api.schemas import (
+    GenerateRequest,
+    ScreenplaySceneByPathGenerateRequest,
+    ScreenplaySceneGenerateRequest,
+    TextContentUpdate,
+)
 from app.dependencies import get_writing_service
 from app.services.writing_service import WritingService
 
@@ -57,13 +64,12 @@ def generate_screenplay_scene(
 )
 def generate_screenplay_scene_by_path(
     chapter_id: str,
-    scene_no: int,
-    body: GenerateRequest,
+    scene_no: Annotated[int, Path(ge=1)],
+    body: ScreenplaySceneByPathGenerateRequest,
     service: WritingService = Depends(get_writing_service),
 ) -> dict:
     payload = body.model_dump()
     payload["scene_no"] = scene_no
-    payload["instructions"] = ""
     return service.queue_screenplay_scene(chapter_id, payload)
 
 

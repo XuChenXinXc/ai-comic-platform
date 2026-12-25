@@ -132,6 +132,16 @@ export interface ProviderAllowPrivateHostsSetting {
   source: ProviderAllowPrivateHostsSource;
 }
 
+export interface ProviderPrivateAllowlistSetting {
+  hosts: string[];
+  source: ProviderAllowPrivateHostsSource;
+}
+
+export interface ImgbbKeyStatus {
+  configured: boolean;
+  source: ProjectStorageSource;
+}
+
 export type UnknownRecord = Record<string, unknown>;
 
 /** 生成类请求的窄类型：显式常用字段 + 索引签名兼容后端透传参数，不改后端契约。 */
@@ -139,6 +149,10 @@ export interface GenerationRequest {
   provider_id?: string | null;
   params?: UnknownRecord;
   [key: string]: unknown;
+}
+
+export interface VideoPromptGenerationRequest extends GenerationRequest {
+  mode?: "optimize" | "source";
 }
 
 export interface KeyframeGenerationRequest extends GenerationRequest {
@@ -444,7 +458,7 @@ export interface Job {
   target_id?: string | null;
   target_name?: string;
   batch_id?: string | null;
-  provider_kind: ProviderKind | "";
+  provider_kind: ProviderKind | "compose" | "";
   provider_id?: string | null;
   provider_name?: string;
   provider_task_id?: string;
@@ -501,4 +515,129 @@ export interface Chapter {
   shot_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface EdgeTTSVoice {
+  name: string;
+  display_name: string;
+  gender: string;
+  description: string;
+}
+
+export interface AudioConfig {
+  project_id: string;
+  tts_provider_id: string | null;
+  bgm_volume: number;
+  dialogue_volume: number;
+  sound_effect_volume: number;
+  /** 角色→音色映射（服务端持久化；键为角色名，值为音色 ID） */
+  voice_mapping: Record<string, string>;
+}
+
+export type AudioConfigUpdate = Partial<Omit<AudioConfig, "project_id">>;
+
+export interface DialogueItem {
+  shot_id?: string;
+  shot_no: number;
+  dialogue_line_id?: string;
+  line_order?: number;
+  speaker: string;
+  text: string;
+}
+
+export interface ShotAudio {
+  id: string;
+  shot_id: string;
+  dialogue_line_id?: string | null;
+  line_order?: number;
+  dialogue_text: string;
+  speaker_name?: string;
+  voice_id: string;
+  file_path: string | null;
+  media_url?: string | null;
+  duration_sec: number | null;
+  version_no?: number;
+  status: string;
+  is_current?: number;
+  error?: string | null;
+  created_at?: string;
+}
+
+export interface ChapterAudioItem {
+  shot_id: string;
+  shot_no: number;
+  audio: {
+    id: string;
+    dialogue_text: string;
+    voice_id: string;
+    file_path: string | null;
+    duration_sec: number | null;
+    status: string;
+    error?: string | null;
+  } | null;
+  line_audios?: ShotAudio[];
+}
+
+export interface BgmItem {
+  id: string;
+  project_id: string;
+  name: string;
+  file_path: string;
+  media_url?: string | null;
+  duration_sec: number | null;
+  mood_tags: string;
+  created_at: string;
+}
+
+export interface SubtitleItemInput {
+  text: string;
+  start_time: number;
+  end_time: number;
+  style_preset: string;
+}
+
+export interface SubtitleRecord extends SubtitleItemInput {
+  id: string;
+  shot_id: string;
+  created_at: string;
+}
+
+export interface SubtitleStyleInfo {
+  name: string;
+  position: string;
+  font: string;
+  font_size: string;
+  color: string;
+  outline: string;
+  outline_color: string;
+}
+
+export interface CompositionRequest {
+  resolution?: "720p" | "1080p" | "4k";
+  include_audio?: boolean;
+  burn_subtitles?: boolean;
+  bgm_id?: string;
+  bgm_volume?: number;
+  allow_partial?: boolean;
+  crossfade?: boolean;
+  crossfade_seconds?: number;
+  /** 动画节奏化：抽帧到 12fps（一拍二手绘张数感）+ 轻微颗粒，降低视频 AI 味 */
+  anime_cadence?: boolean;
+}
+
+export interface CompositionRecord {
+  id: string;
+  chapter_id: string;
+  job_id: string | null;
+  file_path: string | null;
+  media_url?: string | null;
+  duration_sec: number | null;
+  resolution: string;
+  include_audio?: number;
+  burn_subtitles?: number;
+  bgm_id?: string | null;
+  status: string;
+  error: string;
+  created_at: string;
+  updated_at?: string;
 }

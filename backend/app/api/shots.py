@@ -14,6 +14,7 @@ from app.api.schemas import (
     ShotReorderRequest,
     ShotSplitRequest,
     ShotUpdate,
+    ShotVideoPromptGenerateRequest,
 )
 from app.dependencies import get_media_service, get_shot_service
 from app.services.media_service import MediaService
@@ -136,7 +137,7 @@ def generate_shot_image_prompt(
 @router.post("/shots/{shot_id}/video-prompt/generate", status_code=status.HTTP_202_ACCEPTED)
 def generate_shot_video_prompt(
     shot_id: str,
-    body: GenerateRequest,
+    body: ShotVideoPromptGenerateRequest,
     service: ShotService = Depends(get_shot_service),
 ) -> dict:
     return service.queue_prompt(shot_id, "video", body.model_dump())

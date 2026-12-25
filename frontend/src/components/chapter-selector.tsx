@@ -4,13 +4,21 @@
  */
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, ChevronDown, ChevronUp, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { api, queryKeys } from "../api/client";
 import { useChapter } from "../hooks/use-chapter";
 import { useProject } from "../hooks/use-project";
 import { cn, formatError } from "../lib/utils";
 import { Button } from "./ui";
+
+/** 拼接章节展示名：当标题已带「第N章」前缀时不再重复拼接。 */
+function formatChapterDisplay(chapterNo: number, title?: string): string {
+  const clean = (title || "").trim();
+  if (!clean) return `第${chapterNo}章`;
+  if (/^第\s*\d+\s*章/.test(clean)) return clean;
+  return `第${chapterNo}章 ${clean}`;
+}
 
 export function ChapterSelector() {
   const queryClient = useQueryClient();
@@ -20,9 +28,17 @@ export function ChapterSelector() {
     activeChapter,
     activeChapterId,
     selectChapter,
-    refetch,
   } = useChapter();
   const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [open]);
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -59,16 +75,31 @@ export function ChapterSelector() {
         `将删除 ${preview.shot_count} 个分镜、${preview.keyframe_count} 张关键帧、` +
         `${preview.video_count} 个视频及其媒体文件。\n` +
         "素材库属于整本小说，不会被删除。";
-      if (!window.confirm(message)) return { deleted: false };
+      if (!window.confirm(message)) return { deleted: false, chapterId };
       await api.chapters.remove(chapterId);
-      return { deleted: true };
+      return { deleted: true, chapterId };
     },
     onSuccess: async (result) => {
       if (!result.deleted) return;
+      queryClient.removeQueries({ queryKey: queryKeys.shots(result.chapterId) });
+      queryClient.removeQueries({
+        queryKey: queryKeys.analysis(result.chapterId),
+      });
+      queryClient.removeQueries({
+        queryKey: queryKeys.screenplay(result.chapterId),
+      });
+      queryClient.removeQueries({
+        queryKey: queryKeys.audios(result.chapterId),
+      });
+      queryClient.removeQueries({
+        queryKey: queryKeys.dialogues(result.chapterId),
+      });
+      queryClient.removeQueries({
+        queryKey: queryKeys.composition(result.chapterId),
+      });
       await queryClient.invalidateQueries({
         queryKey: queryKeys.chapters(activeProjectId),
       });
-      refetch();
       toast.success("章节已删除");
     },
     onError: (error) => toast.error(formatError(error)),
@@ -101,7 +132,7 @@ export function ChapterSelector() {
     <div className="relative">
       <button
         type="button"
-        className="flex h-10 items-center gap-1.5 rounded-full border border-black/10 bg-white/70 px-4 text-sm font-medium shadow-sm transition hover:border-black/25 dark:border-white/15 dark:bg-white/10 dark:text-white"
+        className="flex h-10 items-center gap-1.5 rounded-full border border-black/10 bg-paper px-4 text-sm font-semibold text-ink shadow-sm transition hover:border-vermilion/40 hover:text-vermilion dark:border-white/12 dark:bg-white/[0.08] dark:text-white dark:hover:border-vermilion/50"
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
@@ -109,7 +140,7 @@ export function ChapterSelector() {
         <BookOpen className="h-3.5 w-3.5 text-muted" />
         <span className="max-w-[180px] truncate">
           {activeChapter
-            ? `第${activeChapter.chapter_no}章 ${activeChapter.title}`
+            ? formatChapterDisplay(activeChapter.chapter_no, activeChapter.title)
             : "选择章节"}
         </span>
         <ChevronDown className="h-3.5 w-3.5 text-muted" />
@@ -118,44 +149,38 @@ export function ChapterSelector() {
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute left-0 top-full z-20 mt-1 min-w-[260px] overflow-hidden rounded-2xl border border-black/[0.06] bg-paper shadow-apple dark:border-white/10 dark:bg-[#1a1a1b]">
+          <div className="absolute left-0 top-full z-20 mt-1 min-w-[260px] overflow-hidden rounded-2xl border border-black/[0.07] bg-paper shadow-apple dark:border-white/12 dark:bg-[#131720] dark:shadow-appleDark">
             <div className="max-h-64 overflow-y-auto p-1">
               {chapters.map((item, index) => (
                 <div
                   key={item.id}
-                  role="button"
-                  tabIndex={0}
                   className={cn(
-                    "flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-sm text-ink transition hover:bg-black/5 dark:hover:bg-white/10",
+                    "flex w-full items-center gap-1 rounded-xl px-2 py-1 text-left text-sm text-ink transition hover:bg-black/5 dark:hover:bg-white/10",
                     item.id === activeChapterId &&
                       "bg-black/5 font-medium dark:bg-white/10",
                   )}
-                  onClick={() => {
-                    selectChapter(item.id);
-                    setOpen(false);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
+                >
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 items-center gap-2 py-1 text-left"
+                    onClick={() => {
                       selectChapter(item.id);
                       setOpen(false);
-                    }
-                  }}
-                >
-                  <span className="w-5 shrink-0 text-xs text-muted">
-                    {item.chapter_no}
-                  </span>
-                  <span className="truncate">
-                    {item.title || `第${item.chapter_no}章`}
-                  </span>
-                  {Boolean(item.shot_count) && (
-                    <span className="shrink-0 text-xs text-muted">
-                      {item.shot_count} 镜
-                    </span>
-                  )}
-                  <span
-                    className="ml-auto flex items-center gap-0.5"
-                    onClick={(event) => event.stopPropagation()}
+                    }}
                   >
+                    <span className="w-5 shrink-0 text-xs text-muted">
+                      {item.chapter_no}
+                    </span>
+                    <span className="truncate">
+                      {item.title || `第${item.chapter_no}章`}
+                    </span>
+                    {Boolean(item.shot_count) && (
+                      <span className="shrink-0 text-xs text-muted">
+                        {item.shot_count} 镜
+                      </span>
+                    )}
+                  </button>
+                  <span className="ml-auto flex shrink-0 items-center gap-0.5">
                     <button
                       type="button"
                       disabled={index === 0 || reorderMutation.isPending}

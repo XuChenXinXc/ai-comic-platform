@@ -15,7 +15,7 @@
 - 无外部密钥时可用 Mock Provider 完整验收
 
 V1 核心：小说分析 → 剧本 → 素材 → 分镜关键帧/视频。
-V1.1 起扩展：章节级配音 / 字幕 / BGM / 最终视频合成（dynamic_pipeline 阶段 6 已支持）。
+V1.1 起扩展：章节级配音（支持逐句与整镜 Edge TTS / HTTP TTS）、字幕生成、BGM 叠加及支持部分镜头合成（`allow_partial`）与转场淡入淡出（`crossfade`）的最终成片合成。
 
 ## 平台支持
 
@@ -70,10 +70,8 @@ cd D:\LyProject\Other\ai-comic-platform
 
 ```powershell
 cd D:\LyProject\Other\ai-comic-platform
+# 已包含后端 ruff/pytest 与前端 lint/test/build/test:e2e
 .\check.ps1
-
-cd .\frontend
-npm.cmd run test:e2e
 ```
 
 ## 安全说明
@@ -89,8 +87,8 @@ npm.cmd run test:e2e
 
 - 默认拒绝 Provider 的 `base_url` 指向内网/回环/保留地址，并逐跳校验 30x
   重定向目标，防止无鉴权的「接口配置」被当作内网探测原语；确需连接
-  Ollama、ComfyUI 等本机服务时，在「平台设置」页打开
-  「允许连接本地/内网 Provider」，或设置 `APP_PROVIDER_ALLOW_PRIVATE_HOSTS=1`。
+  Ollama、ComfyUI 等本机或指定内网服务时，可在「平台设置」页打开
+  「允许连接本地/内网 Provider」并按需维护**内网 Host 白名单**，或设置 `APP_PROVIDER_ALLOW_PRIVATE_HOSTS=1`。
 - Provider 返回的下载地址与连接测试目标同样做内网拦截，连接测试仅允许
   `GET`/`HEAD` 且不允许关闭 TLS 校验。
 
@@ -99,7 +97,7 @@ npm.cmd run test:e2e
 - 结构化数据：`workspace/platform.db`
 - 项目媒体根目录：在”平台设置”页选择，默认 `workspace/projects/`
 - 新建项目：`<项目媒体根目录>/<项目名>/`，同名时自动追加 ` (2)`、` (3)`
-- API Key 推荐在”接口配置”页直接填写，平台使用 Windows DPAPI 加密保存，重启后仍可用
+- API Key（含 Provider 密钥与 ImgBB 图床 Key）推荐在”接口配置”或”平台设置”页直接填写，平台使用 Windows DPAPI 加密保存，重启后仍可用
 - 数据库只保存 API Key 密文，不保存明文；接口列表和详情不会返回明文
 
 ### 兼容旧配置
@@ -124,15 +122,20 @@ workspace/projects/项目1/
 ├── 角色/
 ├── 物品/
 ├── 场景/
-├── 分镜关键帧/
-└── 分镜视频/
+└── 第01章-第一章/
+    ├── 分镜图/
+    └── 分镜视频/
 ```
+
+## 核心代码结构
+
+- 后端分镜服务：`backend/app/services/shot_service.py`（门面）+ `backend/app/services/shot_parts/`（`crud.py`、`prompts.py`、`extraction.py`、`asset_binding.py`、`review.py`）
+- 后端媒体服务：`backend/app/services/media_service.py`（门面）+ `backend/app/services/media_parts/`（`references.py`、`queue.py`、`versions.py`、`handlers.py`）
+- 前端工作台与公共组件：`frontend/src/pages/`（含 `writing/`、`shots/`、`custom-shots/` 模块化子文件）、`frontend/src/components/confirm-modal.tsx`、`frontend/src/lib/batch-toast.ts`
 
 ## 文档
 
-- [代码审查报告](CODE_REVIEW_REPORT.md) - 代码质量分析
-- [修复报告](FIX_REPORT.md) - 问题修复记录
-- [功能追踪](FEATURE_TRACKING.md) - 待实现功能
+- [提示词模板说明](backend/app/prompts/templates/README.md) - 素材与分镜提示词模板与渲染规范
 - [测试指南](backend/tests/README.md) - 测试环境配置
 
 ## 故障排查

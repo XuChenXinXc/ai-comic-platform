@@ -24,77 +24,31 @@
 
 ## 槽位来源
 
-槽位值由渲染器的 `*_context` 函数基于素材档案（`profile_json`）计算：
+槽位值由渲染器的 `*_context` 函数基于素材档案（`profile_json`）及项目视觉画风配置动态计算：
 
 - 列表字段（如 `immutable_features`、`furnishings`）先顿号拼接；
-- 字段名支持多别名与 fallback（沿用 `prompt_service._profile_value` /
-  `_scene_profile_value`），档案缺字段时填入兜底语而非空串；
-- 场景槽位经过人物标记过滤（`_scene_environment_text`），档案里混入的人物姓名、
-  动作、站位不会进入设定图。
+- 信息区采用结构化分段槽位（如 `{identity_section}`、`{core_setting_lines}`、`{info_card_lines}`），缺失字段自然省略而非强行填入无意义占位语；
+- 场景槽位经过人物标记过滤（`_scene_environment_text`），档案里混入的人物姓名、动作、站位不会进入设定图；
+- 渲染质感与材质纪律（如 `{character_render_line}`、`{scene_render_line}`、`{prop_render_line}`、`{prop_material_discipline}`）随项目画风与视觉圣经动态适配，不再写死单一画法（如硬编码「二维笔触与色块」）。
 
 ### 角色模板槽位
 
-| 槽位 | 档案字段（按优先级） | 兜底 |
-|---|---|---|
-| `name` | 素材名称 | — |
-| `concept` `age` `gender` `identity` `worldview` `personality` | 同名字段（world 别名归 worldview） | 各自兜底语 |
-| `core` | core → concept | identity |
-| `appearance` | appearance → face | 脸部特征以素材资料为准 |
-| `hair` `eyes` `normal_expression` `body` | hair / eyes → appearance / normal_expression → acting_traits / body | 各自兜底语 |
-| `immutable` | immutable_features（拼接） | 固定识别特征以素材资料为准 |
-| `costume` `main_color` `accent_color` | costume / main_color → color / accent_color | 各自兜底语 |
-| `material` | costume_material → material | 服装材质以素材资料为准 |
-| `upper` `lower` `outer` `shoes` | upper → top / lower → bottom / outer → outerwear / shoes → footwear | 回退 costume |
-| `accessories` | accessories | 回退 immutable |
-| `expression_group` `expression_count` | expression_group → acting_traits；count 按条目数计算，空时按 3 | — |
-| `anchors` | consistency_keywords（拼接） | 空则不渲染该片段 |
-| `detail` | 素材 prompt（空时由档案字段拼接） | 空则不渲染该段 |
-| `composition` `negative_prompt` | composition / 已合并默认负向 | 空则不渲染该段 |
+- 结构与档案：`name`、`title_suffix`、`identity_section`、`appearance_section`、`costume_section`、`info_card_lines`、`detail`
+- 版面与一致性：`expression_line`、`expression_guard_line`、`costume_guard_prefix`、`color_fact_line`、`anchors`、`composition`、`character_render_line`、`negative_prompt`
 
 ### 场景模板槽位
 
-| 槽位 | 档案字段（按优先级，均经人物标记过滤） | 兜底 |
-|---|---|---|
-| `name` | 素材名称 | — |
-| `worldview` `place_type` | worldview → world / place_type → indoor_outdoor | 各自兜底语 |
-| `layout` | space_keywords → layout | 空间布局以素材资料为准 |
-| `scale` `architecture` `furnishings` | scale → shape_scale / architecture / furnishings（拼接） | 各自兜底语 |
-| `regions` | regions → layout | 回退 layout |
-| `entrance` `windows` `movement` | entrance_position / window_position / movement_path | 各自兜底语 |
-| `wall_material` `floor_material` `furniture_material` | 同名字段 | 回退 architecture |
-| `glass_metal` `special_material` | glass_metal_material / special_material | 各自兜底语 |
-| `main_color` `accent_color` | main_color → color_mood / accent_color（只写固有色事实，如「门为暗朱红」） | 各自兜底语 |
-| `main_view` `standard_view_1` `standard_view_2` | 同名字段 | 含「无人空镜」兜底语 |
-| `detail_zone` | detail_zone（拼接） | 回退 furnishings |
-| `time_of_day` `weather` `light_direction` | time_of_day / weather / light_direction → lighting → main_light（只写时间/天气/光源方向受控事实） | 各自兜底语 |
-| `environment_detail` | 素材 prompt（过滤人物标记） | 按上述资料补充环境细节 |
-| `anchors` | consistency_keywords（逐项过滤） | 空则不渲染该片段 |
-| `composition` `negative_prompt` | composition（过滤）/ 已合并默认负向 | 空则不渲染该段 |
+- 空间与档案（均经人物标记过滤）：`name`、`core_setting_lines`、`spatial_relation_lines`、`material_section_lines`、`color_fact_text`、`environment_detail`、`info_card_lines`
+- 视角与一致性：`main_view`、`standard_view_1`、`standard_view_2`、`detail_zone_line`、`lighting_facts`、`anchors`、`composition`、`scene_render_line`、`negative_prompt`
 
 ### 物品模板槽位
 
-| 槽位 | 档案字段（按优先级） | 兜底 |
-|---|---|---|
-| `name` | 素材名称 | — |
-| `concept` `category` `owner` `plot_function` | concept → description / category / owner → user / plot_function | 各自兜底语 |
-| `worldview` | worldview → world | 本项目世界观 |
-| `silhouette` `dimensions` `weight` | silhouette → description / dimensions → size / weight | 各自兜底语 |
-| `special_features` | special_features | 关键结构以素材资料为准 |
-| `front` `side` `back` | front_structure / side_structure / back_structure（各回退 description） | 回退 description |
-| `other` `key_position` | other_structure / key_structure_position | 回退 special_features |
-| `material` `secondary_material` | material / secondary_material | 各自兜底语 |
-| `color` `accent_color` | color → main_color / accent_color | 各自兜底语 |
-| `surface` `wear` | surface_texture（受控词表：光滑/哑光/粗糙/透明/发光/磨损等事实） / wear → usage_marks | 各自兜底语 |
-| `detail_zone` | detail_zone | 回退 special_features |
-| `scale` | scale_reference | 与成年人手掌的比例以素材资料为准 |
-| `anchors` | consistency_keywords（拼接） | 空则不渲染该片段 |
-| `detail` | 素材 prompt（空时由档案字段拼接） | 空则不渲染该段 |
-| `composition` `negative_prompt` | composition / 已合并默认负向 | 空则不渲染该段 |
+- 结构与材质：`name`、`title_suffix`、`core_setting_lines`、`structure_line`、`material_line`、`prop_material_discipline`、`detail`、`info_card_lines`
+- 视角与一致性：`prop_main_material_rule`、`detail_zone_line`、`scale_line`、`anchors`、`composition`、`prop_render_line`、`negative_prompt`
 
 ## 默认约束（最高档，整项目统一）
 
-三份模板的版式结构、纯白背景、三视图/表情特写、无人空镜、资料卡等默认约束
-**全部保留**（full 档），由模板文件固定，整项目统一生效，无逐素材开关。
+三份模板的版式结构、适配底色（默认纯白，水墨/古风宣纸米白）、三视图/多角度、无人空镜、资料卡等约束由模板文件统一控制，整项目生效，无逐素材开关。
 
 ### 视觉语义边界（Phase 2：资产模块只记事实，不写画法）
 
@@ -113,18 +67,14 @@
   绘画方式、线条、上色、光影、写实度或材质渲染词汇（如写实金属反射、玻璃通透折射、
   每根发丝、精致、电影感）——这些由项目统一画风唯一决定。
 
-需要调整默认约束时直接改对应模板文件（增删段落或条件块）即可；渲染器与
-`use_template=False` 内置路径的逐字一致测试会提示你同步修改内置函数或接受
-输出变化。调整后请运行：
+## 分镜图（关键帧）与视频规范
+
+分镜图沿用 `compile_keyframe_prompt` 的内置实现（`shot_image_prompt.md` 为生成规范），
+分镜视频沿用 `compile_video_prompt` 与 `shot_video_prompt.md` / `shot_video_optimize.md`：
+两者均不再写死固定画法（如硬编码笔触风格）或套话式固定运镜模板，而是结合项目视觉画风、
+`VisualBible`、人物/道具一致性与导演计划（`director_plan`）动态生成镜头画面与运动提示词。
+调整模板或渲染规则后请运行：
 
 ```bash
 pytest tests/test_prompt_template_renderer.py tests/test_prompt_templates.py -q
 ```
-
-## 分镜图（关键帧）模板
-
-分镜图沿用 `compile_keyframe_prompt` 的内置实现（`shot_image_prompt.md` 为生成规范），
-未模板化：该函数输出的段落（参考/剧情时刻/人物与动作/场景与空间关系/关键物品/
-镜头构图/神态情绪/灯光色彩/画面质感/连续性/成图限制）已覆盖分镜图模板
-（镜头定位/场景/人物/物品/镜头与构图/光线与色彩/一致性关键词/负向）的全部内容点，
-故按约定不做改动。

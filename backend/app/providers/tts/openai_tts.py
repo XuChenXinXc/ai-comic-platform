@@ -5,6 +5,7 @@
 
 import asyncio
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -20,21 +21,65 @@ from app.services.constants import MAX_AUDIO_SIZE
 from app.services.utils import sanitize_error_message
 
 
+def _read_bounded_audio_bytes(response: requests.Response, max_bytes: int) -> bytes:
+    """流式读取响应体并严格限制体积，防止恶意外站或故障接口触发 OOM。"""
+    raw_len = response.headers.get("Content-Length")
+    if raw_len is not None:
+        try:
+            if int(raw_len) > max_bytes:
+                raise ProviderError(
+                    f"TTS 返回音频超过大小上限（{raw_len} > {max_bytes} 字节）"
+                )
+        except ValueError:
+            pass
+    if getattr(response, "raw", None) is not None and callable(
+        getattr(response, "iter_content", None)
+    ):
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ProviderError(
+                    f"TTS 返回音频超过大小上限（>{max_bytes} 字节）"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    content = response.content
+    if len(content) > max_bytes:
+        raise ProviderError(
+            f"TTS 返回音频超过大小上限（{len(content)} > {max_bytes} 字节）"
+        )
+    return content
+
+
 def _error_message(payload: Any, fallback: str) -> str:
-    """从 Provider 错误体提取文本；错误体可能是任意结构，逐层防御。"""
+    """从 Provider 错误体提取并脱敏文本；错误体可能是任意结构，逐层防御。"""
+    raw = fallback
     if isinstance(payload, dict):
         error = payload.get("error")
         if isinstance(error, dict):
-            return str(error.get("message") or error.get("detail") or error)
-        if isinstance(error, str) and error:
-            return error
-        message = payload.get("message") or payload.get("detail")
-        if isinstance(message, str) and message:
-            return message
-        return str(payload)
-    if isinstance(payload, str) and payload:
-        return payload
-    return fallback
+            raw = str(error.get("message") or error.get("detail") or error)
+        elif isinstance(error, str) and error:
+            raw = error
+        else:
+            message = payload.get("message") or payload.get("detail")
+            if isinstance(message, str) and message:
+                raw = message
+            else:
+                raw = str(payload)
+    elif isinstance(payload, str) and payload:
+        raw = payload
+    return sanitize_error_message(raw, max_length=500)
+
+
+def _append_url_path(base_url: str, suffix: str) -> str:
+    """保留 base_url 已有查询参数（如 Azure api-version）并在路径末尾追加子路径。"""
+    parsed = urlsplit(base_url)
+    path = f"{parsed.path.rstrip('/')}/{suffix.lstrip('/')}"
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
 class OpenAITTSProvider:
@@ -73,69 +118,88 @@ class OpenAITTSProvider:
         if not text.strip():
             raise ProviderError("文本内容为空")
 
-        url = f"{self.base_url}/audio/speech"
+        merged_params = {**self.config.params, **(params or {})}
+        url = _append_url_path(self.base_url, "audio/speech")
         headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            **self.custom_headers,
+            key: value
+            for key, value in self.custom_headers.items()
+            if key.lower() != "content-type"
         }
+        headers["Content-Type"] = "application/json"
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
 
         payload = {
             "model": self.model,
             "input": text,
             "voice": voice_id or "alloy",
-            "response_format": params.get("response_format", "mp3"),
+            "response_format": merged_params.get("response_format", "mp3"),
         }
 
-        # 可选参数
-        if "speed" in params:
+        # 可选参数（语速 speed 与语气表演指令 instructions）
+        if "speed" in merged_params:
             try:
-                payload["speed"] = float(params["speed"])
+                speed = float(merged_params["speed"])
             except (TypeError, ValueError) as exc:
                 raise ProviderError("TTS speed 参数必须是数字") from exc
+            if not 0.25 <= speed <= 4.0:
+                raise ProviderError("TTS speed 参数必须在 0.25 到 4.0 之间")
+            payload["speed"] = speed
+        instructions = str(merged_params.get("instructions") or "").strip()
+        if instructions:
+            payload["instructions"] = instructions
 
+        verify_ssl = bool(merged_params.get("verify_ssl", True))
         try:
-            # B-H/TTS：synthesize 是 async 函数，同步请求会阻塞事件循环；移入
-            # 线程执行并逐跳校验重定向目标（防 30x 跳转到内网），保持函数签名
-            # 与返回契约不变。
             response = await asyncio.to_thread(
                 post_with_redirect_guard,
                 url,
                 headers=headers,
                 json=payload,
                 timeout=self.timeout,
+                verify=verify_ssl,
+                stream=True,
             )
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "")
+                if (
+                    "audio" not in content_type.lower()
+                    and "octet-stream" not in content_type.lower()
+                ):
+                    try:
+                        error_data = response.json()
+                    except (ValueError, KeyError, requests.RequestException):
+                        error_data = None
+                    fallback = f"非音频数据（{content_type}）"
+                    raise ProviderError(
+                        f"TTS 生成失败：{_error_message(error_data, fallback)}"
+                    )
 
-            # 返回音频二进制
-            content_type = response.headers.get("content-type", "")
-            if "audio" not in content_type.lower() and "octet-stream" not in content_type.lower():
-                # 可能是 JSON 错误响应
-                try:
-                    error_data = response.json()
-                except (ValueError, KeyError):
-                    error_data = None
-                raise ProviderError(
-                    f"TTS 生成失败：{_error_message(error_data, f'非音频数据（{content_type}）')}"
+                content = await asyncio.to_thread(
+                    _read_bounded_audio_bytes, response, MAX_AUDIO_SIZE
                 )
-
-            content = response.content
-            if len(content) > MAX_AUDIO_SIZE:
-                raise ProviderError(
-                    f"TTS 返回音频超过大小上限（{len(content)} > {MAX_AUDIO_SIZE} 字节）"
-                )
-            return content
+                if not content:
+                    raise ProviderError("TTS 返回空音频数据")
+                return content
+            finally:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
         except requests.HTTPError as exc:
             try:
                 error_payload = exc.response.json() if exc.response is not None else None
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, requests.RequestException):
                 error_payload = None
-            fallback = (
-                exc.response.text[:200]
-                if exc.response is not None and exc.response.text
-                else str(exc)
-            )
+            try:
+                fallback = (
+                    exc.response.text[:200]
+                    if exc.response is not None and exc.response.text
+                    else str(exc)
+                )
+            except requests.RequestException:
+                fallback = str(exc)
             raise ProviderError(
                 f"TTS API 请求失败：{_error_message(error_payload, fallback)}"
             ) from exc

@@ -8,21 +8,28 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.db import Database, db
 from app.models.tables import (
     api_provider,
     audio_config,
+    chapter,
     project,
     project_bgm,
     shot,
     shot_audio,
+    shot_subtitle,
 )
 from app.services.errors import bad_request, conflict, not_found
 from app.services.ffmpeg_utils import get_video_duration, has_audio_stream
-from app.services.file_service import FileServiceError, atomic_write_bytes, file_service
+from app.services.file_service import (
+    FileServiceError,
+    atomic_write_bytes,
+    file_service,
+    project_media_url,
+)
 from app.services.job_service import JobService
 from app.services.provider_service import ProviderService
 from app.services.utils import (
@@ -35,6 +42,17 @@ from app.services.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_ALLOWED_BGM_EXTENSIONS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac"}
+
+
+def _attach_media_url(record: dict[str, Any] | None, project_id: str) -> dict[str, Any] | None:
+    if record is None:
+        return None
+    file_path = str(record.get("file_path") or "").strip()
+    if file_path and project_id:
+        record["media_url"] = project_media_url(project_id, file_path)
+    return record
 
 
 def _dialogue_line_condition(line_id: str | None):
@@ -176,7 +194,59 @@ class AudioService:
         return self.get_project_audio_config(project_id)
 
     def extract_dialogues_from_screenplay(self, chapter_id: str) -> list[dict[str, Any]]:
-        """从剧本提取所有对话"""
+        """提取章节对话列表。
+
+        优先从已提取的分镜表 `shot` 读取真实分镜对白（携带 shot_id、shot_no、
+        dialogue_line_id），避免真实剧本 `ScreenplayScene` 无 `shots` 键时返回空列表；
+        尚未提取分镜时从剧本回退提取，兼容 `scene.dialogue` 与旧结构 `scene.shots`。
+        """
+        with self.database.engine.connect() as connection:
+            shot_rows = connection.execute(
+                select(shot.c.id, shot.c.shot_no, shot.c.dialogue_json, shot.c.narration)
+                .where(shot.c.chapter_id == chapter_id)
+                .order_by(shot.c.shot_order)
+            ).fetchall()
+
+        shot_dialogues: list[dict[str, Any]] = []
+        for shot_row in shot_rows:
+            raw_dialogue = json_loads(shot_row.dialogue_json, [])
+            line_count = 0
+            if isinstance(raw_dialogue, list):
+                for idx, item in enumerate(raw_dialogue):
+                    if not isinstance(item, dict):
+                        continue
+                    speaker = str(item.get("speaker") or "")
+                    text = str(item.get("text") or "")
+                    if not text.strip():
+                        continue
+                    line_id = str(item.get("id") or f"{shot_row.id}:line:{idx}")
+                    shot_dialogues.append(
+                        {
+                            "shot_id": shot_row.id,
+                            "shot_no": shot_row.shot_no,
+                            "dialogue_line_id": line_id,
+                            "line_order": line_count,
+                            "speaker": speaker,
+                            "text": text,
+                        }
+                    )
+                    line_count += 1
+            # 补齐分镜旁白/画外音/内心 OS：进入配音工作台与字幕链，不再丢失
+            narration_text = str(getattr(shot_row, "narration", "") or "").strip()
+            if narration_text:
+                shot_dialogues.append(
+                    {
+                        "shot_id": shot_row.id,
+                        "shot_no": shot_row.shot_no,
+                        "dialogue_line_id": f"{shot_row.id}:narration:0",
+                        "line_order": line_count,
+                        "speaker": "旁白",
+                        "text": narration_text,
+                    }
+                )
+        if shot_rows and shot_dialogues:
+            return shot_dialogues
+
         from app.services.writing_service import WritingService
 
         writing = WritingService(self.database)
@@ -195,23 +265,47 @@ class AudioService:
             content = json_loads(screenplay_record.get("content_json"), {})
         scenes = content.get("scenes", [])
 
-        dialogues = []
-        for scene in scenes:
-            for shot_data in scene.get("shots", []):
-                shot_no = shot_data.get("shot_no")
-                dialogue_list = shot_data.get("dialogue", [])
+        dialogues: list[dict[str, Any]] = []
+        for scene_idx, scene in enumerate(scenes, start=1):
+            if not isinstance(scene, dict):
+                continue
+            legacy_shots = scene.get("shots")
+            if isinstance(legacy_shots, list) and legacy_shots:
+                for shot_data in legacy_shots:
+                    if not isinstance(shot_data, dict):
+                        continue
+                    shot_no = shot_data.get("shot_no")
+                    for dialogue_item in shot_data.get("dialogue", []) or []:
+                        if not isinstance(dialogue_item, dict):
+                            continue
+                        speaker = str(dialogue_item.get("speaker") or "")
+                        text = str(dialogue_item.get("text") or "")
+                        if text.strip():
+                            dialogues.append(
+                                {
+                                    "shot_no": shot_no,
+                                    "speaker": speaker,
+                                    "text": text,
+                                }
+                            )
+                continue
 
-                for dialogue_item in dialogue_list:
-                    speaker = dialogue_item.get("speaker", "")
-                    text = dialogue_item.get("text", "")
-                    if text.strip():
-                        dialogues.append(
-                            {
-                                "shot_no": shot_no,
-                                "speaker": speaker,
-                                "text": text,
-                            }
-                        )
+            scene_no = int(scene.get("scene_no") or scene_idx)
+            for line_idx, dialogue_item in enumerate(scene.get("dialogue", []) or []):
+                if not isinstance(dialogue_item, dict):
+                    continue
+                speaker = str(dialogue_item.get("speaker") or "")
+                text = str(dialogue_item.get("text") or "")
+                if text.strip():
+                    dialogues.append(
+                        {
+                            "shot_no": scene_no,
+                            "scene_no": scene_no,
+                            "dialogue_line_id": f"scene-{scene_no}:line:{line_idx}",
+                            "speaker": speaker,
+                            "text": text,
+                        }
+                    )
 
         return dialogues
 
@@ -223,6 +317,8 @@ class AudioService:
         *,
         tts_provider_id: str | None = None,
         dialogue_line_id: str | None = None,
+        speaker_name: str = "",
+        line_order: int = 0,
     ) -> dict[str, Any]:
         """为单个分镜生成配音
 
@@ -235,14 +331,16 @@ class AudioService:
         """
         # 第一步：事务外完成 TTS 网络调用与文件生成，
         # 避免 SQLite 写事务跨越网络往返导致 database is locked。
-        with self.database.engine.connect() as connection:
-            shot_record = connection.execute(
-                select(shot.c.id, shot.c.project_id).where(shot.c.id == shot_id)
-            ).first()
-            if shot_record is None:
-                raise not_found(f"分镜不存在：{shot_id}")
+        def _load_shot_project() -> str:
+            with self.database.engine.connect() as connection:
+                shot_record = connection.execute(
+                    select(shot.c.id, shot.c.project_id).where(shot.c.id == shot_id)
+                ).first()
+                if shot_record is None:
+                    raise not_found(f"分镜不存在：{shot_id}")
+                return str(shot_record.project_id)
 
-            project_id = shot_record.project_id
+        project_id = await asyncio.to_thread(_load_shot_project)
 
         # 检查是否使用 Edge TTS
         use_edge_tts = voice_id.startswith("edge-tts:")
@@ -256,7 +354,7 @@ class AudioService:
                 raise bad_request(f"不支持的 Edge TTS 音色：{edge_voice}")
         else:
             if not tts_provider_id:
-                config = self.get_project_audio_config(project_id)
+                config = await asyncio.to_thread(self.get_project_audio_config, project_id)
                 tts_provider_id = config.get("tts_provider_id")
 
             if not tts_provider_id:
@@ -267,15 +365,19 @@ class AudioService:
             audio_data = await self._generate_with_edge_tts(dialogue_text, edge_voice)
             provider_id_to_save = None  # Edge TTS 不需要 Provider ID
         else:
-            # 通过公开接口解析 TTS Provider（含 kind 校验与 API Key 解密），
-            # 不再绕过私有 _runtime_config/_decode 组合。
             resolved_provider_id = str(tts_provider_id)
-            tts_provider, provider_runtime = self.providers.resolve_tts_provider(
-                resolved_provider_id
+            tts_provider, provider_runtime = await asyncio.to_thread(
+                self.providers.resolve_tts_provider,
+                resolved_provider_id,
             )
-            if provider_runtime["adapter"] not in {"openai_tts", "http_tts", "edge_tts"}:
-                raise bad_request(f"不支持的 TTS adapter：{provider_runtime['adapter']}")
-            if not provider_runtime.get("api_key"):
+            adapter = str(provider_runtime.get("adapter") or "")
+            if adapter not in {"openai_tts", "http_tts", "edge_tts", "mock"}:
+                raise bad_request(f"不支持的 TTS adapter：{adapter}")
+            # resolve_tts_provider 返回脱敏配置，不透出明文 api_key；
+            # 仅付费外部 TTS 需要校验 api_key_configured（edge_tts / mock 免 Key）。
+            if adapter in {"openai_tts", "http_tts"} and not (
+                provider_runtime.get("api_key_configured") or provider_runtime.get("api_key")
+            ):
                 raise bad_request("TTS Provider 未配置 API Key")
 
             try:
@@ -295,26 +397,14 @@ class AudioService:
         model_to_save = edge_voice if use_edge_tts else str(provider_runtime.get("model") or "")
 
         # 第二步：事务外写文件并探测时长（文件 IO 与 ffprobe 不进入写事务）
-        project_path = file_service.project_path(project_id)
-        audio_dir = project_path / "分镜配音"
-        audio_dir.mkdir(parents=True, exist_ok=True)
+        def _prepare_audio_path() -> tuple[Path, Path, str]:
+            proj_path = file_service.project_path(project_id)
+            aud_dir = proj_path / "分镜配音"
+            aud_dir.mkdir(parents=True, exist_ok=True)
+            aid = new_id("audio")
+            return proj_path, aud_dir / f"shot-{shot_id}-{aid}.mp3", aid
 
-        # 短事务读取当前行槽最大版本号（仅读取，不做网络/文件 IO）
-        with self.database.engine.connect() as connection:
-            max_version = connection.execute(
-                select(shot_audio.c.version_no)
-                .where(
-                    shot_audio.c.shot_id == shot_id,
-                    _dialogue_line_condition(dialogue_line_id),
-                )
-                .order_by(shot_audio.c.version_no.desc())
-            ).first()
-        version_no = (max_version[0] + 1) if max_version else 1
-        # 文件名以本次生成唯一 ID 结尾：并发请求可能读到相同 version_no，
-        # 若文件名只由版本号决定，冲突方清理文件时会误删成功方已入库引用的文件。
-        audio_id = new_id("audio")
-        audio_filename = f"shot-{shot_id}-v{version_no:03d}-{audio_id}.mp3"
-        audio_path = audio_dir / audio_filename
+        project_path, audio_path, audio_id = await asyncio.to_thread(_prepare_audio_path)
 
         try:
             await asyncio.to_thread(atomic_write_bytes, audio_path, audio_data)
@@ -322,49 +412,72 @@ class AudioService:
             duration_sec = await self._get_audio_duration(audio_path)
         except Exception:
             # 失败时清理本次写入的文件，避免残留孤儿文件
-            audio_path.unlink(missing_ok=True)
+            await asyncio.to_thread(audio_path.unlink, missing_ok=True)
             raise
 
-        # 第三步：短事务内只做本行槽版本切换与行插入
-        now = utc_now()
-        try:
-            with self.database.engine.begin() as connection:
-                # 只取消同槽位当前版本（行级/legacy 互不干扰）
-                connection.execute(
-                    update(shot_audio)
-                    .where(
-                        shot_audio.c.shot_id == shot_id,
-                        _dialogue_line_condition(dialogue_line_id),
-                    )
-                    .values(is_current=0)
-                )
-                # 插入数据库
-                connection.execute(
-                    insert(shot_audio).values(
-                        id=audio_id,
-                        shot_id=shot_id,
-                        dialogue_line_id=dialogue_line_id,
-                        dialogue_text=dialogue_text,
-                        speaker_name="",
-                        voice_id=voice_id,
-                        file_path=str(audio_path.relative_to(project_path)),
-                        duration_sec=duration_sec,
-                        version_no=version_no,
-                        provider_id=provider_id_to_save,  # Edge TTS 时为 None
-                        model=model_to_save,
-                        status="completed",
-                        is_current=1,
-                        source="generated",
-                        created_at=now,
-                    )
-                )
-        except IntegrityError:
-            # 并发生成导致版本号被抢占：文件名含本次生成唯一 ID，
-            # 清理的是本次自己的文件，不影响已成功入库的并发请求。
-            audio_path.unlink(missing_ok=True)
-            raise conflict("配音版本号冲突，请重试") from None
+        # 第三步：短事务内原子分配版本号并切换当前版本（最多重试 3 次应对并发写）
+        rel_path = audio_path.relative_to(project_path).as_posix()
 
-        return self.get_shot_audio(shot_id, dialogue_line_id=dialogue_line_id)
+        def _commit_audio_record() -> dict[str, Any] | None:
+            now = utc_now()
+            last_error: IntegrityError | None = None
+            for _ in range(3):
+                try:
+                    with self.database.engine.begin() as connection:
+                        # shot_audio 的 UniqueConstraint("shot_id", "version_no") 是整镜级约束，
+                        # 必须在事务内计算 max(version_no) + 1 防止并发撞号。
+                        max_version = connection.execute(
+                            select(func.max(shot_audio.c.version_no)).where(
+                                shot_audio.c.shot_id == shot_id,
+                            )
+                        ).scalar()
+                        version_no = (int(max_version) + 1) if max_version else 1
+                        # 行级配音启用时同时失活旧 legacy 单镜槽（反之亦然），
+                        # 防止同一分镜同时存在 legacy 与行级两套 current 配音导致叠音。
+                        if dialogue_line_id is not None:
+                            deactivate_cond = (
+                                shot_audio.c.dialogue_line_id == dialogue_line_id
+                            ) | shot_audio.c.dialogue_line_id.is_(None)
+                        else:
+                            deactivate_cond = shot_audio.c.shot_id == shot_id
+                        connection.execute(
+                            update(shot_audio)
+                            .where(
+                                shot_audio.c.shot_id == shot_id,
+                                deactivate_cond,
+                            )
+                            .values(is_current=0)
+                        )
+                        connection.execute(
+                            insert(shot_audio).values(
+                                id=audio_id,
+                                shot_id=shot_id,
+                                dialogue_line_id=dialogue_line_id,
+                                line_order=line_order,
+                                dialogue_text=dialogue_text,
+                                speaker_name=speaker_name,
+                                voice_id=voice_id,
+                                file_path=rel_path,
+                                duration_sec=duration_sec,
+                                version_no=version_no,
+                                provider_id=provider_id_to_save,  # Edge TTS 时为 None
+                                model=model_to_save,
+                                status="completed",
+                                is_current=1,
+                                source="generated",
+                                created_at=now,
+                            )
+                        )
+                    return self.get_shot_audio(shot_id, dialogue_line_id=dialogue_line_id)
+                except IntegrityError as exc:
+                    last_error = exc
+            raise conflict("配音版本号冲突，请重试") from last_error
+
+        try:
+            return await asyncio.to_thread(_commit_audio_record)
+        except Exception:
+            await asyncio.to_thread(audio_path.unlink, missing_ok=True)
+            raise
 
     async def _generate_with_edge_tts(self, text: str, voice: str) -> bytes:
         """使用 Edge TTS 生成音频"""
@@ -375,21 +488,20 @@ class AudioService:
         if not edge_tts.EDGE_TTS_AVAILABLE:
             raise bad_request("Edge TTS 未安装，请运行: pip install edge-tts")
 
-        # 使用临时文件
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_file:
             temp_path = Path(temp_file.name)
 
         try:
-            # 生成音频
-            await edge_tts._generate_tts(text, voice, temp_path)
-
-            # 读取音频数据
-            audio_data = temp_path.read_bytes()
-
-            return audio_data
+            try:
+                await asyncio.wait_for(
+                    edge_tts._generate_tts(text, voice, temp_path),
+                    timeout=60.0,
+                )
+            except TimeoutError as exc:
+                raise bad_request("Edge TTS 生成超时，请稍后重试") from exc
+            return await asyncio.to_thread(temp_path.read_bytes)
         finally:
-            # 清理临时文件
-            temp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(temp_path.unlink, missing_ok=True)
 
     def get_shot_audio(
         self, shot_id: str, *, dialogue_line_id: str | None = None
@@ -403,26 +515,43 @@ class AudioService:
                     shot_audio.c.is_current == 1,
                 )
             ).first()
+            if record is None:
+                return None
+            project_id = str(
+                connection.execute(
+                    select(shot.c.project_id).where(shot.c.id == shot_id)
+                ).scalar()
+                or ""
+            )
 
-        if record is None:
-            return None
-
-        return row_dict(record)
+        return _attach_media_url(row_dict(record), project_id)
 
     def list_shot_audios(self, shot_id: str) -> list[dict[str, Any]]:
         """列出分镜所有配音版本"""
         with self.database.engine.connect() as connection:
+            project_id = str(
+                connection.execute(
+                    select(shot.c.project_id).where(shot.c.id == shot_id)
+                ).scalar()
+                or ""
+            )
             records = connection.execute(
                 select(shot_audio)
                 .where(shot_audio.c.shot_id == shot_id)
                 .order_by(shot_audio.c.version_no.desc())
             ).fetchall()
 
-        return [row_dict(r) for r in records]
+        return [_attach_media_url(row_dict(r), project_id) for r in records]  # type: ignore[misc]
 
     def list_chapter_audios(self, chapter_id: str) -> list[dict[str, Any]]:
-        """列出章节内所有分镜的当前配音（legacy 单镜槽，不含行级音频）。"""
+        """列出章节内所有分镜的当前配音（同时保留 legacy 单镜槽与行级配音数组）。"""
         with self.database.engine.connect() as connection:
+            project_id = str(
+                connection.execute(
+                    select(chapter.c.project_id).where(chapter.c.id == chapter_id)
+                ).scalar()
+                or ""
+            )
             rows = connection.execute(
                 select(
                     shot.c.id.label("shot_id"),
@@ -444,22 +573,59 @@ class AudioService:
                 .order_by(shot.c.shot_no)
             ).fetchall()
 
+            shot_ids = [row.shot_id for row in rows]
+            line_map: dict[str, list[dict[str, Any]]] = {}
+            if shot_ids:
+                line_rows = connection.execute(
+                    select(
+                        shot_audio.c.id,
+                        shot_audio.c.shot_id,
+                        shot_audio.c.dialogue_line_id,
+                        shot_audio.c.line_order,
+                        shot_audio.c.dialogue_text,
+                        shot_audio.c.speaker_name,
+                        shot_audio.c.voice_id,
+                        shot_audio.c.file_path,
+                        shot_audio.c.duration_sec,
+                        shot_audio.c.status,
+                        shot_audio.c.error,
+                    )
+                    .where(
+                        shot_audio.c.shot_id.in_(shot_ids),
+                        shot_audio.c.is_current == 1,
+                        shot_audio.c.dialogue_line_id.is_not(None),
+                    )
+                    .order_by(
+                        shot_audio.c.shot_id,
+                        shot_audio.c.line_order,
+                        shot_audio.c.version_no.desc(),
+                    )
+                ).fetchall()
+                for line in line_rows:
+                    item = dict(line._mapping)
+                    _attach_media_url(item, project_id)
+                    line_map.setdefault(str(line.shot_id), []).append(item)
+
         return [
             {
                 "shot_id": row.shot_id,
                 "shot_no": row.shot_no,
                 "audio": (
-                    {
-                        "id": row.audio_id,
-                        "dialogue_text": row.dialogue_text,
-                        "voice_id": row.voice_id,
-                        "file_path": row.file_path,
-                        "duration_sec": row.duration_sec,
-                        "status": row.status,
-                    }
+                    _attach_media_url(
+                        {
+                            "id": row.audio_id,
+                            "dialogue_text": row.dialogue_text,
+                            "voice_id": row.voice_id,
+                            "file_path": row.file_path,
+                            "duration_sec": row.duration_sec,
+                            "status": row.status,
+                        },
+                        project_id,
+                    )
                     if row.audio_id
                     else None
                 ),
+                "line_audios": line_map.get(row.shot_id, []),
             }
             for row in rows
         ]
@@ -467,6 +633,12 @@ class AudioService:
     def list_line_audios(self, shot_id: str) -> list[dict[str, Any]]:
         """列出行级配音：每条对白的当前版本（一镜多行各一行，不互相覆盖）。"""
         with self.database.engine.connect() as connection:
+            project_id = str(
+                connection.execute(
+                    select(shot.c.project_id).where(shot.c.id == shot_id)
+                ).scalar()
+                or ""
+            )
             records = connection.execute(
                 select(shot_audio)
                 .where(
@@ -477,7 +649,7 @@ class AudioService:
                 .order_by(shot_audio.c.line_order, shot_audio.c.version_no.desc())
             ).fetchall()
 
-        return [row_dict(r) for r in records]
+        return [_attach_media_url(row_dict(r), project_id) for r in records]  # type: ignore[misc]
 
     def delete_shot_audio(self, audio_id: str) -> None:
         """删除一个配音版本；删除当前版本后在同槽内提升最新版本为当前。"""
@@ -516,6 +688,15 @@ class AudioService:
                         .where(shot_audio.c.id == latest.id)
                         .values(is_current=1)
                     )
+                else:
+                    # 同槽已无任何配音版本时清理关联的孤儿字幕
+                    subtitle_cond = (shot_subtitle.c.audio_id == audio_id)
+                    if line_id is not None:
+                        subtitle_cond = subtitle_cond | (
+                            (shot_subtitle.c.shot_id == shot_id)
+                            & (shot_subtitle.c.dialogue_line_id == line_id)
+                        )
+                    connection.execute(delete(shot_subtitle).where(subtitle_cond))
 
         if file_path and project_id:
             try:
@@ -538,7 +719,7 @@ class AudioService:
                 .order_by(project_bgm.c.created_at.desc())
             ).fetchall()
 
-        return [row_dict(r) for r in records]
+        return [_attach_media_url(row_dict(r), project_id) for r in records]  # type: ignore[misc]
 
     async def save_bgm(
         self,
@@ -546,62 +727,82 @@ class AudioService:
         name: str,
         file_data: bytes,
         mood_tags: list[str],
+        *,
+        filename: str = "",
     ) -> dict[str, Any]:
         """保存 BGM 文件
 
         文件写入与时长探测在事务外完成；数据库短事务内只做行插入，
         避免文件 IO / ffprobe 占用写事务。
         """
-        # 短事务检查项目是否存在
-        with self.database.engine.connect() as connection:
-            proj = connection.execute(
-                select(project.c.id).where(project.c.id == project_id)
-            ).first()
-            if proj is None:
-                raise not_found(f"项目不存在：{project_id}")
+        cleaned_name = str(name or "").strip()
+        if not cleaned_name:
+            raise bad_request("BGM 名称不能为空")
+        if len(cleaned_name) > 200:
+            raise bad_request("BGM 名称长度不能超过 200 个字符")
+        if not file_data:
+            raise bad_request("BGM 文件不能为空")
+        suffix = Path(filename).suffix.lower() if filename else ".mp3"
+        if suffix not in _ALLOWED_BGM_EXTENSIONS:
+            if filename:
+                raise bad_request(
+                    f"不支持的音频扩展名：{suffix}（仅支持 MP3/WAV/OGG/FLAC/M4A/AAC）"
+                )
+            suffix = ".mp3"
 
-        # 事务外保存文件并探测时长
-        project_path = file_service.project_path(project_id)
-        bgm_dir = project_path / "BGM"
-        bgm_dir.mkdir(parents=True, exist_ok=True)
+        def _ensure_project_and_prepare() -> tuple[Path, Path, str]:
+            with self.database.engine.connect() as connection:
+                proj = connection.execute(
+                    select(project.c.id).where(project.c.id == project_id)
+                ).first()
+                if proj is None:
+                    raise not_found(f"项目不存在：{project_id}")
+            proj_path = file_service.project_path(project_id)
+            b_dir = proj_path / "BGM"
+            b_dir.mkdir(parents=True, exist_ok=True)
+            bid = new_id("bgm")
+            return proj_path, b_dir / f"bgm-{bid}{suffix}", bid
 
-        bgm_id = new_id("bgm")
-        bgm_filename = f"bgm-{bgm_id}.mp3"
-        bgm_path = bgm_dir / bgm_filename
+        project_path, bgm_path, bgm_id = await asyncio.to_thread(
+            _ensure_project_and_prepare
+        )
 
         try:
             await asyncio.to_thread(atomic_write_bytes, bgm_path, file_data)
             # 获取音频时长；失败时抛明确错误，不写入 0 时长
             duration_sec = await self._get_audio_duration(bgm_path)
-            # 校验确实包含音频流：视频/图片文件也能被 ffprobe 读到时长，
-            # 不校验会把视频文件存成 .mp3 当 BGM 使用。
+            # 校验确实包含音频流且不含非封面视频轨
             if not await has_audio_stream(bgm_path):
-                raise bad_request("上传的 BGM 文件不包含音频流，请上传音频文件")
+                raise bad_request("上传的 BGM 文件不包含音频流，请上传纯音频文件")
         except Exception:
             # 失败时清理本次写入的文件，避免残留孤儿文件
-            bgm_path.unlink(missing_ok=True)
+            await asyncio.to_thread(bgm_path.unlink, missing_ok=True)
             raise
 
         # 短事务插入数据库；插入失败同样清理本次写入的文件，不留孤儿。
-        now = utc_now()
-        try:
+        rel_path = bgm_path.relative_to(project_path).as_posix()
+
+        def _insert_bgm() -> dict[str, Any]:
+            now = utc_now()
             with self.database.engine.begin() as connection:
                 connection.execute(
                     insert(project_bgm).values(
                         id=bgm_id,
                         project_id=project_id,
-                        name=name,
-                        file_path=str(bgm_path.relative_to(project_path)),
+                        name=cleaned_name,
+                        file_path=rel_path,
                         duration_sec=duration_sec,
                         mood_tags=json_dumps(mood_tags),
                         created_at=now,
                     )
                 )
-        except Exception:
-            bgm_path.unlink(missing_ok=True)
-            raise
+            return self._get_bgm_record(bgm_id)
 
-        return self._get_bgm_record(bgm_id)
+        try:
+            return await asyncio.to_thread(_insert_bgm)
+        except Exception:
+            await asyncio.to_thread(bgm_path.unlink, missing_ok=True)
+            raise
 
     def _get_bgm_record(self, bgm_id: str) -> dict[str, Any]:
         """读取单条 BGM 记录"""
@@ -614,7 +815,7 @@ class AudioService:
         result = row_dict(record)
         if result is None:
             raise not_found(f"BGM 不存在：{bgm_id}")
-        return result
+        return _attach_media_url(result, str(result.get("project_id") or "")) or result
 
     def delete_bgm(self, bgm_id: str) -> None:
         """删除 BGM"""

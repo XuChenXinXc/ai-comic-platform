@@ -42,6 +42,14 @@ describe("平台设置", () => {
       enabled: false,
       source: "default",
     });
+    vi.spyOn(api.settings.providerPrivateAllowlist, "get").mockResolvedValue({
+      hosts: [],
+      source: "default",
+    });
+    vi.spyOn(api.settings.imgbbKey, "get").mockResolvedValue({
+      configured: false,
+      source: "default",
+    });
   });
 
   test("test_project_storage_load_displays_current_path_and_scope_notice", async () => {
@@ -230,5 +238,45 @@ describe("平台设置", () => {
     expect(
       screen.getByLabelText("允许连接本地/内网 Provider"),
     ).not.toBeChecked();
+  });
+
+  test("test_provider_private_allowlist_and_imgbb_key_save", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api.settings.providerPrivateAllowlist, "get").mockResolvedValue({
+      hosts: ["127.0.0.1"],
+      source: "database",
+    });
+    const allowlistSetSpy = vi
+      .spyOn(api.settings.providerPrivateAllowlist, "set")
+      .mockResolvedValue({
+        hosts: ["127.0.0.1", "localhost"],
+        source: "database",
+      });
+    const imgbbSetSpy = vi
+      .spyOn(api.settings.imgbbKey, "set")
+      .mockResolvedValue({
+        configured: true,
+        source: "database",
+      });
+
+    renderPage();
+
+    const allowlistArea = await screen.findByLabelText(/内网 Host 白名单/);
+    expect(allowlistArea).toHaveValue("127.0.0.1");
+    await user.clear(allowlistArea);
+    await user.type(allowlistArea, "127.0.0.1\nlocalhost");
+    await user.click(screen.getByRole("button", { name: "保存白名单" }));
+    await waitFor(() =>
+      expect(allowlistSetSpy).toHaveBeenCalledWith("127.0.0.1\nlocalhost"),
+    );
+    expect(toast.success).toHaveBeenCalledWith("内网 Host 白名单已更新");
+
+    const imgbbInput = screen.getByLabelText("更新 ImgBB API Key");
+    await user.type(imgbbInput, "imgbb-secret-1");
+    await user.click(screen.getByRole("button", { name: "保存 Key" }));
+    await waitFor(() =>
+      expect(imgbbSetSpy).toHaveBeenCalledWith("imgbb-secret-1"),
+    );
+    expect(toast.success).toHaveBeenCalledWith("ImgBB Key 已保存");
   });
 });

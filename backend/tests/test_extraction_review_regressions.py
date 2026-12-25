@@ -2,15 +2,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from copy import deepcopy
+from typing import Any
 
 import pytest
+from media_test_helpers import _shot_create
 from sqlalchemy import update
 from test_extraction_integrity import _character_payload, _confirm, _provider, _run, _scene, _shot
 
-from app.models.tables import screenplay
-from app.schemas import ScreenplayOutput, ShotOutput, StoryReviewOutput
+from app.models.tables import screenplay, shot
+from app.schemas import (
+    ScreenplayOutput,
+    ShotOutput,
+    ShotQualityFixOutput,
+    StoryReviewOutput,
+)
 from app.services.errors import ServiceError
+from app.services.shot_service import ShotService
 from app.services.signature_service import calculate_signature
 from app.services.utils import json_dumps
 
@@ -399,8 +408,18 @@ def test_跨镜未建档道具自动补齐_消除复核自相矛盾误报(extrac
     _confirm(s, _scene(action="小明拿起手机查看。手机屏幕亮起。小明把手机摔在桌上。"))
     data = [
         _shot(action="小明拿起手机查看。", coverage_refs=["S1:A01"], prop_names=["手机"]),
-        _shot(shot_no=2, action="手机屏幕亮起，新消息弹出。", coverage_refs=["S1:A02"], prop_names=[]),
-        _shot(shot_no=3, action="小明把手机摔在桌上。", coverage_refs=["S1:A03"], prop_names=["手机"]),
+        _shot(
+            shot_no=2,
+            action="手机屏幕亮起，新消息弹出。",
+            coverage_refs=["S1:A02"],
+            prop_names=[],
+        ),
+        _shot(
+            shot_no=3,
+            action="小明把手机摔在桌上。",
+            coverage_refs=["S1:A03"],
+            prop_names=["手机"],
+        ),
     ]
 
     class Provider:
@@ -428,3 +447,423 @@ def test_跨镜未建档道具自动补齐_消除复核自相矛盾误报(extrac
     result = _run(s)
     assert result["count"] == 3
     assert len(result["shot_ids"]) == 3
+
+
+def test_末镜已演完场间衔接动作时_不再把transition倒灌进next_hook() -> None:
+    """回归：如第10镜已演完取出玉佩与走向林风，不得再将 transition_to_next 塞回 next_hook。"""
+    source_scene = {
+        "scene_no": 1,
+        "characters": ["苏月", "林风"],
+        "narration": [],
+        "transition_to_next": "苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+    }
+    shots = [
+        {
+            "shot_no": 9,
+            "action": "苏月抬手从袖中取出一枚月白玉佩。",
+            "end_state": "苏月手持月白玉佩站在原地。",
+            "narration": "",
+            "next_hook": "苏月走向林风",
+        },
+        {
+            "shot_no": 10,
+            "action": "苏月走向林风。",
+            "end_state": "苏月手持月白玉佩走到林风身前。",
+            "narration": "",
+            "next_hook": "准备将月白玉佩系上林风剑穗",
+        },
+    ]
+    ShotService._synchronize_scene_story_fields(source_scene, shots)
+    assert shots[-1]["next_hook"] == "准备将月白玉佩系上林风剑穗"
+
+    # 若模型误把整句 transition_to_next 写进末镜 next_hook，也能自动剔除已演完动作并保留未演起点
+    copied_shots = deepcopy(shots)
+    copied_shots[-1]["next_hook"] = (
+        "苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风；准备将月白玉佩系上剑穗"
+    )
+    ShotService._synchronize_scene_story_fields(source_scene, copied_shots)
+    assert copied_shots[-1]["next_hook"] == "准备将月白玉佩系上剑穗"
+
+    # 若前序动作只演完前半句，仅补入未演完的后半句
+    partial_shots = [deepcopy(shots[0])]
+    partial_shots[0]["next_hook"] = ""
+    ShotService._synchronize_scene_story_fields(source_scene, partial_shots)
+    assert partial_shots[0]["next_hook"] == "走向林风"
+
+
+def test_分镜复核仅写中文镜头号且含next_hook冲突时_准确命中场次并局部修通(
+    extraction_chain_services, monkeypatch
+):
+    s = extraction_chain_services
+    for asset_type, name in (("scene", "古松旁"), ("character", "苏月"), ("character", "林风")):
+        s["assets"].create(s["project"]["id"], {"asset_type": asset_type, "name": name})
+    content = {
+        "title": "玉佩临别",
+        "logline": "苏月临别赠佩",
+        "scenes": [
+            _scene(
+                scene_no=1,
+                scene_name="古松旁",
+                characters=["苏月", "林风"],
+                action="苏月抬头望向林风。",
+                transition_to_next="苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+            ),
+            _scene(
+                scene_no=2,
+                scene_name="古松旁",
+                characters=["苏月", "林风"],
+                action="苏月把月白玉佩系在林风剑穗上。",
+                transition_to_next="林风御剑离去。",
+            ),
+        ],
+    }
+    s["writing"].update_screenplay(
+        s["chapter"]["id"], {"content": content, "status": "confirmed"}
+    )
+    bad_scene1_shots = [
+        _shot(
+            shot_no=1,
+            scene_no=1,
+            scene_name="古松旁",
+            character_names=["苏月", "林风"],
+            action="苏月抬头望向林风。苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+            start_state="苏月站在松影旁。",
+            end_state="苏月手持月白玉佩走到林风身前。",
+            next_hook="苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+            coverage_refs=["S1:O01", "S1:A01", "S1:T01"],
+        )
+    ]
+    scene2_shots = [
+        _shot(
+            shot_no=1,
+            scene_no=2,
+            scene_name="古松旁",
+            character_names=["苏月", "林风"],
+            action="苏月把月白玉佩系在林风剑穗上。",
+            start_state="苏月手持月白玉佩走到林风身前。",
+            end_state="月白玉佩已系在剑穗上。",
+            next_hook="林风御剑离去。",
+            transition_from_prev="continuous",
+            coverage_refs=["S2:O01", "S2:A01", "S2:T01"],
+        )
+    ]
+    prompts: list[str] = []
+    review_calls = 0
+
+    class Provider:
+        async def generate_json(self, **values):
+            nonlocal review_calls
+            if values["schema"] is StoryReviewOutput:
+                review_calls += 1
+                payload = json.loads(values["user_prompt"])
+                refs = [x["ref"] for x in payload["items"]]
+                if review_calls == 1:
+                    # 故意只在 issue 里写“镜头1”，测试结构化 finding + 中文镜头号双路定位
+                    issue = "镜头1的 next_hook 重复了已发生的取玉佩和走向林风动作。"
+                    return StoryReviewOutput.model_validate({
+                        "checked_refs": refs,
+                        "issues": [issue],
+                        "findings": [{
+                            "issue": issue,
+                            "ref": "shot:1",
+                            "scene_no": 1,
+                            "kind": "continuity",
+                            "severity": "error",
+                            "source_quote": "苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+                            "screenplay_quote": "苏月沉默片刻，从袖中取出一枚月白玉佩，走向林风。",
+                        }],
+                    })
+                return StoryReviewOutput(checked_refs=refs, issues=[], findings=[])
+            prompts.append(values["user_prompt"])
+            if "目标场次：2" in values["user_prompt"]:
+                return values["schema"].model_validate({"shots": deepcopy(scene2_shots)})
+            return values["schema"].model_validate({"shots": deepcopy(bad_scene1_shots)})
+
+    monkeypatch.setattr(s["shots"].providers, "resolve", lambda **kw: (Provider(), {"params": {}}))
+    result = _run(s)
+    assert result["count"] == 2
+    assert review_calls == 2
+    assert any("【本批剧情复核问题】" in p and "末镜 next_hook" in p for p in prompts)
+    assert any("目标场次：2" in p and "上一镜动作：" in p for p in prompts)
+    saved = s["shots"].list(s["chapter"]["id"])
+    assert "从袖中取出" not in saved[0]["next_hook"]
+    assert saved[0]["next_hook"] == saved[0]["end_state"]
+
+
+def _run_quality_fix(
+    services: dict[str, Any], shots: ShotService, shot_ids: list[str]
+) -> dict[str, Any]:
+    """创建并同步执行单次质量修复后台任务。"""
+    job = services["jobs"].create(
+        project_id=services["project"]["id"],
+        job_type="fix_shot_quality",
+        target_type="project",
+        target_id=services["project"]["id"],
+        provider_kind="text",
+        provider_id="mock-text",
+        input_data={"ids": shot_ids, "params": {}},
+    )
+    raw_job = services["jobs"].repository.get(job["id"])
+    assert raw_job is not None
+    return asyncio.run(shots.handle_quality_fix(raw_job))
+
+
+def test_一键修复拆分超长旁白并一次性清零全部质量警告(
+    media_job_services, monkeypatch
+):
+    """超过 15 秒容量上限（52 有效字）的旁白应一次一键修复即自动拆镜清零警告。"""
+    shots = ShotService(media_job_services["database"], media_job_services["jobs"])
+    project_id = media_job_services["project"]["id"]
+    chapter_id = media_job_services["chapter"]["id"]
+    long_narration = (
+        "夜色像一层厚重湿冷的墨布悄然垂落下来，陈默站在旧屋门槛前屏住呼吸听着风声。"
+        "屋檐铜铃轻轻晃动了一声，将院落深处的回音拉得很长，仿佛暗处有什么东西正慢慢苏醒。"
+    )
+    assert ShotOutput.narration_char_count(long_narration) > 52
+    created = shots.create(
+        chapter_id,
+        _shot_create(
+            scene_asset_id=media_job_services["scene"]["id"],
+            duration_sec=15,
+            action="陈默站在旧屋门口侧耳倾听夜色中的动静。",
+            start_state="陈默站在旧屋门口。",
+            end_state="陈默屏息听着屋檐铜铃回响。",
+            image_prompt="陈默站在旧屋门口，夜色深沉。",
+            video_prompt="0-7秒：陈默站在门前倾听夜风。\n7-15秒：画面推向檐下轻晃的铜铃。",
+            narration=long_narration,
+        ).model_dump(),
+    )
+    report_before = shots.quality_report(project_id)
+    assert report_before["total"] == 1
+    assert any("52 字" in w for w in report_before["items"][0]["warnings"])
+
+    class ForbiddenProvider:
+        async def generate_json(self, **values):
+            raise AssertionError("纯超长旁白自动拆镜不应额外调用大模型")
+
+    monkeypatch.setattr(
+        shots.providers,
+        "resolve",
+        lambda **_kw: (ForbiddenProvider(), {"id": "mock-text", "params": {}}),
+    )
+    res = _run_quality_fix(media_job_services, shots, [created["id"]])
+    assert res["fixed"] == 1
+    assert res["skipped"] == 0
+    assert res["failures"] == []
+    assert shots.quality_report(project_id)["total"] == 0
+
+    saved = shots.list(chapter_id)
+    assert len(saved) == 2
+    assert "".join(item["narration"] for item in saved) == long_narration
+    assert all(
+        ShotOutput.narration_char_count(item["narration"])
+        <= ShotOutput.narration_capacity_for(item["duration_sec"])
+        for item in saved
+    )
+    assert all(ShotService._shot_quality_warnings(item) == [] for item in saved)
+
+
+def test_提取后处理支持中等旁白自动延长且不超限合并():
+    """中等旁白在 15 秒内应自动延长并重排时间轴，密集合并不应制造超限旁白。"""
+    medium_narration = (
+        "夜风吹过寂静的青石街巷，陈默握紧衣袖停步观望，远处几盏孤灯在风里轻轻摇曳。"
+    )
+    chars = ShotOutput.narration_char_count(medium_narration)
+    assert 21 < chars <= 52
+    expected_duration = math.ceil(chars / ShotOutput.NARRATION_RATE_PER_SEC)
+
+    extended = ShotService._auto_extend_narration_shots(
+        [
+            {
+                "shot_no": 1,
+                "duration_sec": 6,
+                "narration": medium_narration,
+                "action": "陈默沿着青石长街走过。",
+                "start_state": "陈默走入街巷。",
+                "end_state": "陈默停在灯影边缘。",
+                "video_prompt": "0-6秒：陈默沿着长街缓慢走过。",
+            }
+        ]
+    )
+    assert extended[0]["duration_sec"] == expected_duration
+    assert f"0-{expected_duration}秒" in extended[0]["video_prompt"]
+    assert ShotService._shot_quality_warnings(extended[0]) == []
+
+    # 两镜旁白合计超过 52 有效字时，不得盲目合并成一个超限镜头
+    dense_shots = [
+        {
+            "shot_no": 1,
+            "scene_no": 1,
+            "duration_sec": 8,
+            "narration": "夜风吹过寂静的青石街巷，陈默握紧衣袖停步观望远处灯火。",
+            "action": "陈默走进长街。",
+            "dialogue": [],
+            "transition_from_prev": "scene_change",
+        },
+        {
+            "shot_no": 2,
+            "scene_no": 1,
+            "duration_sec": 8,
+            "narration": "远处几盏孤灯在冷风里轻轻摇曳，仿佛暗处有什么东西正慢慢苏醒。",
+            "action": "陈默回头望向巷口。",
+            "dialogue": [],
+            "transition_from_prev": "continuous",
+        },
+    ]
+    merged = ShotService._auto_merge_dense_shots(dense_shots)
+    assert len(merged) == 2
+
+
+def test_一键修复在模型仅改时长时自动同步时间轴并通过复核(
+    media_job_services, monkeypatch
+):
+    """模型仅修改 duration_sec 未改 video_prompt 时，系统应自动缩放时间轴并一次修复通过。"""
+    shots = ShotService(media_job_services["database"], media_job_services["jobs"])
+    created = shots.create(
+        media_job_services["chapter"]["id"],
+        _shot_create(
+            scene_asset_id=media_job_services["scene"]["id"],
+            duration_sec=6,
+            action="陈默站在门边。",
+            start_state="陈默站在门边。",
+            end_state="陈默转身走向窗边。",
+            image_prompt="陈默站在门边保持警惕。",
+            video_prompt="0-6秒：陈默站在门边保持警惕。",
+        ).model_dump(),
+    )
+
+    class DurationOnlyProvider:
+        async def generate_json(self, **_values):
+            return ShotQualityFixOutput.model_validate(
+                {
+                    "changed_fields": ["duration_sec", "end_state"],
+                    "duration_sec": 8,
+                    "end_state": "陈默站在门边保持警惕，准备转身。",
+                    "reason": "补充余量并调整收尾衔接状态",
+                }
+            )
+
+    monkeypatch.setattr(
+        shots.providers,
+        "resolve",
+        lambda **_kw: (DurationOnlyProvider(), {"id": "mock-text", "params": {}}),
+    )
+    res = _run_quality_fix(media_job_services, shots, [created["id"]])
+    assert res["fixed"] == 1
+    assert res["failures"] == []
+    updated = shots.get(created["id"])
+    assert updated["duration_sec"] == 8
+    assert "0-8秒" in updated["video_prompt"]
+    assert ShotService._shot_quality_warnings(updated) == []
+
+
+@pytest.mark.parametrize("succeed_second", [True, False])
+def test_一键修复支持二次重修并在失败时不假报已修复(
+    media_job_services, monkeypatch, succeed_second
+):
+    """首轮修复后仍存在质量警告时自动二次重修；仍未消除时计入 failures 且不假报 fixed。"""
+    shots = ShotService(media_job_services["database"], media_job_services["jobs"])
+    created = shots.create(
+        media_job_services["chapter"]["id"],
+        _shot_create(
+            scene_asset_id=media_job_services["scene"]["id"],
+            duration_sec=6,
+            action="陈默站在门边。",
+            start_state="陈默站在门边。",
+            end_state="陈默转身走向窗边。",
+            image_prompt="陈默站在门边。",
+            video_prompt="0-6秒：陈默站在门边。",
+        ).model_dump(),
+    )
+    prompts: list[str] = []
+
+    class RetryProvider:
+        async def generate_json(self, **values):
+            prompts.append(values["user_prompt"])
+            if len(prompts) == 1:
+                return ShotQualityFixOutput.model_validate(
+                    {
+                        "changed_fields": ["duration_sec"],
+                        "duration_sec": 8,
+                        "reason": "先尝试加长镜头时间",
+                    }
+                )
+            if succeed_second:
+                return ShotQualityFixOutput.model_validate(
+                    {
+                        "changed_fields": ["end_state"],
+                        "end_state": "陈默站在门边，准备转身。",
+                        "reason": "消除未展示的姿态收尾描述",
+                    }
+                )
+            return ShotQualityFixOutput.model_validate(
+                {
+                    "changed_fields": ["duration_sec"],
+                    "duration_sec": 9,
+                    "reason": "仍只延长时长",
+                }
+            )
+
+    monkeypatch.setattr(
+        shots.providers,
+        "resolve",
+        lambda **_kw: (RetryProvider(), {"id": "mock-text", "params": {}}),
+    )
+    res = _run_quality_fix(media_job_services, shots, [created["id"]])
+    assert len(prompts) == 2
+    assert "上一轮修正尝试后仍未消除的问题" in prompts[1]
+    if succeed_second:
+        assert res["fixed"] == 1
+        assert res["skipped"] == 0
+        assert res["failures"] == []
+        assert ShotService._shot_quality_warnings(shots.get(created["id"])) == []
+    else:
+        assert res["fixed"] == 0
+        assert res["skipped"] == 1
+        assert len(res["failures"]) == 1
+        assert "自动修复未彻底消除问题" in res["failures"][0]["error"]
+        assert "转身" in res["failures"][0]["error"]
+
+
+def test_一键修复遇到不可拆分长对白409时保留真实报错信息(
+    media_job_services, monkeypatch
+):
+    """长对白含不可重复动作触发 409 时，不得误报成并发冲突。"""
+    shots = ShotService(media_job_services["database"], media_job_services["jobs"])
+    created = shots.create(
+        media_job_services["chapter"]["id"],
+        _shot_create(
+            scene_asset_id=media_job_services["scene"]["id"],
+            duration_sec=6,
+            action="陈默烧毁密信。",
+            start_state="陈默手持密信。",
+            end_state="密信化作灰烬。",
+            image_prompt="陈默在暗室烧毁密信。",
+            video_prompt="0-6秒：陈默烧毁密信并开口说话。",
+            dialogue=[],
+        ).model_dump(),
+    )
+    with shots.database.engine.begin() as conn:
+        conn.execute(
+            update(shot)
+            .where(shot.c.id == created["id"])
+            .values(
+                dialogue_json=json_dumps([{"speaker": "陈默", "text": "经过" * 40}])
+            )
+        )
+
+    class UnusedProvider:
+        async def generate_json(self, **_values):
+            raise AssertionError("长对白阻断时不应调用大模型")
+
+    monkeypatch.setattr(
+        shots.providers,
+        "resolve",
+        lambda **_kw: (UnusedProvider(), {"id": "mock-text", "params": {}}),
+    )
+    res = _run_quality_fix(media_job_services, shots, [created["id"]])
+    assert res["fixed"] == 0
+    assert res["skipped"] == 1
+    assert len(res["failures"]) == 1
+    assert "其他请求" not in res["failures"][0]["error"]
+    assert "拆" in res["failures"][0]["error"] or "动作" in res["failures"][0]["error"]

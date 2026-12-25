@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -38,9 +39,12 @@ def _run_ffmpeg_sync(
         cmd,
         check=check,
         timeout=timeout,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 
@@ -134,6 +138,8 @@ def build_ffmpeg_command(
     cmd.extend(str(arg) for arg in args)
 
     for key, value in kwargs.items():
+        if value is None or value is False:
+            continue
         # 将 Python 风格的参数名转换为 FFmpeg 风格
         # 例如 vcodec -> -vcodec
         flag = f"-{key.replace('_', '-')}"
@@ -141,8 +147,7 @@ def build_ffmpeg_command(
         if value is True:
             # 布尔开关：仅追加 flag（如 -y、-overwrite），不追加 "True"
             continue
-        if value is not None and value is not False:
-            cmd.append(str(value))
+        cmd.append(str(value))
 
     if output_file:
         cmd.append(str(output_file))
@@ -159,6 +164,8 @@ def _run_ffprobe_sync(cmd: list[str], timeout: int) -> str:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return result.stdout
 
@@ -206,18 +213,57 @@ async def get_video_duration(file_path: str | Path) -> float:
         duration = float(json.loads(stdout)["format"]["duration"])
     except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("无法解析视频时长：ffprobe 输出无效") from exc
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("无法解析视频时长：时长无效")
     return duration
 
 
-async def has_audio_stream(file_path: str | Path) -> bool:
-    """探测文件是否包含音频流（BGM 上传时防止视频/图片文件冒充音频）。"""
+async def has_video_stream(file_path: str | Path) -> bool:
+    """探测文件是否包含视频流（BGM 上传时拦截携带视频轨的容器，但允许音频内嵌封面）。"""
     settings = get_settings()
     cmd = [
         str(settings.ffprobe_path),
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type",
+        "stream=codec_type:stream_disposition=attached_pic",
+        "-of",
+        "json",
+        str(file_path),
+    ]
+    loop = asyncio.get_running_loop()
+    try:
+        stdout = await loop.run_in_executor(
+            _ffmpeg_executor,
+            lambda: _run_ffprobe_sync(cmd, FFMPEG_SHORT_TIMEOUT),
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        raise ValueError(f"视频流探测失败：{exc}") from exc
+    try:
+        streams = json.loads(stdout).get("streams") or []
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("视频流探测失败：ffprobe 输出无效") from exc
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        if str(stream.get("codec_type", "")) != "video":
+            continue
+        disposition = stream.get("disposition") or {}
+        if int(disposition.get("attached_pic") or 0) == 1:
+            continue
+        return True
+    return False
+
+
+async def has_audio_stream(file_path: str | Path) -> bool:
+    """探测文件是否为纯音频文件（必须包含音频流且不含非封面的视频轨）。"""
+    settings = get_settings()
+    cmd = [
+        str(settings.ffprobe_path),
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type:stream_disposition=attached_pic",
         "-of",
         "json",
         str(file_path),
@@ -237,10 +283,18 @@ async def has_audio_stream(file_path: str | Path) -> bool:
         streams = json.loads(stdout).get("streams") or []
     except (json.JSONDecodeError, TypeError) as exc:
         raise ValueError("音频流探测失败：ffprobe 输出无效") from exc
-    return any(
-        isinstance(stream, dict) and str(stream.get("codec_type", "")) == "audio"
-        for stream in streams
-    )
+    has_audio = False
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
+        codec_type = str(stream.get("codec_type", ""))
+        if codec_type == "audio":
+            has_audio = True
+        elif codec_type == "video":
+            disposition = stream.get("disposition") or {}
+            if int(disposition.get("attached_pic") or 0) != 1:
+                return False
+    return has_audio
 
 
 def shutdown_ffmpeg_executor() -> None:

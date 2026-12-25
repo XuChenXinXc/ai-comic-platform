@@ -22,23 +22,28 @@ export function JsonEditor({
   // 变更（如加载、保存后回填）才覆盖正在编辑的文本，避免每次按键后的
   // 重渲染把输入重新 pretty 化导致光标跳动。
   const lastSynced = useRef(prettyJson(value));
+  const textRef = useRef(text);
+  textRef.current = text;
+  const onValidityChangeRef = useRef(onValidityChange);
+  onValidityChangeRef.current = onValidityChange;
   const focusedRef = useRef(false);
 
   useEffect(() => {
     const next = prettyJson(value);
     if (lastSynced.current === next) return;
     if (focusedRef.current) {
-      if (text !== lastSynced.current) {
+      if (textRef.current !== lastSynced.current) {
         // 用户正在编辑（文本已偏离最近一次同步值）：不覆盖输入，避免光标
         // 跳回文末；把当前文本记为已同步，后续相同外部值不再触发。
-        lastSynced.current = text;
+        lastSynced.current = textRef.current;
         return;
       }
     }
     lastSynced.current = next;
     setText(next);
     setError("");
-  }, [value, text]);
+    onValidityChangeRef.current?.(true);
+  }, [value]);
 
   return (
     <div>

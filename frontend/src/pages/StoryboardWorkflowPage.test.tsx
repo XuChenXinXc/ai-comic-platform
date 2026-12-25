@@ -599,4 +599,172 @@ describe("分镜视频统一页面", () => {
       await screen.findByRole("heading", { name: "统一分镜视频" }),
     ).toBeInTheDocument();
   });
+
+  test("test_shot_quality_fix_tracks_job_polling_and_reports_failures", async () => {
+    const user = userEvent.setup();
+    const reportSpy = vi.spyOn(api.shots, "qualityReport").mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          shot_id: "shot-1",
+          chapter_no: 1,
+          shot_no: 1,
+          duration_sec: 15,
+          warnings: ["旁白共 63 字，必须拆分为至少 2 个分镜。"],
+        },
+        {
+          shot_id: "shot-2",
+          chapter_no: 1,
+          shot_no: 2,
+          duration_sec: 6,
+          warnings: ["包含不可拆分动作"],
+        },
+      ],
+    });
+    const fixSpy = vi.spyOn(api.shots, "fixQuality").mockResolvedValue({
+      id: "job-fix-1",
+      project_id: "chapter-1",
+      job_type: "fix_shot_quality",
+      target_type: "project",
+      target_id: "chapter-1",
+      provider_kind: "text",
+      status: "queued",
+      progress_current: 0,
+      progress_total: 2,
+      message: "准备中",
+      result_json: "{}",
+      error: "",
+      retry_count: 0,
+      created_at: "2026-07-29T00:00:00Z",
+      updated_at: "2026-07-29T00:00:00Z",
+    });
+    let resolveJob!: (value: Awaited<ReturnType<typeof api.jobs.get>>) => void;
+    const jobPromise = new Promise<Awaited<ReturnType<typeof api.jobs.get>>>(
+      (resolve) => {
+        resolveJob = resolve;
+      },
+    );
+    const getJobSpy = vi.spyOn(api.jobs, "get").mockReturnValue(jobPromise);
+
+    renderShotsPage();
+
+    expect(
+      await screen.findByText("2 个分镜存在质量问题"),
+    ).toBeInTheDocument();
+    const fixBtn = screen.getByRole("button", { name: "一键修复" });
+    await user.click(fixBtn);
+
+    expect(fixSpy).toHaveBeenCalledWith("chapter-1", {});
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "修复中…" })).toBeDisabled();
+    });
+    expect(getJobSpy).toHaveBeenCalledWith("job-fix-1");
+
+    resolveJob({
+      id: "job-fix-1",
+      project_id: "chapter-1",
+      job_type: "fix_shot_quality",
+      target_type: "project",
+      target_id: "chapter-1",
+      provider_kind: "text",
+      status: "completed",
+      progress_current: 2,
+      progress_total: 2,
+      message: "完成",
+      result_json: JSON.stringify({
+        fixed: 1,
+        skipped: 1,
+        failures: [
+          {
+            shot_id: "shot-2",
+            shot_no: 2,
+            error: "包含不可拆分动作",
+          },
+        ],
+      }),
+      error: "",
+      retry_count: 0,
+      created_at: "2026-07-29T00:00:00Z",
+      updated_at: "2026-07-29T00:00:00Z",
+    });
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith(
+        "修复完成：已自动修复 1 个，仍有 1 个需手动处理",
+        { description: "镜 2：包含不可拆分动作" },
+      );
+    });
+    expect(screen.getByRole("button", { name: "一键修复" })).not.toBeDisabled();
+    expect(reportSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(vi.mocked(api.shots.list).mock.calls.length).toBeGreaterThanOrEqual(
+      2,
+    );
+  });
+
+  test("test_shot_quality_fix_reports_success_when_all_cleared", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api.shots, "qualityReport").mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          shot_id: "shot-1",
+          chapter_no: 1,
+          shot_no: 1,
+          duration_sec: 15,
+          warnings: ["旁白超长"],
+        },
+      ],
+    });
+    vi.spyOn(api.shots, "fixQuality").mockResolvedValue({
+      id: "job-fix-2",
+      project_id: "chapter-1",
+      job_type: "fix_shot_quality",
+      target_type: "project",
+      target_id: "chapter-1",
+      provider_kind: "text",
+      status: "queued",
+      progress_current: 0,
+      progress_total: 1,
+      message: "准备中",
+      result_json: "{}",
+      error: "",
+      retry_count: 0,
+      created_at: "2026-07-29T00:00:00Z",
+      updated_at: "2026-07-29T00:00:00Z",
+    });
+    vi.spyOn(api.jobs, "get").mockResolvedValue({
+      id: "job-fix-2",
+      project_id: "chapter-1",
+      job_type: "fix_shot_quality",
+      target_type: "project",
+      target_id: "chapter-1",
+      provider_kind: "text",
+      status: "completed",
+      progress_current: 1,
+      progress_total: 1,
+      message: "完成",
+      result_json: JSON.stringify({
+        fixed: 1,
+        skipped: 0,
+        failures: [],
+      }),
+      error: "",
+      retry_count: 0,
+      created_at: "2026-07-29T00:00:00Z",
+      updated_at: "2026-07-29T00:00:00Z",
+    });
+
+    renderShotsPage();
+
+    expect(
+      await screen.findByText("1 个分镜存在质量问题"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "一键修复" }));
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith(
+        "已成功修复 1 个分镜的质量问题",
+      );
+    });
+  });
 });

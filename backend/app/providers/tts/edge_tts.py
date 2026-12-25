@@ -19,13 +19,20 @@ except ImportError:  # pragma: no cover - 可选依赖缺失时走免费降级
     EDGE_TTS_AVAILABLE = False
 
 
-async def _generate_tts(text: str, voice: str, output_path: Path) -> None:
-    """异步生成 TTS 音频"""
+async def _generate_tts(
+    text: str,
+    voice: str,
+    output_path: Path,
+    *,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
+) -> None:
+    """异步生成 TTS 音频（支持语速 rate 与音高 pitch 调节，默认原速原调）。"""
     if not EDGE_TTS_AVAILABLE or edge_tts is None:
         from app.providers.base import ProviderError
 
         raise ProviderError("Edge TTS 未安装，请运行: pip install edge-tts")
-    communicate = edge_tts.Communicate(text, voice)
+    communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch)
     await communicate.save(str(output_path))
 
 
@@ -149,7 +156,11 @@ class EdgeTTSProvider:
         voice_id: str,
         params: dict[str, Any],
     ) -> bytes:
+        import asyncio
+
         from app.providers.base import ProviderError
+        from app.services.constants import MAX_AUDIO_SIZE
+        from app.services.utils import sanitize_error_message
 
         content = str(text or "").strip()
         if not content:
@@ -157,13 +168,44 @@ class EdgeTTSProvider:
         voice = str(voice_id or "").strip() or "zh-CN-XiaoxiaoNeural"
         if voice not in self._voices:
             raise ProviderError(f"不支持的 Edge TTS 音色：{voice}")
+        timeout_sec = float(getattr(self.config, "timeout_sec", None) or 60.0)
+        rate = str((params or {}).get("rate") or "").strip() or "+0%"
+        pitch = str((params or {}).get("pitch") or "").strip() or "+0Hz"
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as temp_file:
             temp_path = Path(temp_file.name)
         try:
-            await _generate_tts(content, voice, temp_path)
-            return temp_path.read_bytes()
+            try:
+                tts_kwargs = (
+                    {"rate": rate, "pitch": pitch}
+                    if rate != "+0%" or pitch != "+0Hz"
+                    else {}
+                )
+                await asyncio.wait_for(
+                    _generate_tts(content, voice, temp_path, **tts_kwargs),
+                    timeout=timeout_sec,
+                )
+            except TimeoutError as exc:
+                raise ProviderError("Edge TTS 请求超时，请稍后重试") from exc
+            except ProviderError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 隔离 edge_tts/aiohttp 网络异常
+                raise ProviderError(
+                    f"Edge TTS 合成失败：{sanitize_error_message(exc)}"
+                ) from exc
+            size = temp_path.stat().st_size if temp_path.exists() else 0
+            if size <= 0:
+                raise ProviderError("Edge TTS 返回空音频数据")
+            if size > MAX_AUDIO_SIZE:
+                raise ProviderError(
+                    f"Edge TTS 返回音频超过大小上限（{size} > {MAX_AUDIO_SIZE} 字节）"
+                )
+            return await asyncio.to_thread(temp_path.read_bytes)
         finally:
-            temp_path.unlink(missing_ok=True)
+            # 同步清理避免 CancelledError 中断协程或 Windows 文件句柄占用覆盖原始异常。
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def supports_voice(self, voice_id: str) -> bool:
         """仅支持预置中文音色清单。"""

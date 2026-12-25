@@ -28,22 +28,26 @@ function readInitialTheme(): Theme {
 let currentTheme: Theme = readInitialTheme();
 const listeners = new Set<(theme: Theme) => void>();
 
-function applyTheme(theme: Theme) {
+function applyTheme(theme: Theme, persist = true) {
   currentTheme = theme;
   if (typeof document !== "undefined") {
-    document.documentElement.classList.toggle("dark", theme === "dark");
+    const root = document.documentElement;
+    root.classList.toggle("dark", theme === "dark");
+    root.dataset.theme = theme;
   }
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {
-    // 忽略持久化失败
+  if (persist) {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // 忽略持久化失败
+    }
   }
   listeners.forEach((listener) => listener(theme));
 }
 
-// 模块加载时应用一次初始主题（浏览器环境）。
+// 模块加载时仅应用初始主题样式，不把系统自动推断结果写死到 localStorage。
 if (typeof document !== "undefined") {
-  applyTheme(currentTheme);
+  applyTheme(currentTheme, false);
 }
 
 export function useTheme() {

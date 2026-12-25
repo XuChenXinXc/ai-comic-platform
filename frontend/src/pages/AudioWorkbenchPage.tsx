@@ -3,14 +3,22 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { toast } from "sonner";
 import { api, queryKeys, resolveMediaUrl } from "../api/client";
+import { ConfirmModal } from "../components/confirm-modal";
+import { SafeVoiceBeam } from "../components/libraries/libraries-dev/safe-ai-visuals";
+import { SlidingNumber } from "../components/libraries/motion-primitives/sliding-number";
 import { PageHeader } from "../components/status";
 import { Button, Modal } from "../components/ui";
 import { useJobPolling } from "../hooks/use-job-polling";
+import { useOptionalProject } from "../hooks/use-project";
+import { useTheme } from "../hooks/use-theme";
 import { formatError } from "../lib/utils";
 import type { Chapter, ApiProvider } from "../types/api";
 
 interface Dialogue {
+  shot_id?: string;
   shot_no: number;
+  dialogue_line_id?: string;
+  line_order?: number;
   speaker: string;
   text: string;
 }
@@ -18,11 +26,21 @@ interface Dialogue {
 interface ShotAudio {
   id: string;
   shot_id: string;
+  dialogue_line_id?: string | null;
+  line_order?: number;
+  speaker_name?: string;
   dialogue_text: string;
   voice_id: string;
   file_path: string | null;
+  media_url?: string | null;
   duration_sec: number | null;
   status: string;
+  error?: string | null;
+}
+
+function dialogueLineKey(dialogue: Dialogue, index?: number): string {
+  if (dialogue.dialogue_line_id) return dialogue.dialogue_line_id;
+  return index !== undefined ? `shot:${dialogue.shot_no}:${index}` : `shot:${dialogue.shot_no}`;
 }
 
 interface EdgeTTSVoice {
@@ -66,7 +84,11 @@ export default function AudioWorkbenchPage() {
   // Query 真源：对话/章节配音/音频配置纳入 React Query，
   // 配音终态靠 useJobPolling 的 audios/dialogues 前缀失效刷新。
   const queryClient = useQueryClient();
-  useJobPolling(projectId ?? "");
+  const { dark } = useTheme();
+  const projectCtx = useOptionalProject();
+  const activeProjectId = projectCtx?.activeProjectId ?? "";
+  // AppShell 已对 activeProjectId 轮询；仅在跨项目直达链接或独立渲染时补挂本页轮询，避免双倍请求。
+  useJobPolling(projectId && projectId !== activeProjectId ? projectId : "");
   const dialoguesQuery = useQuery({
     queryKey: queryKeys.dialogues(chapterId ?? ""),
     queryFn: () => api.audio.extractDialogues(chapterId!),
@@ -82,7 +104,10 @@ export default function AudioWorkbenchPage() {
       const items = query.state.data ?? [];
       return items.some(
         (item) =>
-          item.audio && !["completed", "failed"].includes(item.audio.status),
+          (item.audio && !["completed", "failed"].includes(item.audio.status)) ||
+          (item.line_audios ?? []).some(
+            (line) => !["completed", "failed"].includes(line.status),
+          ),
       )
         ? 2_000
         : false;
@@ -99,14 +124,27 @@ export default function AudioWorkbenchPage() {
     () => dialoguesQuery.data ?? [],
     [dialoguesQuery.data],
   );
-  const audioStatus = useMemo(() => {
-    const acc: Record<number, ShotAudio> = {};
+  const { audioStatus, shotsWithLineAudios } = useMemo(() => {
+    const acc: Record<string, ShotAudio> = {};
+    const lineShots = new Set<number>();
     for (const item of chapterAudiosQuery.data ?? []) {
+      const lineAudios = item.line_audios ?? [];
+      if (lineAudios.length > 0) {
+        lineShots.add(item.shot_no);
+        for (const lineAudio of lineAudios) {
+          if (lineAudio.dialogue_line_id) {
+            acc[lineAudio.dialogue_line_id] = {
+              ...lineAudio,
+              shot_id: lineAudio.shot_id || item.shot_id,
+            };
+          }
+        }
+      }
       if (item.audio) {
-        acc[item.shot_no] = { ...item.audio, shot_id: item.shot_id };
+        acc[`shot:${item.shot_no}`] = { ...item.audio, shot_id: item.shot_id };
       }
     }
-    return acc;
+    return { audioStatus: acc, shotsWithLineAudios: lineShots };
   }, [chapterAudiosQuery.data]);
   // 对话提取失败（如剧本未生成）沿用旧加载提示口径：alert + 返回剧本页指引。
   const dialoguesError = dialoguesQuery.error
@@ -115,17 +153,30 @@ export default function AudioWorkbenchPage() {
   const [chapter, setChapter] = useState<Chapter | null>(null);
   const [ttsProviders, setTtsProviders] = useState<ApiProvider[]>([]);
   const [edgeTTSVoices, setEdgeTTSVoices] = useState<EdgeTTSVoice[]>([]);
+  const [edgeVoicesLoaded, setEdgeVoicesLoaded] = useState(false);
   const [ttsMode, setTtsMode] = useState<"edge" | "provider">("edge"); // 默认使用 Edge TTS
   const [selectedProvider, setSelectedProvider] = useState<string>("");
   const [voiceMapping, setVoiceMapping] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
-  const [generating, setGenerating] = useState<Set<number>>(new Set());
+  const [generating, setGenerating] = useState<Set<string>>(new Set());
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  // 待确认删除的对话（配音删除确认弹窗）
-  const [confirmDeleteDialogue, setConfirmDeleteDialogue] = useState<Dialogue | null>(null);
+  const [confirmDeleteDialogue, setConfirmDeleteDialogue] = useState<{
+    dialogue: Dialogue;
+    audioId: string;
+  } | null>(null);
   // 批量生成结果面板（失败/跳过明细较长时用 Modal 展示）
   const [batchResult, setBatchResult] = useState<{ summary: string; details: string[] } | null>(null);
+
+  const resolveDialogueAudio = (dialogue: Dialogue): ShotAudio | undefined => {
+    if (dialogue.dialogue_line_id && audioStatus[dialogue.dialogue_line_id]) {
+      return audioStatus[dialogue.dialogue_line_id];
+    }
+    if (!shotsWithLineAudios.has(dialogue.shot_no)) {
+      return audioStatus[`shot:${dialogue.shot_no}`];
+    }
+    return undefined;
+  };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -145,6 +196,7 @@ export default function AudioWorkbenchPage() {
     // 竞态防护：切换章节/卸载后丢弃旧响应，避免旧章节数据覆盖新章节。
     let cancelled = false;
     setLoadError(null);
+    setEdgeVoicesLoaded(false);
     setGenerating(new Set());
     setLoading(false);
     setBatchProgress(null);
@@ -157,9 +209,11 @@ export default function AudioWorkbenchPage() {
       setChapter(chapterData);
       setTtsProviders(providersData);
       setEdgeTTSVoices(edgeVoicesData);
+      setEdgeVoicesLoaded(true);
     }).catch((error) => {
       if (cancelled) return;
       console.error(error);
+      setEdgeVoicesLoaded(true);
       setLoadError(formatError(error));
     });
     return () => {
@@ -175,12 +229,17 @@ export default function AudioWorkbenchPage() {
   const providersData = ttsProviders;
   useEffect(() => {
     if (voiceMappingDirty) return;
-    if (!projectId || !configData || dialoguesQuery.isPending) return;
+    if (!projectId || !configData || dialoguesQuery.isPending || !edgeVoicesLoaded) {
+      return;
+    }
     if (configData.tts_provider_id) {
       setSelectedProvider(configData.tts_provider_id);
       setTtsMode("provider");
-    } else if (providersData.length > 0) {
-      setSelectedProvider((current) => current || providersData[0].id);
+    } else {
+      setTtsMode("edge");
+      if (providersData.length > 0) {
+        setSelectedProvider((current) => current || providersData[0].id);
+      }
     }
 
     // 为每个说话人设置默认音色（dialogues 即 dialoguesQuery.data 的 memo 别名）
@@ -230,7 +289,8 @@ export default function AudioWorkbenchPage() {
       if (hasLegacyValues) {
         void api.audio
           .updateConfig(projectId, { voice_mapping: sanitizeVoiceMapping(defaultMapping) })
-          .then(() => {
+          .then((updated) => {
+            queryClient.setQueryData(queryKeys.audioConfig(projectId), updated);
             // 迁移成功后移除旧本地键；失败时保留，下次进入页面重试。
             localStorage.removeItem(`audio-voice-mapping-${projectId}`);
           })
@@ -241,7 +301,7 @@ export default function AudioWorkbenchPage() {
       }
     }
     setVoiceMapping(defaultMapping);
-  }, [projectId, configData, dialoguesQuery.isPending, dialogues, edgeVoicesData, providersData, voiceMappingDirty]);
+  }, [projectId, configData, dialoguesQuery.isPending, edgeVoicesLoaded, dialogues, edgeVoicesData, providersData, voiceMappingDirty, queryClient]);
 
   // 更新本地映射并持久化到服务端；保存失败仅提示，不回滚本地即时状态。
   const persistVoiceMapping = (next: Record<string, string>) => {
@@ -250,6 +310,9 @@ export default function AudioWorkbenchPage() {
     if (!projectId) return;
     api.audio
       .updateConfig(projectId, { voice_mapping: sanitizeVoiceMapping(next) })
+      .then((updated) => {
+        queryClient.setQueryData(queryKeys.audioConfig(projectId), updated);
+      })
       .catch((error) => {
         if (!canCommit()) return;
         console.error(error);
@@ -264,26 +327,24 @@ export default function AudioWorkbenchPage() {
   }, [projectId, chapterId]);
 
   const handleDeleteAudio = (dialogue: Dialogue) => {
-    const audio = audioStatus[dialogue.shot_no];
+    const audio = resolveDialogueAudio(dialogue);
     if (!audio?.id) return;
-    setConfirmDeleteDialogue(dialogue);
+    setConfirmDeleteDialogue({ dialogue, audioId: audio.id });
   };
 
   const handleConfirmDeleteAudio = async () => {
-    const dialogue = confirmDeleteDialogue;
-    if (!dialogue) return;
-    const audio = audioStatus[dialogue.shot_no];
+    const pending = confirmDeleteDialogue;
+    if (!pending) return;
     setConfirmDeleteDialogue(null);
-    if (!audio?.id) return;
 
     try {
-      await api.audio.deleteShotAudio(audio.id);
+      await api.audio.deleteShotAudio(pending.audioId);
       if (!canCommit()) return;
       // 删除后失效 audios 查询，由 Query 真源刷新；此处不再手工拼接 audioStatus。
       await queryClient.invalidateQueries({
         queryKey: queryKeys.audios(chapterId ?? ""),
       });
-      toast.success(`分镜 ${dialogue.shot_no} 配音已删除`);
+      toast.success(`分镜 ${pending.dialogue.shot_no} 配音已删除`);
     } catch (error) {
       if (!canCommit()) return;
       console.error(error);
@@ -291,7 +352,7 @@ export default function AudioWorkbenchPage() {
     }
   };
 
-  const handleGenerateSingle = async (dialogue: Dialogue) => {
+  const handleGenerateSingle = async (dialogue: Dialogue, dialogueIdx?: number) => {
     const voiceId = voiceMapping[dialogue.speaker];
 
     if (!voiceId) {
@@ -306,22 +367,28 @@ export default function AudioWorkbenchPage() {
       return;
     }
 
-    setGenerating(prev => new Set(prev).add(dialogue.shot_no));
+    const rowKey = dialogueLineKey(dialogue, dialogueIdx);
+    setGenerating(prev => new Set(prev).add(rowKey));
 
     try {
-      // 查询 shot_id
-      const shots = await api.shots.list(chapterId!);
-      if (!canCommit()) return;
-      const shot = shots.find(s => s.shot_no === dialogue.shot_no);
-      if (!shot) {
+      let targetShotId = dialogue.shot_id;
+      if (!targetShotId) {
+        const shots = await api.shots.list(chapterId!);
+        if (!canCommit()) return;
+        targetShotId = shots.find(s => s.shot_no === dialogue.shot_no)?.id;
+      }
+      if (!targetShotId) {
         toast.error(`未找到分镜 ${dialogue.shot_no}`);
         return;
       }
 
-      await api.audio.generateShotAudio(shot.id, {
+      await api.audio.generateShotAudio(targetShotId, {
         dialogue_text: dialogue.text,
         voice_id: voiceId,
         tts_provider_id: isEdgeTTS ? undefined : selectedProvider,
+        ...(dialogue.dialogue_line_id ? { dialogue_line_id: dialogue.dialogue_line_id } : {}),
+        ...(dialogue.speaker ? { speaker_name: dialogue.speaker } : {}),
+        ...(dialogue.line_order !== undefined ? { line_order: dialogue.line_order } : {}),
       });
 
       if (!canCommit()) return;
@@ -339,7 +406,7 @@ export default function AudioWorkbenchPage() {
       if (canCommit()) {
         setGenerating(prev => {
           const newSet = new Set(prev);
-          newSet.delete(dialogue.shot_no);
+          newSet.delete(rowKey);
           return newSet;
         });
       }
@@ -351,16 +418,19 @@ export default function AudioWorkbenchPage() {
     setBatchProgress({ done: 0, total: dialogues.length });
 
     try {
-      const shots = await api.shots.list(chapterId!);
+      const needsShotLookup = dialogues.some((item) => !item.shot_id);
+      const shots = needsShotLookup ? await api.shots.list(chapterId!) : [];
       if (!canCommit()) return;
       const failures: string[] = [];
       const skipped: string[] = [];
       let done = 0;
 
-      for (const dialogue of dialogues) {
+      for (let dialogueIdx = 0; dialogueIdx < dialogues.length; dialogueIdx += 1) {
+        const dialogue = dialogues[dialogueIdx];
         if (!canCommit()) return; // 用户已离开页面：停止批量生成
-        const shot = shots.find(s => s.shot_no === dialogue.shot_no);
-        if (!shot) {
+        const targetShotId =
+          dialogue.shot_id || shots.find(s => s.shot_no === dialogue.shot_no)?.id;
+        if (!targetShotId) {
           skipped.push(`分镜 ${dialogue.shot_no}：找不到分镜`);
           done += 1;
           setBatchProgress({ done, total: dialogues.length });
@@ -385,11 +455,16 @@ export default function AudioWorkbenchPage() {
           continue;
         }
 
+        const rowKey = dialogueLineKey(dialogue, dialogueIdx);
+        setGenerating((prev) => new Set(prev).add(rowKey));
         try {
-          await api.audio.generateShotAudio(shot.id, {
+          await api.audio.generateShotAudio(targetShotId, {
             dialogue_text: dialogue.text,
             voice_id: voiceId,
             tts_provider_id: isEdgeTTS ? undefined : selectedProvider,
+            ...(dialogue.dialogue_line_id ? { dialogue_line_id: dialogue.dialogue_line_id } : {}),
+            ...(dialogue.speaker ? { speaker_name: dialogue.speaker } : {}),
+            ...(dialogue.line_order !== undefined ? { line_order: dialogue.line_order } : {}),
           });
 
           if (!canCommit()) return;
@@ -400,21 +475,30 @@ export default function AudioWorkbenchPage() {
         } catch (error) {
           console.error(`分镜 ${dialogue.shot_no} 生成失败:`, error);
           failures.push(`分镜 ${dialogue.shot_no}：${error instanceof Error ? error.message : "未知错误"}`);
+        } finally {
+          if (canCommit()) {
+            setGenerating((prev) => {
+              const next = new Set(prev);
+              next.delete(rowKey);
+              return next;
+            });
+          }
         }
         done += 1;
         setBatchProgress({ done, total: dialogues.length });
       }
 
       if (!canCommit()) return;
+      const succeededCount = Math.max(0, done - failures.length - skipped.length);
       const summary =
-        `批量生成完成：成功 ${done - failures.length} 条，失败 ${failures.length} 条` +
+        `批量生成完成：成功 ${succeededCount} 条，失败 ${failures.length} 条` +
         (skipped.length ? `，跳过 ${skipped.length} 条` : "");
       const details = [
         ...failures.map(item => `失败：${item}`),
         ...skipped.map(item => `跳过：${item}`),
       ];
       if (details.length === 0) {
-        toast.success(`批量生成完成：成功 ${done} 条`);
+        toast.success(`批量生成完成：成功 ${succeededCount} 条`);
       } else {
         // 失败/跳过明细较长，用结果面板展示而不是 alert。
         setBatchResult({ summary, details });
@@ -435,9 +519,26 @@ export default function AudioWorkbenchPage() {
   // 共用同一 alert + 返回剧本页指引；audios/config 失败不阻断页面（徽标/映射就绪后回填）。
   const effectiveLoadError = loadError ?? dialoguesError;
 
+  const persistAudioConfig = (patch: {
+    tts_provider_id?: string | null;
+    voice_mapping?: Record<string, string>;
+  }) => {
+    if (!projectId) return;
+    api.audio
+      .updateConfig(projectId, patch)
+      .then((updated) => {
+        queryClient.setQueryData(queryKeys.audioConfig(projectId), updated);
+      })
+      .catch((error) => {
+        if (!canCommit()) return;
+        console.error(error);
+        toast.error(`音频配置保存失败：${formatError(error)}`);
+      });
+  };
+
   const switchTtsMode = (mode: "edge" | "provider") => {
     setTtsMode(mode);
-    // 切换模式时换算音色体系（Edge ↔ OpenAI），结果同步保存到服务端。
+    // 切换模式时换算音色体系（Edge ↔ OpenAI），同步持久化声部与 tts_provider_id。
     const next: Record<string, string> = {};
     const fallbackEdgeVoice = edgeTTSVoices[0]?.name;
     for (const [speaker, current] of Object.entries(voiceMapping)) {
@@ -448,18 +549,67 @@ export default function AudioWorkbenchPage() {
         next[speaker] = isEdge ? OPENAI_VOICES[0].id : current;
       }
     }
-    persistVoiceMapping(next);
+    setVoiceMapping(next);
+    setVoiceMappingDirty(true);
+    persistAudioConfig({
+      voice_mapping: sanitizeVoiceMapping(next),
+      tts_provider_id: mode === "edge" ? null : selectedProvider || null,
+    });
   };
 
   const uniqueSpeakers = Array.from(new Set(dialogues.map(d => d.speaker)));
+  const completedAudioCount = dialogues.filter((dialogue, index) => {
+    const key = dialogueLineKey(dialogue, index);
+    const status =
+      audioStatus[key]?.status ??
+      (!shotsWithLineAudios.has(dialogue.shot_no)
+        ? audioStatus[`shot:${dialogue.shot_no}`]?.status
+        : undefined);
+    return status === "completed";
+  }).length;
+  const isSynthesizing = loading || generating.size > 0;
 
   return (
-    <div className="mx-auto max-w-7xl">
+    <div>
       <PageHeader
-        eyebrow="Step 06 / Audio"
+        eyebrow="Step 05 / Audio"
         title="配音工作台"
-        description={`章节：${chapter?.title || `第 ${chapter?.chapter_no} 章`}`}
+        description={`章节：${chapter?.title || (chapter?.chapter_no ? `第 ${chapter.chapter_no} 章` : "加载中…")}`}
       />
+
+      {/* ⑥ libraries-dev/VoiceBeam：配音工作台声波光晕 + ③ SlidingNumber 进度计数 */}
+      <div className="mb-6">
+        <SafeVoiceBeam
+          active={isSynthesizing}
+          level={isSynthesizing ? 0.72 : 0.16}
+          isDark={dark}
+          colorVariant="ocean"
+        >
+          <div className="flex flex-col justify-between gap-3 rounded-[20px] border border-black/[0.07] bg-paper/95 px-5 py-4 sm:flex-row sm:items-center dark:border-white/[0.09] dark:bg-[#11141B]/95">
+            <div>
+              <p className="text-sm font-semibold text-ink">
+                {isSynthesizing
+                  ? "语音合成引擎活跃中…"
+                  : ttsMode === "edge"
+                    ? "Edge TTS 语音引擎就绪"
+                    : "自定义 TTS 接口就绪"}
+              </p>
+              <p className="mt-0.5 text-xs text-muted">
+                角色数 {uniqueSpeakers.length} · 支持按对白逐条试听、重生成与整章一键合成
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="rounded-xl border border-black/[0.06] bg-canvas/70 px-3.5 py-2 text-right dark:border-white/[0.08] dark:bg-white/[0.03]">
+                <p className="text-[11px] text-muted">已完成配音</p>
+                <div className="mt-0.5 flex items-baseline justify-end gap-1 font-mono text-base font-semibold text-vermilion">
+                  <SlidingNumber value={completedAudioCount} />
+                  <span className="text-xs text-muted">/ {dialogues.length}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </SafeVoiceBeam>
+      </div>
 
       {effectiveLoadError ? (
         <div
@@ -482,21 +632,22 @@ export default function AudioWorkbenchPage() {
           </Button>
         </div>
       ) : null}
+      <div className="grid items-start gap-6 xl:grid-cols-[minmax(320px,0.72fr)_minmax(0,1.28fr)]">
       {/* 配置面板 */}
-      <div className="bg-paper rounded-card border border-black/[0.06] shadow-card p-5 mb-6 dark:border-white/10 dark:bg-[#101010]">
+      <div className="rounded-card border border-black/[0.07] bg-paper p-5 shadow-apple xl:sticky xl:top-24 dark:border-white/[0.09] dark:bg-[#11141B] dark:shadow-appleDark">
         <h2 className="text-lg font-semibold mb-4">配置</h2>
 
         {/* TTS 模式选择 */}
         <div className="mb-4">
           <label className="block text-sm font-medium mb-2">TTS 模式</label>
-          <div className="flex gap-4">
+          <div className="flex flex-wrap gap-4">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="radio"
                 value="edge"
                 checked={ttsMode === "edge"}
                 onChange={(e) => switchTtsMode(e.target.value as "edge" | "provider")}
-                className="w-4 h-4"
+                className="h-4 w-4 accent-vermilion"
               />
               <span className="text-sm">
                 Edge TTS（免费，推荐）
@@ -509,7 +660,7 @@ export default function AudioWorkbenchPage() {
                 value="provider"
                 checked={ttsMode === "provider"}
                 onChange={(e) => switchTtsMode(e.target.value as "edge" | "provider")}
-                className="w-4 h-4"
+                className="h-4 w-4 accent-vermilion"
               />
               <span className="text-sm">
                 自定义 Provider
@@ -526,7 +677,11 @@ export default function AudioWorkbenchPage() {
               <label className="block text-sm font-medium mb-2">TTS Provider</label>
               <select
                 value={selectedProvider}
-                onChange={(e) => setSelectedProvider(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedProvider(nextId);
+                  persistAudioConfig({ tts_provider_id: nextId || null });
+                }}
                 className="h-11 w-full rounded-2xl border border-black/10 bg-black/[0.02] px-4 text-sm text-ink outline-none transition focus:border-vermilion focus:ring-2 focus:ring-vermilion/15 dark:border-white/10 dark:bg-white/5"
               >
                 <option value="">请选择</option>
@@ -545,19 +700,26 @@ export default function AudioWorkbenchPage() {
           </div>
         )}
 
-        <div className="mb-4">
+        <div className="mb-5">
           <label className="block text-sm font-medium mb-2">角色音色分配</label>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div className="space-y-3">
             {uniqueSpeakers.map(speaker => (
-              <div key={speaker} className="flex items-center gap-2">
-                <span className="text-sm w-24 truncate font-medium">{speaker}:</span>
+              <div key={speaker} className="flex items-center gap-2.5">
+                <span className="w-20 shrink-0 truncate text-sm font-medium">{speaker}:</span>
                 <select
-                  value={voiceMapping[speaker] || (ttsMode === "edge" ? `edge-tts:${edgeTTSVoices[0]?.name}` : "alloy")}
+                  value={
+                    voiceMapping[speaker] ||
+                    (ttsMode === "edge"
+                      ? edgeTTSVoices[0]?.name
+                        ? `edge-tts:${edgeTTSVoices[0].name}`
+                        : ""
+                      : "alloy")
+                  }
                   onChange={(e) => persistVoiceMapping({
                     ...voiceMapping,
                     [speaker]: e.target.value,
                   })}
-                  className="flex-1 h-11 rounded-2xl border border-black/10 bg-black/[0.02] px-4 text-sm text-ink outline-none transition focus:border-vermilion focus:ring-2 focus:ring-vermilion/15 dark:border-white/10 dark:bg-white/5"
+                  className="h-10 min-w-0 flex-1 rounded-field border border-black/10 bg-black/[0.02] px-3.5 text-sm text-ink outline-none transition focus:border-vermilion focus:bg-paper focus:ring-2 focus:ring-vermilion/15 dark:border-white/12 dark:bg-white/[0.04]"
                 >
                   {ttsMode === "edge" ? (
                     // Edge TTS 声音列表
@@ -579,46 +741,55 @@ export default function AudioWorkbenchPage() {
             ))}
           </div>
           {ttsMode === "edge" && edgeTTSVoices.length === 0 && (
-            <p className="text-sm text-yellow-600 mt-2">
+            <p className="text-sm text-yellow-600 dark:text-amber-400 mt-2">
               正在加载 Edge TTS 声音列表...
             </p>
           )}
         </div>
 
-        <button
+        <Button
+          type="button"
+          variant="primary"
+          className="w-full"
+          busy={loading}
           onClick={handleBatchGenerate}
           disabled={loading || generating.size > 0 || (ttsMode === "provider" && !selectedProvider) || dialogues.length === 0}
-          className="bg-vermilion text-white px-6 py-2 rounded-full hover:bg-brand-hover disabled:bg-black/10 dark:disabled:bg-white/10 disabled:cursor-not-allowed"
         >
           {loading
             ? batchProgress
               ? `批量生成中 ${batchProgress.done}/${batchProgress.total}...`
               : "批量生成中..."
             : "批量生成全部配音"}
-        </button>
+        </Button>
       </div>
 
       {/* 对话列表 */}
-      <div className="bg-paper rounded-card border border-black/[0.06] shadow-card dark:border-white/10 dark:bg-[#101010]">
-        <div className="p-4 border-b">
+      <div className="rounded-card border border-black/[0.07] bg-paper shadow-apple dark:border-white/[0.09] dark:bg-[#11141B] dark:shadow-appleDark">
+        <div className="border-b border-line px-5 py-4">
           <h2 className="text-lg font-semibold">对话列表 ({dialogues.length})</h2>
         </div>
 
-        <div className="divide-y">
-          {dialogues.map((dialogue) => {
+        <div className="divide-y divide-line">
+          {dialogues.map((dialogue, dialogueIdx) => {
             const voiceId = voiceMapping[dialogue.speaker];
             const isEdgeTTS = voiceId?.startsWith("edge-tts:");
             const voiceName = isEdgeTTS
               ? edgeTTSVoices.find(v => voiceId === `edge-tts:${v.name}`)?.display_name || "未知"
               : OPENAI_VOICES.find(v => v.id === voiceId)?.name || "未知";
+            const currentAudio = resolveDialogueAudio(dialogue);
+            const rowKey = dialogueLineKey(dialogue, dialogueIdx);
+            const isRowGenerating = generating.has(rowKey);
 
             return (
-              <div key={dialogue.shot_no} className="p-4 hover:bg-black/5 dark:hover:bg-white/10">
+              <div key={rowKey} className="p-4 hover:bg-black/5 dark:hover:bg-white/10">
                 <div className="flex items-start justify-between gap-4">
                   <div className="flex-1">
                     <div className="flex items-center gap-2 mb-2">
                       <span className="text-sm font-medium text-muted">
                         分镜 {dialogue.shot_no}
+                        {dialogue.line_order !== undefined
+                          ? ` · 第 ${dialogue.line_order + 1} 句`
+                          : ""}
                       </span>
                       <span className="text-xs font-semibold px-2.5 py-1 bg-sky-50 text-sky-700 rounded-full dark:bg-sky-500/10 dark:text-sky-300">
                         {dialogue.speaker}
@@ -634,26 +805,39 @@ export default function AudioWorkbenchPage() {
                     </div>
                     <p className="text-ink">{dialogue.text}</p>
 
-                    {audioStatus[dialogue.shot_no] && (
+                    {currentAudio && (
                       <div className="mt-2 text-sm">
                         <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
-                          audioStatus[dialogue.shot_no].status === "completed"
+                          currentAudio.status === "completed"
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300"
-                            : "bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
+                            : currentAudio.status === "failed"
+                              ? "bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-300"
+                              : "bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
                         }`}>
-                          {audioStatus[dialogue.shot_no].status === "completed" ? "已生成" : "生成中"}
+                          {currentAudio.status === "completed"
+                            ? "已生成"
+                            : currentAudio.status === "failed"
+                              ? "生成失败"
+                              : "生成中"}
                         </span>
-                        {audioStatus[dialogue.shot_no].duration_sec && (
-                          <span className="ml-2 text-muted">
-                            时长: {audioStatus[dialogue.shot_no].duration_sec?.toFixed(1)}s
-                          </span>
+                        {currentAudio.error && (
+                          <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+                            {currentAudio.error}
+                          </p>
                         )}
-                        {audioStatus[dialogue.shot_no].file_path && (
+                        {currentAudio.duration_sec != null &&
+                          currentAudio.duration_sec > 0 && (
+                            <span className="ml-2 text-muted">
+                              时长: {currentAudio.duration_sec.toFixed(1)}s
+                            </span>
+                          )}
+                        {(currentAudio.media_url || currentAudio.file_path) && (
                           <audio
                             controls
                             preload="none"
                             src={resolveMediaUrl(
-                              `${projectId}/${audioStatus[dialogue.shot_no].file_path}`,
+                              currentAudio.media_url ||
+                                `${projectId}/${currentAudio.file_path}`,
                             )}
                             className="mt-2 h-8 w-full max-w-md"
                           />
@@ -662,25 +846,36 @@ export default function AudioWorkbenchPage() {
                     )}
                   </div>
 
-                  <div className="flex flex-col items-end gap-2">
-                    <button
-                      onClick={() => handleGenerateSingle(dialogue)}
-                      disabled={generating.has(dialogue.shot_no) || (ttsMode === "provider" && !selectedProvider)}
-                      className="px-4 py-2 bg-emerald-500 text-white rounded-full hover:bg-emerald-600 disabled:bg-black/10 dark:disabled:bg-white/10 disabled:cursor-not-allowed text-sm"
+                  <div className="flex shrink-0 flex-col items-end gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={currentAudio?.file_path ? "secondary" : "primary"}
+                      busy={isRowGenerating}
+                      onClick={() => handleGenerateSingle(dialogue, dialogueIdx)}
+                      disabled={
+                        loading ||
+                        isRowGenerating ||
+                        (ttsMode === "provider" && !selectedProvider)
+                      }
                     >
-                      {generating.has(dialogue.shot_no)
+                      {isRowGenerating
                         ? "生成中..."
-                        : audioStatus[dialogue.shot_no]?.file_path
+                        : currentAudio?.file_path
                           ? "重新生成"
                           : "生成配音"}
-                    </button>
-                    {audioStatus[dialogue.shot_no]?.id && (
-                      <button
+                    </Button>
+                    {currentAudio?.id && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={loading || isRowGenerating}
                         onClick={() => handleDeleteAudio(dialogue)}
-                        className="text-sm text-red-500 hover:text-red-600"
+                        className="min-h-7 px-2.5 text-xs text-[#c93c30] hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-500/10"
                       >
                         删除配音
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
@@ -696,38 +891,24 @@ export default function AudioWorkbenchPage() {
           )}
         </div>
       </div>
+      </div>
 
       {/* 删除配音确认弹窗 */}
-      <Modal
+      <ConfirmModal
         open={confirmDeleteDialogue !== null}
         onClose={() => setConfirmDeleteDialogue(null)}
+        onConfirm={() => void handleConfirmDeleteAudio()}
         title="删除配音"
         description={
           confirmDeleteDialogue
-            ? `确定删除分镜 ${confirmDeleteDialogue.shot_no} 的配音？`
+            ? `确定删除分镜 ${confirmDeleteDialogue.dialogue.shot_no} 的配音？`
             : undefined
         }
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteDialogue(null)}
-              className="px-4 py-2 rounded-full border border-line bg-paper text-sm hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleConfirmDeleteAudio()}
-              className="px-4 py-2 rounded-full bg-red-500 text-white text-sm hover:bg-red-600"
-            >
-              删除
-            </button>
-          </>
-        }
+        confirmText="删除"
+        confirmVariant="danger"
       >
         <p className="text-sm text-muted">删除后需要重新生成配音。</p>
-      </Modal>
+      </ConfirmModal>
 
       {/* 批量生成结果面板 */}
       <Modal

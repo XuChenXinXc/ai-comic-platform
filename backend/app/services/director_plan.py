@@ -300,9 +300,9 @@ def director_bundle_from_llm(
             continue
         start, start_ok = _coerce_float(item.get("start", item.get("start_time", 0.0)))
         end, end_ok = _coerce_float(item.get("end", item.get("end_time", 0.0)))
-        if not (start_ok and end_ok):
+        if not (start_ok and end_ok) or start < 0 or end <= start:
             note(
-                f"时间轴第 {index + 1} 段的 start/end 不是数值，已丢弃该段",
+                f"时间轴第 {index + 1} 段的 start/end 非法，已丢弃该段",
                 "director_timeline_value_invalid",
                 {
                     "index": index,
@@ -324,13 +324,21 @@ def director_bundle_from_llm(
     for index, item in enumerate(dialogue_raw):
         if not isinstance(item, Mapping) or not _text(item.get("text", "")):
             continue
+        speaker_text = _text(item.get("speaker", ""))
+        if not speaker_text:
+            note(
+                f"对白第 {index + 1} 条缺少 speaker，已丢弃该条",
+                "director_dialogue_value_invalid",
+                {"index": index},
+            )
+            continue
         start_time, start_ok = _coerce_float(
             item.get("startTime", item.get("start_time", 0.0))
         )
         end_time, end_ok = _coerce_float(item.get("endTime", item.get("end_time", 0.0)))
-        if not (start_ok and end_ok):
+        if not (start_ok and end_ok) or start_time < 0 or end_time <= start_time:
             note(
-                f"对白第 {index + 1} 条的 startTime/endTime 不是数值，已丢弃该条",
+                f"对白第 {index + 1} 条的 startTime/endTime 非法，已丢弃该条",
                 "director_dialogue_value_invalid",
                 {
                     "index": index,
@@ -350,7 +358,7 @@ def director_bundle_from_llm(
             )
         dialogue_bindings.append(
             DialogueBinding(
-                speaker=_text(item.get("speaker", "")),
+                speaker=speaker_text,
                 text=_text(item.get("text", "")),
                 start_time=start_time,
                 end_time=end_time,
@@ -936,6 +944,30 @@ def _measurement_issues(
     return []
 
 
+_TIME_OF_DAY_BUCKETS: dict[str, str] = {
+    "清晨": "清晨",
+    "早晨": "清晨",
+    "拂晓": "清晨",
+    "黎明": "清晨",
+    "上午": "白天",
+    "白天": "白天",
+    "日间": "白天",
+    "正午": "白天",
+    "中午": "白天",
+    "午后": "午后",
+    "下午": "午后",
+    "傍晚": "傍晚",
+    "黄昏": "傍晚",
+    "日落": "傍晚",
+    "夜晚": "夜间",
+    "夜间": "夜间",
+    "晚上": "夜间",
+    "深夜": "夜间",
+    "午夜": "夜间",
+    "夜里": "夜间",
+}
+
+
 def _lighting_shift_issues(
     transition_from_prev: str,
     plan: DirectorPlan,
@@ -948,10 +980,16 @@ def _lighting_shift_issues(
         return []
     current_tone = [str(item) for item in plan.visual_tone]
     current_tod = {
-        marker for tone in current_tone for marker in _TIME_OF_DAY_MARKERS if marker in tone
+        _TIME_OF_DAY_BUCKETS.get(marker, marker)
+        for tone in current_tone
+        for marker in _TIME_OF_DAY_MARKERS
+        if marker in tone
     }
     prev_tod = {
-        marker for tone in prev_visual_tone for marker in _TIME_OF_DAY_MARKERS if marker in tone
+        _TIME_OF_DAY_BUCKETS.get(marker, marker)
+        for tone in prev_visual_tone
+        for marker in _TIME_OF_DAY_MARKERS
+        if marker in tone
     }
     if current_tod and prev_tod and not (current_tod & prev_tod):
         return [
@@ -1211,8 +1249,11 @@ def validate_shot_consistency(
             )
         )
     camera_move_text = _text(shot.get("camera_move"))
-    if is_static_camera(camera_move_text) and _has_word(
-        camera_motivation, "推近", "推进", "拉", "摇", "跟", "甩", "环绕", "俯冲"
+    existing_codes = {item.code for item in issues}
+    if (
+        "camera_contradiction" not in existing_codes
+        and is_static_camera(camera_move_text)
+        and _has_word(camera_motivation, "推近", "推进", "拉", "摇", "跟", "甩", "环绕", "俯冲")
     ):
         issues.append(
             ConsistencyIssue(
@@ -1449,6 +1490,13 @@ def render_director_video_prompt(
     prev_end_state: str = "",
     scene_name: str = "",
     multi_character: bool = True,
+    duration_sec: float = 0.0,
+    camera_angle: str = "",
+    camera_move: str = "",
+    positions: str = "",
+    expressions: str = "",
+    voice_over: str = "",
+    characters: Sequence[str] = (),
 ) -> str:
     """把导演设计与已算好的时间轴 / 对白渲染成自然语言导演式视频提示词。
 
@@ -1465,6 +1513,9 @@ def render_director_video_prompt(
         visual_style_negative_terms,
     )
     from app.services.natural_video_prompt import (
+        _expression_sentence,
+        _position_sentence,
+        _split_person_parts,
         continuity_opening_sentence,
         naturalize_timeline_flow,
     )
@@ -1479,13 +1530,17 @@ def render_director_video_prompt(
 
     paragraphs: list[str] = []
 
-    # 第一段：风格、叙事意图与影像基调
+    # 第一段：风格、时长、叙事意图与影像基调
+    ratio_duration = (
+        f"画面比例 {_text(aspect_ratio)}，时长约 {duration_sec:g} 秒。"
+        if duration_sec and duration_sec > 0
+        else f"画面比例 {_text(aspect_ratio)}。"
+    )
     style_lines = [
         (
-            f"整体延续{_text(style_prompt).rstrip('。')}的风格，"
-            f"画面比例 {_text(aspect_ratio)}。"
+            f"整体延续{_text(style_prompt).rstrip('。')}的风格，{ratio_duration}"
             if _text(style_prompt)
-            else f"画面比例 {_text(aspect_ratio)}。"
+            else ratio_duration
         ),
         structured_style if structured_style else "",
         f"本镜的叙事意图：{_clean_text(plan.shot_purpose)}。",
@@ -1496,16 +1551,34 @@ def render_director_video_prompt(
         style_lines.append(f"影像基调：{visual_tone}。")
     paragraphs.append("".join(style_lines))
 
-    # 第二段：镜间衔接、起始状态与素材引用
+    # 第二段：镜间衔接、起始状态、角色站位神态与素材引用
     start_lines: list[str] = []
+    position_parts = _split_person_parts(positions)
+    late_entry_parts = {
+        person: next((part for part in re.split(r"[，,]", details) if "入画" in part), "")
+        for person, details in position_parts
+        if "入画" in details
+    }
     continuity = continuity_opening_sentence(
         str(transition_from_prev or "scene_change"), prev_end_state, scene_name
     )
     if continuity:
         start_lines.append(continuity)
     start_lines.extend(_reference_sentences(anchors))
+    char_list = [str(item).strip() for item in characters if str(item).strip()]
+    if char_list:
+        start_lines.append(f"画面中的角色只有{'、'.join(char_list)}。")
+        for name in char_list:
+            timing = late_entry_parts.get(name, "").strip(" ，,")
+            if timing:
+                start_lines.append(f"{name}在起始画面中不出现，{timing}。")
     if _text(initial_state):
         start_lines.append(f"这一镜开始时，{_clean_text(initial_state)}。")
+    if position_parts:
+        start_lines.append(f"开始时，{_position_sentence(position_parts)}。")
+    expression_parts = _split_person_parts(expressions)
+    if expression_parts:
+        start_lines.append(f"{_expression_sentence(expression_parts)}。")
     if start_lines:
         paragraphs.append("".join(start_lines))
 
@@ -1540,9 +1613,18 @@ def render_director_video_prompt(
         paragraphs.append("".join(action_lines))
 
     # 第四段：镜头与构图
+    angle_clause = f"，机位{_text(camera_angle)}" if _text(camera_angle) else ""
+    move_text = _text(camera_move)
+    if not move_text:
+        move_clause = ""
+    elif move_text == "固定":
+        move_clause = "镜头机位固定不动。"
+    else:
+        move_clause = f"运镜采用{move_text}。"
     camera_line = (
-        f"景别为{_text(shot_type)}，"
+        f"景别为{_text(shot_type)}{angle_clause}，"
         f"构图{_COMPOSITION_ZH.get(plan.composition, plan.composition)}。"
+        f"{move_clause}"
     )
     if _text(plan.camera_motivation):
         camera_line += f"镜头的运动动机是{_clean_text(plan.camera_motivation)}。"
@@ -1556,13 +1638,16 @@ def render_director_video_prompt(
     environment_motion = _text(plan.environment_motion).strip("。")
     if environment_motion:
         tail_lines.append(f"{environment_motion}。")
-    tail_lines.extend(
-        _render_dialogue(
-            dialogue_bindings,
-            audio_driven=audio_driven,
-            multi_character=multi_character,
-        )
+    dialogue_lines = _render_dialogue(
+        dialogue_bindings,
+        audio_driven=audio_driven,
+        multi_character=multi_character,
     )
+    if not dialogue_bindings and _text(voice_over) and dialogue_lines:
+        dialogue_lines = [
+            dialogue_lines[0].rstrip("。") + "；旁白与画外音由后期合成，画面人物保持闭口。"
+        ]
+    tail_lines.extend(dialogue_lines)
     intentional_flicker = any(
         kw in str(plan.performance)
         or kw in str(plan.environment_motion)
@@ -1579,7 +1664,10 @@ def render_director_video_prompt(
             "摇曳",
             "烛光",
             "故障灯",
-            "跳动",
+            "火苗跳动",
+            "烛火跳动",
+            "光影跳动",
+            "灯光跳动",
         )
     )
     if not intentional_flicker:

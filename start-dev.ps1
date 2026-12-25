@@ -55,7 +55,11 @@ try {
 
     # 前端端口不在 CORS 白名单时自动追加，避免 dev 模式 API 被浏览器拦截；
     # 优先级与 pydantic 一致：进程环境变量 > .env 文件 > 默认 3000 列表。
-    $CorsOrigins = [Environment]::GetEnvironmentVariable("APP_CORS_ORIGINS", "Process")
+    $PreviousCorsOrigins = [Environment]::GetEnvironmentVariable(
+        "APP_CORS_ORIGINS",
+        "Process"
+    )
+    $CorsOrigins = $PreviousCorsOrigins
     if ([string]::IsNullOrWhiteSpace($CorsOrigins)) {
         $EnvFilePath = Join-Path $ProjectRoot ".env"
         if (Test-Path -LiteralPath $EnvFilePath) {
@@ -72,29 +76,39 @@ try {
     if ([string]::IsNullOrWhiteSpace($CorsOrigins)) {
         $CorsOrigins = "http://127.0.0.1:3000,http://localhost:3000"
     }
-    $env:APP_CORS_ORIGINS = "$CorsOrigins,http://${FrontendHost}:$FrontendPort"
 
     try {
-        $BackendState = Start-TrackedProcess `
-            -ProjectRoot $ProjectRoot `
-            -FilePath $PythonPath `
-            -ArgumentList @(
-                "-m",
-                "uvicorn",
-                "app.main:app",
-                "--host",
-                $RuntimeConfig.Host,
-                "--port",
-                [string]$RuntimeConfig.Port,
-                "--reload"
-            ) `
-            -WorkingDirectory $BackendRoot `
-            -StatePath $BackendStatePath `
-            -Mode "development-backend" `
-            -HostName $RuntimeConfig.Host `
-            -Port $RuntimeConfig.Port `
-            -StandardOutputPath $BackendOutputPath `
-            -StandardErrorPath $BackendErrorPath
+        try {
+            $env:APP_CORS_ORIGINS = "$CorsOrigins,http://${FrontendHost}:$FrontendPort"
+            $BackendState = Start-TrackedProcess `
+                -ProjectRoot $ProjectRoot `
+                -FilePath $PythonPath `
+                -ArgumentList @(
+                    "-m",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    $RuntimeConfig.Host,
+                    "--port",
+                    [string]$RuntimeConfig.Port,
+                    "--reload"
+                ) `
+                -WorkingDirectory $BackendRoot `
+                -StatePath $BackendStatePath `
+                -Mode "development-backend" `
+                -HostName $RuntimeConfig.Host `
+                -Port $RuntimeConfig.Port `
+                -StandardOutputPath $BackendOutputPath `
+                -StandardErrorPath $BackendErrorPath
+        }
+        finally {
+            if ($null -eq $PreviousCorsOrigins) {
+                Remove-Item Env:APP_CORS_ORIGINS -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:APP_CORS_ORIGINS = $PreviousCorsOrigins
+            }
+        }
         Wait-PlatformEndpoint `
             -State $BackendState `
             -Url "$BackendUrl/api/health" `

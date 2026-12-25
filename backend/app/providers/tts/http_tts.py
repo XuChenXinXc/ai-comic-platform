@@ -9,6 +9,7 @@ from typing import Any
 import requests
 
 from app.providers.base import (
+    ProviderConfigurationError,
     ProviderError,
     post_with_redirect_guard,
     resolve_provider_url,
@@ -16,7 +17,7 @@ from app.providers.base import (
     validate_provider_base_url,
     validate_provider_base_url_network,
 )
-from app.providers.tts.openai_tts import _error_message
+from app.providers.tts.openai_tts import _error_message, _read_bounded_audio_bytes
 from app.schemas import ProviderConfig
 from app.services.constants import MAX_AUDIO_SIZE
 from app.services.utils import sanitize_error_message
@@ -29,7 +30,7 @@ class HttpTTSProvider:
         self.config = config
         self.api_key = api_key
         if not config.base_url:
-            raise ProviderError("HTTP TTS Provider 必须配置 base_url")
+            raise ProviderConfigurationError("HTTP TTS Provider 必须配置 base_url")
         # B-H/TTS：构造时校验 base_url（拒绝 userinfo / 敏感查询参数 / 内网地址）。
         validate_provider_base_url(config.base_url)
         validate_provider_base_url_network(config.base_url)
@@ -61,70 +62,102 @@ class HttpTTSProvider:
 
         返回: 音频字节流（MP3/WAV 等）
         """
+        if not str(text or "").strip():
+            raise ProviderError("文本内容为空")
+        merged_params = {**self.config.params, **(params or {})}
         try:
-            # 构建请求 URL：endpoint 通过 resolve_provider_url 拼接，
-            # 校验与 base_url 同源，防止相对路径注入穿越。
-            # 使用 params.get 而不是 pop：params 是调用方字典，不能就地修改。
-            endpoint = str(params.get("endpoint", "/tts") or "/tts")
+            endpoint = str(merged_params.get("endpoint", "/tts") or "/tts")
             url = resolve_provider_url(self.base_url, endpoint)
 
-            # 构建请求头
             headers = {
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                **self.custom_headers,
+                key: value
+                for key, value in self.custom_headers.items()
+                if key.lower() != "content-type"
             }
+            headers["Content-Type"] = "application/json"
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
 
-            # 构建请求体：endpoint 是路由控制键，不进入请求体（与原 pop 语义一致）。
+            # 构建请求体：endpoint 与客户端控制键/测试探测键不进入请求体。
+            ignored_keys = {
+                "endpoint",
+                "verify_ssl",
+                "headers",
+                "test_path",
+                "test_method",
+                "retry_unsafe_methods",
+            }
             body = {
                 "text": text,
                 "voice": voice_id,
-                **{key: value for key, value in params.items() if key != "endpoint"},
+                **{
+                    key: value
+                    for key, value in merged_params.items()
+                    if key not in ignored_keys
+                },
             }
 
-            # 发送请求：synthesize 是 async 函数，同步请求会阻塞事件循环；移入
-            # 线程执行并逐跳校验重定向目标（防 30x 跳转到内网），保持函数签名
-            # 与返回契约不变。
+            verify_ssl = bool(merged_params.get("verify_ssl", True))
             response = await asyncio.to_thread(
                 post_with_redirect_guard,
                 url,
                 json=body,
                 headers=headers,
                 timeout=self.timeout,
+                verify=verify_ssl,
+                stream=True,
             )
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
 
-            # 检查响应类型
-            content_type = response.headers.get("Content-Type", "")
-            if not any(
-                audio_type in content_type.lower()
-                for audio_type in ["audio", "mpeg", "mp3", "wav", "ogg", "flac", "aac", "m4a"]
-            ):
-                try:
-                    error_data = response.json()
-                except (ValueError, KeyError):
-                    error_data = None
-                raise ProviderError(
-                    f"TTS 生成失败：{_error_message(error_data, f'非音频数据（{content_type}）')}"
-                )
+                content_type = response.headers.get("Content-Type", "")
+                if not any(
+                    audio_type in content_type.lower()
+                    for audio_type in [
+                        "audio",
+                        "mpeg",
+                        "mp3",
+                        "wav",
+                        "ogg",
+                        "flac",
+                        "aac",
+                        "m4a",
+                        "octet-stream",
+                    ]
+                ):
+                    try:
+                        error_data = response.json()
+                    except (ValueError, KeyError, requests.RequestException):
+                        error_data = None
+                    fallback = f"非音频数据（{content_type}）"
+                    raise ProviderError(
+                        f"TTS 生成失败：{_error_message(error_data, fallback)}"
+                    )
 
-            content = response.content
-            if len(content) > MAX_AUDIO_SIZE:
-                raise ProviderError(
-                    f"TTS 返回音频超过大小上限（{len(content)} > {MAX_AUDIO_SIZE} 字节）"
+                content = await asyncio.to_thread(
+                    _read_bounded_audio_bytes, response, MAX_AUDIO_SIZE
                 )
-            return content
+                if not content:
+                    raise ProviderError("TTS 返回空音频数据")
+                return content
+            finally:
+                close_fn = getattr(response, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
         except requests.HTTPError as exc:
             try:
                 error_payload = exc.response.json() if exc.response is not None else None
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, requests.RequestException):
                 error_payload = None
-            fallback = (
-                exc.response.text[:200]
-                if exc.response is not None and exc.response.text
-                else str(exc)
-            )
+            try:
+                fallback = (
+                    exc.response.text[:200]
+                    if exc.response is not None and exc.response.text
+                    else str(exc)
+                )
+            except requests.RequestException:
+                fallback = str(exc)
             raise ProviderError(
                 f"HTTP TTS API 请求失败：{_error_message(error_payload, fallback)}"
             ) from exc

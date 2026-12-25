@@ -1,11 +1,20 @@
 import type {
+  AudioConfig,
+  AudioConfigUpdate,
   Chapter,
+  ChapterAudioItem,
   ApiProvider,
   Asset,
   AssetType,
   BatchResponse,
+  BgmItem,
+  CompositionRecord,
+  CompositionRequest,
   ContentRecord,
+  DialogueItem,
+  EdgeTTSVoice,
   GenerationRequest,
+  ImgbbKeyStatus,
   Job,
   KeyframeGenerationRequest,
   MediaVersion,
@@ -18,9 +27,15 @@ import type {
   ProjectStorageSetting,
   ProviderAllowPrivateHostsSetting,
   ProviderInput,
+  ProviderPrivateAllowlistSetting,
   ScreenplayContent,
   Shot,
+  ShotAudio,
   ShotQualityReport,
+  SubtitleItemInput,
+  SubtitleRecord,
+  SubtitleStyleInfo,
+  VideoPromptGenerationRequest,
   VisualBiblePreview,
 } from "../types/api";
 
@@ -88,9 +103,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) return undefined as T;
 
   const contentType = response.headers.get("content-type") || "";
-  const payload = contentType.includes("application/json")
-    ? await response.json()
-    : await response.text();
+  const rawText = await response.text();
+  let payload: unknown = rawText;
+  if (contentType.includes("application/json")) {
+    if (!rawText.trim()) {
+      payload = null;
+    } else {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        throw new ApiError(
+          `服务返回了无法解析的 JSON 响应（${response.status}）`,
+          response.status,
+          rawText,
+        );
+      }
+    }
+  }
 
   if (!response.ok) {
     throw new ApiError(
@@ -129,7 +158,6 @@ function assetPayload(body: Partial<Asset>, includeType: boolean) {
     name: body.name,
     profile: body.profile_json ?? body.profile,
     prompt: body.prompt,
-    prompt_override: body.prompt_override,
     negative_prompt: body.negative_prompt,
     consistency_keywords:
       body.consistency_json ?? body.consistency_keywords,
@@ -137,16 +165,26 @@ function assetPayload(body: Partial<Asset>, includeType: boolean) {
     importance: body.importance,
     status: body.status,
   };
-  if (includeType) payload.asset_type = body.asset_type;
+  if (includeType) {
+    payload.asset_type = body.asset_type;
+    if (body.prompt_override !== undefined) {
+      payload.prompt_override = body.prompt_override;
+    }
+  } else {
+    payload.prompt_override = body.prompt_override;
+  }
   return payload;
 }
 
 function shotPayload(body: Partial<Shot>, includeCreateFields: boolean) {
   const rawSourceRef = body.source_ref || "";
-  const scenePrefix = body.scene_no ? `scene:${body.scene_no}|` : "";
-  const sourceRef = scenePrefix
-    ? `${scenePrefix}${rawSourceRef.replace(/^scene:\d+\|?/, "")}`
-    : rawSourceRef;
+  const strippedSourceRef = rawSourceRef.replace(/^scene:\d+\|?/, "");
+  const sourceRef =
+    body.scene_no != null
+      ? `scene:${body.scene_no}|${strippedSourceRef}`
+      : body.scene_no === null
+        ? strippedSourceRef
+        : rawSourceRef;
   const payload: Record<string, unknown> = {
     scene_asset_id: body.scene_asset_id,
     character_ids: body.character_ids_json ?? body.character_ids,
@@ -227,6 +265,7 @@ export function resolveMediaUrl(value?: string | null) {
     .replace(/^\/+/, "")
     .split("/")
     .filter((part) => part && part !== "..")
+    .map((part) => encodeURIComponent(part))
     .join("/");
   return `/media/${cleaned}`;
 }
@@ -235,8 +274,15 @@ export function mediaUrl(version?: MediaVersion | null) {
   return resolveMediaUrl(value);
 }
 
-export async function download(path: string, filename: string) {
-  return downloadBlob(path, filename, { method: "GET" });
+export async function download(
+  path: string,
+  filename: string,
+  accept = "*/*",
+) {
+  return downloadBlob(path, filename, {
+    method: "GET",
+    headers: { Accept: accept },
+  });
 }
 
 async function downloadBlob(path: string, filename: string, init?: RequestInit) {
@@ -244,7 +290,9 @@ async function downloadBlob(path: string, filename: string, init?: RequestInit) 
   if (init?.body && !(init.body instanceof FormData)) {
     headers.set("Content-Type", "application/json");
   }
-  headers.set("Accept", "application/zip");
+  if (!headers.has("Accept")) {
+    headers.set("Accept", "*/*");
+  }
   const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
   if (!response.ok) {
     let payload: unknown;
@@ -300,6 +348,11 @@ export const queryKeys = {
     "settings",
     "provider-allow-private-hosts",
   ] as const,
+  providerPrivateAllowlist: [
+    "settings",
+    "provider-private-allowlist",
+  ] as const,
+  imgbbKey: ["settings", "imgbb-key"] as const,
   jobs: (projectId?: string) => ["jobs", projectId || "all"] as const,
 };
 
@@ -343,6 +396,25 @@ export const api = {
           json("POST", { enabled }),
         ),
     },
+    providerPrivateAllowlist: {
+      get: () =>
+        request<ProviderPrivateAllowlistSetting>(
+          "/settings/provider-private-allowlist",
+        ),
+      set: (hosts: string[] | string) =>
+        request<ProviderPrivateAllowlistSetting>(
+          "/settings/provider-private-allowlist",
+          json("POST", { hosts }),
+        ),
+    },
+    imgbbKey: {
+      get: () => request<ImgbbKeyStatus>("/settings/imgbb-key"),
+      set: (api_key: string) =>
+        request<ImgbbKeyStatus>(
+          "/settings/imgbb-key",
+          json("POST", { api_key }),
+        ),
+    },
   },
   projects: {
     list: async (filters: { kind?: "regular" | "free" } = {}) =>
@@ -359,7 +431,7 @@ export const api = {
     visualBiblePreview: (id: string) =>
       request<VisualBiblePreview>(`/projects/${id}/visual-bible-preview`),
     exportVideos: (id: string, filename: string) =>
-      download(`/projects/${id}/videos/export`, filename),
+      download(`/projects/${id}/videos/export`, filename, "application/zip"),
   },
   chapters: {
     list: (projectId: string) => request<Chapter[]>(`/projects/${projectId}/chapters`),
@@ -540,7 +612,7 @@ export const api = {
       ),
     generateImagePrompt: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/shots/${id}/image-prompt/generate`, json("POST", body)),
-    generateVideoPrompt: (id: string, body: GenerationRequest = {}) =>
+    generateVideoPrompt: (id: string, body: VideoPromptGenerationRequest = {}) =>
       request<Job>(`/shots/${id}/video-prompt/generate`, json("POST", body)),
     generateDirectorPlan: (id: string, body: GenerationRequest = {}) =>
       request<Job>(`/shots/${id}/director-plan/generate`, json("POST", body)),
@@ -554,7 +626,11 @@ export const api = {
       ),
     batchPrompts: (
       chapterId: string,
-      body: { ids?: string[]; prompt_types?: Array<"image" | "video"> } = {},
+      body: {
+        ids?: string[];
+        prompt_types?: Array<"image" | "video">;
+        mode?: "optimize" | "source";
+      } = {},
     ) =>
       request<BatchResponse>(
         `/chapters/${chapterId}/shots/prompts/batch`,
@@ -674,7 +750,7 @@ export const api = {
       remove: (id: string) =>
         request<void>(`/videos/${id}`, json("DELETE")),
       download: (id: string, filename: string) =>
-        download(`/videos/${id}/download`, filename),
+        download(`/videos/${id}/download`, filename, "video/*, */*"),
     },
   },
   providers: {
@@ -704,6 +780,8 @@ export const api = {
       status?: string;
       job_type?: string;
       batch_id?: string;
+      limit?: number;
+      offset?: number;
     } = {}) =>
       asList(
         await request<Job[] | { items: Job[] }>(
@@ -719,116 +797,48 @@ export const api = {
 
   audio: {
     getEdgeTTSVoices: () =>
-      request<Array<{
-        name: string;
-        display_name: string;
-        gender: string;
-        description: string;
-      }>>(`/audio/edge-tts/voices`),
+      request<EdgeTTSVoice[]>(`/audio/edge-tts/voices`),
 
     getConfig: (projectId: string) =>
-      request<{
-        project_id: string;
-        tts_provider_id: string | null;
-        bgm_volume: number;
-        dialogue_volume: number;
-        sound_effect_volume: number;
-        // 角色→音色映射（服务端持久化；键为角色名，值为音色 ID）
-        voice_mapping: Record<string, string>;
-      }>(`/audio/projects/${projectId}/config`),
+      request<AudioConfig>(`/audio/projects/${projectId}/config`),
 
-    updateConfig: (projectId: string, config: {
-      tts_provider_id?: string;
-      bgm_volume?: number;
-      dialogue_volume?: number;
-      sound_effect_volume?: number;
-      voice_mapping?: Record<string, string>;
-    }) =>
-      request<{
-        project_id: string;
-        tts_provider_id: string | null;
-        bgm_volume: number;
-        dialogue_volume: number;
-        sound_effect_volume: number;
-        voice_mapping: Record<string, string>;
-      }>(`/audio/projects/${projectId}/config`, json("PUT", config)),
+    updateConfig: (projectId: string, config: AudioConfigUpdate) =>
+      request<AudioConfig>(
+        `/audio/projects/${projectId}/config`,
+        json("PUT", config),
+      ),
 
     extractDialogues: (chapterId: string) =>
-      request<Array<{
-        shot_no: number;
-        speaker: string;
-        text: string;
-      }>>(`/audio/chapters/${chapterId}/dialogues`),
+      request<DialogueItem[]>(`/audio/chapters/${chapterId}/dialogues`),
 
-    generateShotAudio: (shotId: string, body: {
-      dialogue_text: string;
-      voice_id: string;
-      tts_provider_id?: string;
-    }) =>
-      request<{
-        id: string;
-        shot_id: string;
-        dialogue_text: string;
-        speaker_name: string;
-        voice_id: string;
-        file_path: string | null;
-        duration_sec: number | null;
-        version_no: number;
-        status: string;
-        is_current: number;
-        created_at: string;
-      }>(`/audio/shots/${shotId}/audio`, json("POST", body)),
-
-    getShotAudio: (shotId: string) =>
-      request<{
-        id: string;
-        shot_id: string;
+    generateShotAudio: (
+      shotId: string,
+      body: {
         dialogue_text: string;
         voice_id: string;
-        file_path: string | null;
-        duration_sec: number | null;
-        version_no: number;
-        status: string;
-        is_current: number;
-      } | null>(`/audio/shots/${shotId}/audio`),
+        tts_provider_id?: string;
+        dialogue_line_id?: string;
+        speaker_name?: string;
+        line_order?: number;
+      },
+    ) => request<ShotAudio>(`/audio/shots/${shotId}/audio`, json("POST", body)),
+
+    getShotAudio: (shotId: string, dialogueLineId?: string) =>
+      request<ShotAudio | null>(
+        `/audio/shots/${shotId}/audio${params({ dialogue_line_id: dialogueLineId })}`,
+      ),
 
     listShotAudioVersions: (shotId: string) =>
-      request<Array<{
-        id: string;
-        shot_id: string;
-        dialogue_text: string;
-        version_no: number;
-        status: string;
-        is_current: number;
-      }>>(`/audio/shots/${shotId}/audio/versions`),
+      request<ShotAudio[]>(`/audio/shots/${shotId}/audio/versions`),
 
     getChapterAudios: (chapterId: string) =>
-      request<Array<{
-        shot_id: string;
-        shot_no: number;
-        audio: {
-          id: string;
-          dialogue_text: string;
-          voice_id: string;
-          file_path: string | null;
-          duration_sec: number | null;
-          status: string;
-        } | null;
-      }>>(`/audio/chapters/${chapterId}/audios`),
+      request<ChapterAudioItem[]>(`/audio/chapters/${chapterId}/audios`),
 
     deleteShotAudio: (audioId: string) =>
       request<void>(`/audio/shot-audios/${audioId}`, json("DELETE")),
 
     listBGMs: (projectId: string) =>
-      request<Array<{
-        id: string;
-        project_id: string;
-        name: string;
-        file_path: string;
-        duration_sec: number | null;
-        mood_tags: string;
-        created_at: string;
-      }>>(`/audio/projects/${projectId}/bgm`),
+      request<BgmItem[]>(`/audio/projects/${projectId}/bgm`),
 
     uploadBGM: async (projectId: string, file: File, name: string, moodTags: string[]) => {
       const formData = new FormData();
@@ -836,15 +846,7 @@ export const api = {
       formData.append("name", name);
       formData.append("mood_tags", JSON.stringify(moodTags));
 
-      return request<{
-        id: string;
-        project_id: string;
-        name: string;
-        file_path: string;
-        duration_sec: number | null;
-        mood_tags: string;
-        created_at: string;
-      }>(`/audio/projects/${projectId}/bgm`, {
+      return request<BgmItem>(`/audio/projects/${projectId}/bgm`, {
         method: "POST",
         body: formData,
       });
@@ -855,51 +857,20 @@ export const api = {
   },
 
   composition: {
-    generateSubtitle: (shotId: string) =>
-      request<Array<{
-        text: string;
-        start_time: number;
-        end_time: number;
-        style_preset: string;
-      }>>(`/composition/shots/${shotId}/subtitles/generate`, json("POST")),
+    generateSubtitle: (shotId: string, dialogueLineId?: string) =>
+      request<SubtitleItemInput[]>(
+        `/composition/shots/${shotId}/subtitles/generate${params({ dialogue_line_id: dialogueLineId })}`,
+        json("POST"),
+      ),
 
-    saveSubtitles: (shotId: string, subtitles: Array<{
-      text: string;
-      start_time: number;
-      end_time: number;
-      style_preset: string;
-    }>) =>
-      request<Array<{
-        id: string;
-        shot_id: string;
-        text: string;
-        start_time: number;
-        end_time: number;
-        style_preset: string;
-        created_at: string;
-      }>>(`/composition/shots/${shotId}/subtitles`, json("POST", { subtitles })),
+    saveSubtitles: (shotId: string, subtitles: SubtitleItemInput[]) =>
+      request<SubtitleRecord[]>(`/composition/shots/${shotId}/subtitles`, json("POST", { subtitles })),
 
     getSubtitles: (shotId: string) =>
-      request<Array<{
-        id: string;
-        shot_id: string;
-        text: string;
-        start_time: number;
-        end_time: number;
-        style_preset: string;
-        created_at: string;
-      }>>(`/composition/shots/${shotId}/subtitles`),
+      request<SubtitleRecord[]>(`/composition/shots/${shotId}/subtitles`),
 
     getSubtitleStyles: () =>
-      request<Record<string, {
-        name: string;
-        position: string;
-        font: string;
-        font_size: string;
-        color: string;
-        outline: string;
-        outline_color: string;
-      }>>(`/composition/subtitle-styles`),
+      request<Record<string, SubtitleStyleInfo>>(`/composition/subtitle-styles`),
 
     exportChapterSRT: async (chapterId: string) => {
       const response = await fetch(
@@ -924,45 +895,14 @@ export const api = {
       return response.blob();
     },
 
-    composeChapter: (chapterId: string, config: {
-      resolution?: "720p" | "1080p" | "4k";
-      include_audio?: boolean;
-      burn_subtitles?: boolean;
-      bgm_id?: string;
-      bgm_volume?: number;
-      crossfade?: boolean;
-      crossfade_seconds?: number;
-      // 动画节奏化：抽帧到 12fps（一拍二手绘张数感）+ 轻微颗粒，降低视频 AI 味
-      anime_cadence?: boolean;
-    }) =>
-      request<{
-        id: string;
-        chapter_id: string;
-        job_id: string | null;
-        file_path: string | null;
-        duration_sec: number | null;
-        resolution: string;
-        include_audio: number;
-        burn_subtitles: number;
-        bgm_id: string | null;
-        status: string;
-        error: string;
-        created_at: string;
-        updated_at: string;
-      }>(`/composition/chapters/${chapterId}/compose`, json("POST", config)),
+    composeChapter: (chapterId: string, config: CompositionRequest) =>
+      request<CompositionRecord>(
+        `/composition/chapters/${chapterId}/compose`,
+        json("POST", config),
+      ),
 
     getChapterComposition: (chapterId: string) =>
-      request<{
-        id: string;
-        chapter_id: string;
-        job_id: string | null;
-        file_path: string | null;
-        duration_sec: number | null;
-        resolution: string;
-        status: string;
-        error: string;
-        created_at: string;
-      } | null>(`/composition/chapters/${chapterId}/composition`),
+      request<CompositionRecord | null>(`/composition/chapters/${chapterId}/composition`),
   },
 };
 

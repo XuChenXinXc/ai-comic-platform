@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +24,20 @@ _MAX_WINDOWS_PROJECTS_DIR_UTF16_UNITS = 137
 DirectorySelector = Callable[[], str | Path | None]
 
 
-def select_windows_directory() -> Path | None:
-    """使用 Windows 原生目录选择框选择项目存储根目录。"""
-    if os.name != "nt":
-        raise RuntimeError("当前系统不支持 Windows 目录选择框")
+_TK_DIALOG_LOCK = threading.Lock()
+_TK_EXECUTOR: ThreadPoolExecutor | None = None
+_TK_EXECUTOR_LOCK = threading.Lock()
 
+
+def _tk_executor() -> ThreadPoolExecutor:
+    global _TK_EXECUTOR
+    with _TK_EXECUTOR_LOCK:
+        if _TK_EXECUTOR is None:
+            _TK_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tk-dialog")
+        return _TK_EXECUTOR
+
+
+def _run_tk_directory_dialog() -> Path | None:
     import tkinter as tk
     from tkinter import filedialog
 
@@ -45,6 +57,21 @@ def select_windows_directory() -> Path | None:
         if root is not None:
             root.destroy()
     return Path(selected) if selected else None
+
+
+def select_windows_directory() -> Path | None:
+    """使用 Windows 原生目录选择框选择项目存储根目录。
+
+    固定在单线程执行器运行并加非阻塞锁，避免 FastAPI 工作线程池并发跨线程初始化 Tk 崩溃。
+    """
+    if os.name != "nt":
+        raise RuntimeError("当前系统不支持 Windows 目录选择框")
+    if not _TK_DIALOG_LOCK.acquire(blocking=False):
+        raise ServiceError(409, "目录选择框已打开，请先完成或关闭当前选择框")
+    try:
+        return _tk_executor().submit(_run_tk_directory_dialog).result()
+    finally:
+        _TK_DIALOG_LOCK.release()
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -334,11 +361,15 @@ PROVIDER_PRIVATE_ALLOWLIST_SETTING = "provider_private_allowlist"
 
 
 def _normalize_allowlist_hosts(value: Any) -> frozenset[str]:
-    return frozenset(
-        item.strip().lower()
-        for item in str(value or "").split(",")
-        if item.strip()
-    )
+    if isinstance(value, str):
+        raw_items = re.split(r"[\s,;]+", value)
+    elif isinstance(value, list | tuple | set | frozenset):
+        raw_items = []
+        for entry in value:
+            raw_items.extend(re.split(r"[\s,;]+", str(entry or "")))
+    else:
+        raw_items = re.split(r"[\s,;]+", str(value or ""))
+    return frozenset(item.strip().lower() for item in raw_items if item.strip())
 
 
 def get_provider_private_allowlist(database: Database) -> frozenset[str] | None:
@@ -362,13 +393,8 @@ def get_provider_private_allowlist(database: Database) -> frozenset[str] | None:
 
 
 def set_provider_private_allowlist(database: Database, hosts: Any) -> list[str]:
-    """写入白名单（逗号分隔或列表）；返回规范化后的主机列表。"""
-    if isinstance(hosts, str):
-        normalized = sorted(_normalize_allowlist_hosts(hosts))
-    else:
-        normalized = sorted(
-            {str(item).strip().lower() for item in (hosts or []) if str(item).strip()}
-        )
+    """写入白名单（换行/空白/逗号/分号分隔或列表）；返回规范化后的主机列表。"""
+    normalized = sorted(_normalize_allowlist_hosts(hosts))
     value = ",".join(normalized)
     now = utc_now()
     statement = sqlite_insert(platform_setting).values(

@@ -228,16 +228,20 @@ def migrate_schema(database: Database | None = None) -> Database:
                     connection.rollback()
                 connection.exec_driver_sql("PRAGMA foreign_keys=ON")
                 connection.commit()
-            # 标记连接失效，下一次 engine.connect() 会从池里取新连接（或新建）。
-            # 这样不会复用「外键刚被临时关过」的连接。
-            connection.invalidate()
+            # 标记非内存连接失效，下一次 engine.connect() 从池取新连接；
+            # SQLite 内存库（StaticPool）失效连接会销毁内存表，跳过 invalidate。
+            db_target = str(current.engine.url.database or "")
+            if db_target not in {"", ":memory:"} and not db_target.startswith("file::memory"):
+                connection.invalidate()
     try:
         after_violations = check_foreign_keys(current.engine)
     except Exception:
         after_violations = []
     before_keys = {(item.get("table"), item.get("rowid")) for item in before_violations}
     new_violations = [
-        item for item in after_violations if (item.get("table"), item.get("rowid")) not in before_keys
+        item
+        for item in after_violations
+        if (item.get("table"), item.get("rowid")) not in before_keys
     ]
     if new_violations:
         raise RuntimeError(f"迁移后新增外键违规：{new_violations[:5]}")

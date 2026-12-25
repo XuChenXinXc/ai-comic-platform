@@ -14,7 +14,11 @@ _ERROR_SECRET_PATTERN = re.compile(
     r"\b("
     r"authorization|cookie|credentials?|password|passwd|secret|signature|token|"
     r"api[_-]?key|apikey|access[_-]?token|client[_-]?secret|private[_-]?key"
-    r")\b(\s*[:=]\s*)([^,;\r\n]+)",
+    r")\b([\"']?\s*[:=]\s*[\"']?)([^,;\r\n\"'}\]]+)",
+    re.IGNORECASE,
+)
+_ERROR_QUERY_KEY_PATTERN = re.compile(
+    r"([?&]key=)([^&\s\"'<>]+)",
     re.IGNORECASE,
 )
 
@@ -30,6 +34,7 @@ def utc_now() -> str:
 def sanitize_error_message(value: Any, *, max_length: int = 2000) -> str:
     text = str(value or "").strip()
     text = _ERROR_URL_PATTERN.sub("[已隐藏 URL]", text)
+    text = _ERROR_QUERY_KEY_PATTERN.sub(r"\1[已隐藏]", text)
     text = _ERROR_BEARER_PATTERN.sub("Bearer [已隐藏]", text)
     text = _ERROR_SECRET_PATTERN.sub(
         lambda match: f"{match.group(1)}{match.group(2)}[已隐藏]",

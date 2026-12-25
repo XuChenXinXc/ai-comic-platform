@@ -39,14 +39,17 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 # 未配置时回退历史硬编码值以兼容存量密文。
 # TODO(P0-密钥)：存量“无熵/旧熵”密文重加密完成后，删除硬编码回退，只允许
 # 从环境变量或系统钥匙串读取熵；Linux 上直接 API Key 仍不可用（见 _get_backend）。
+_LEGACY_DPAPI_ENTROPY = b"ai-comic-platform/api-key/v1"
+
+
 def _dpapi_entropy() -> bytes:
     configured = (os.getenv("APP_DPAPI_ENTROPY") or "").strip()
     if configured:
         return configured.encode("utf-8")
-    return b"ai-comic-platform/api-key/v1"
+    return _LEGACY_DPAPI_ENTROPY
 
 
-_DPAPI_ENTROPY = _dpapi_entropy()
+_DPAPI_ENTROPY = _LEGACY_DPAPI_ENTROPY
 
 
 class WindowsDPAPIBackend(SecretBackend):
@@ -173,8 +176,8 @@ class WindowsDPAPIBackend(SecretBackend):
         # （可在迁移中标记/重加密），即可删除这里的 None 回退分支。
         current_entropy = _dpapi_entropy()
         candidates: list[bytes | None] = [current_entropy]
-        if current_entropy != _DPAPI_ENTROPY:
-            candidates.append(_DPAPI_ENTROPY)
+        if current_entropy != _LEGACY_DPAPI_ENTROPY:
+            candidates.append(_LEGACY_DPAPI_ENTROPY)
         candidates.append(None)
         for entropy in candidates:
             plaintext = self._try_unprotect(encrypted, entropy)

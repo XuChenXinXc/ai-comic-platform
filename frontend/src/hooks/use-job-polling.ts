@@ -17,16 +17,13 @@ export function useJobPolling(projectId: string) {
   // 是否已记录初始基线：首次拿到任务数据时把已有终态签名记为基线，
   // 避免挂载时已完成的历史任务触发一次全量失效。
   const hasBaselineRef = useRef(false);
-  // 切换项目时基线必须重置：旧项目的终态签名与新项目数据必然不同，
-  // 否则会触发一次多余的全前缀失效风暴。
+  // 切换项目时在 effect 中重置基线，避免在渲染体中直接写 ref
   const baselineProjectRef = useRef(projectId);
-  if (baselineProjectRef.current !== projectId) {
-    baselineProjectRef.current = projectId;
-    hasBaselineRef.current = false;
-    lastTerminalSignature.current = "";
-  }
   const query = useQuery({
-    queryKey: queryKeys.jobs(projectId),
+    // projectId 为空时使用专用 idle 键，防止与 JobsPage 的 ["jobs", "all"] 全局列表缓存串键。
+    queryKey: projectId
+      ? queryKeys.jobs(projectId)
+      : (["jobs", "__idle__"] as const),
     queryFn: () => api.jobs.list({ project_id: projectId }),
     enabled: Boolean(projectId),
     refetchInterval: (result) => {
@@ -44,8 +41,13 @@ export function useJobPolling(projectId: string) {
     .join("|");
 
   useEffect(() => {
+    if (baselineProjectRef.current !== projectId) {
+      baselineProjectRef.current = projectId;
+      hasBaselineRef.current = false;
+      lastTerminalSignature.current = "";
+    }
     // 任务数据尚未到达时不记录基线（空签名不代表任务状态）。
-    if (query.data === undefined) return;
+    if (!projectId || query.data === undefined) return;
     if (!hasBaselineRef.current) {
       hasBaselineRef.current = true;
       lastTerminalSignature.current = terminalSignature;

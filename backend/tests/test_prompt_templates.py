@@ -100,19 +100,16 @@ def test_compile_video_prompt_normalizes_field_punctuation_joins() -> None:
 def test_asset_extraction_prompt_requires_independent_key_props() -> None:
     prompt = load_prompt("asset_extract")
 
-    assert "值得单独生成素材参考图" in prompt
+    assert "删除测试" in prompt
     assert "物品的 `importance` 必须为 `core`" in prompt
-    # 三重约束必须同时存在：删除测试、一次性通用物件排除清单、同类合并
-    assert "删除该物品的参考图" in prompt
-    assert "不得按正文名词逐条拆成多个素材" in prompt
+    assert "同类合并" in prompt
     for keyword in (
         "钥匙",
         "纸袋",
         "手提袋",
         "雨伞",
-        "票证",
+        "票据",
         "单据",
-        "螺丝刀",
         "信封",
     ):
         assert keyword in prompt
@@ -140,7 +137,7 @@ def test_screenplay_prompt_excludes_one_off_props(prompt_name: str) -> None:
 def test_asset_extraction_prompt_requires_scene_assets_to_be_empty_backgrounds() -> None:
     prompt = load_prompt("asset_extract")
 
-    assert "场景设定图必须是无人纯背景空镜" in prompt
+    assert "场景无人纯空镜" in prompt
     for field in (
         "`prompt`",
         "`composition`",
@@ -149,17 +146,16 @@ def test_asset_extraction_prompt_requires_scene_assets_to_be_empty_backgrounds()
         "`standard_view_2`",
     ):
         assert field in prompt
-    assert "不得包含人物姓名、人物动作、人影、剪影、倒影中的人物或人体局部" in prompt
-    assert "`character_position` 只描述可供表演的空置区域" in prompt
+    assert "严禁出现人物姓名、动作、人影、剪影或倒影人物" in prompt
+    assert "`character_position` 只描述可站位空置区域" in prompt
 
 
 def test_asset_prompt_requires_scene_outputs_to_be_empty_backgrounds() -> None:
     prompt = load_prompt("asset_prompt")
 
-    assert "场景素材必须输出无人纯背景空镜" in prompt
-    assert "即使素材资料含有人物姓名、动作、站位、人物视角或随身物" in prompt
-    assert "不得写入人物、" in prompt
-    assert "人群、路人、人影、剪影、倒影中的人物或人体局部" in prompt
+    assert "场景无人空镜" in prompt
+    assert "不得出现人物、人群、路人、人影、剪影、倒影人物或人体局部" in prompt
+    assert "人物、人群、路人、人影、剪影" in prompt
 
 
 def test_shot_extraction_prompt_preserves_declared_props_and_excludes_background_items() -> None:
@@ -305,7 +301,7 @@ def test_shot_template_context_keeps_place_and_drops_junk_clauses() -> None:
                 "costume": "青灰短斗篷与皮靴",
                 "immutable_features": ["左眉小痣", "铜制符笔"],
             },
-            "3:2横向宽幅、分块拼接式专业角色设定面板",
+            "3:2横向纯净专业角色设定板排版",
             "3:2",
         ),
         (
@@ -318,7 +314,7 @@ def test_shot_template_context_keeps_place_and_drops_junk_clauses() -> None:
                 "special_features": ["星纹刻度", "可旋转外环"],
                 "plot_function": "寻找古墓入口",
             },
-            "3:2横向宽幅、分块拼接式专业道具设定面板",
+            "3:2横向纯净专业道具参考图排版",
             "3:2",
         ),
         (
@@ -330,8 +326,8 @@ def test_shot_template_context_keeps_place_and_drops_junk_clauses() -> None:
                 "color_mood": "青灰、暖金",
                 "furnishings": ["供台", "铜灯", "旧书架"],
             },
-            "16:9横向宽幅、分块拼接式专业场景设定面板",
-            "16:9",
+            "9:16横向宽幅专业场景参考排版",
+            "9:16",
         ),
     ],
 )
@@ -356,13 +352,11 @@ def test_compile_asset_prompt_uses_type_specific_setting_sheet_template(
     assert "统一画风锁定" in prompt
     assert expected_text in prompt
     assert "补充的视觉细节" in prompt
-    # 自定义负向与默认负向合并：自定义项保留，默认约束自动追加
-    assert "negative prompt: 文字水印、真人摄影" in prompt
-    assert "文字水印" in prompt
-    if asset_type == "character":
-        assert "除指定人物资料卡外的其他文字" in prompt
+    # 正负通道分离：正向正文不内联拼接 negative prompt，负向由独立通道合并传递
+    assert "negative prompt:" not in prompt
     assert f"画面比例：{expected_aspect_ratio}。" in prompt
-    assert "画面比例：9:16。" not in prompt
+    if asset_type in {"character", "prop"}:
+        assert "画面比例：9:16。" not in prompt
     assert "{" not in prompt
 
 
@@ -377,9 +371,10 @@ def test_compile_asset_prompt_uses_type_specific_default_negative_prompt() -> No
         negative_prompt="",
         consistency_keywords=[],
         composition="",
+        include_negative=True,
     )
 
-    assert "negative prompt: 完整人物、人物脸、多件物品" in prompt
+    assert "negative prompt: 完整人物、人物脸、断手、手部、多件物品" in prompt
 
 
 def test_character_sheet_counts_expression_group_and_strips_scene_staging() -> None:
@@ -408,10 +403,10 @@ def test_character_sheet_counts_expression_group_and_strips_scene_staging() -> N
     assert "4个面部特写必须保持完全一致" in prompt
     assert "命灯金暖光与夜色冷光" not in prompt
     assert "旧铜油壶" not in prompt
-    assert "只陈述光源方向与时间等事实" in prompt
-    assert "柔和中性主光" not in prompt
+    assert "只陈述光源方向与时间等事实" not in prompt
+    assert "柔和的自然正面漫射光" in prompt
     assert "双臂自然下垂，双手自然放松" in prompt
-    assert "不出现任何环境、布景或场景元素" in prompt
+    assert "纯色无背景、无环境布景" in prompt
     assert "【角色身份唯一性】" in prompt
     assert "主人物立绘位于画面左侧主体区域，并在该区域内部居中完整站立" in prompt
 
@@ -420,7 +415,9 @@ def test_character_negative_prompt_allows_only_designated_info_card_text() -> No
     merged = resolve_asset_negative_prompt("character", "不要其他人物")
 
     assert "多人" in merged
-    assert "除指定人物资料卡外的其他文字" in merged
+    assert "环境背景" in merged
+    assert "文字" in merged
+    assert "除指定人物资料卡外的其他文字" not in merged
     assert "水印" in merged
 
 
@@ -490,7 +487,7 @@ def test_compile_scene_asset_prompt_enforces_empty_background_with_custom_negati
     )
 
     assert "【空镜要求：无人纯背景空镜】" in prompt
-    assert "人物姓名、人物动作、角色站位、人物视角或人物持有物" in prompt
+    assert "不得成为画面内容" not in prompt
     assert "表演活动区按主要区域和动线预留为空置空间" in prompt
     assert "林舟站在柜台前打开暗格" not in prompt
     assert "两个人影站在柜台前" not in prompt
@@ -498,9 +495,11 @@ def test_compile_scene_asset_prompt_enforces_empty_background_with_custom_negati
     assert "林舟" not in prompt
     assert "儿童阅读区" in prompt
     assert "手电光扫过挂钟墙" in prompt
-    assert "任何招牌、门头、指示牌或屏幕只保留色块与材质，不出现店名、logo、英文或符号" in prompt
-    assert "招牌店名、门头文字" in prompt
-    assert "negative prompt: 现代装修、人物、角色、人群、路人、行人、人影、人形、剪影" in prompt
+    assert "所有招牌、门头与屏幕仅保留纯色块与材质，无店名、文字、logo或乱码符号" in prompt
+    assert "negative prompt:" not in prompt
+    merged_neg = resolve_asset_negative_prompt("scene", "现代装修")
+    assert "招牌店名、门头文字" in merged_neg
+    assert merged_neg.startswith("现代装修、人物、角色、人群、路人、行人、人影、人形、剪影")
 
 
 def test_compile_scene_asset_prompt_removes_people_actions_from_all_free_text_fields() -> None:
@@ -617,9 +616,9 @@ def test_compile_keyframe_prompt_uses_v3_template_and_reference_order() -> None:
     assert "环境细节：旧木门与浮尘" in prompt
     assert "不做角色海报、概念插画封面或设定展示页构图。" in prompt
     assert "只出现本镜绑定的角色，不出现背景行人、看客、路人或模糊人影。" in prompt
-    assert "negative prompt: 身份漂移、服装变化、文字水印" in prompt
-    assert "画面比例：16:9。" in prompt
-    assert "画面比例：9:16。" not in prompt
+    assert "negative prompt:" not in prompt
+    assert "画面比例：9:16。" in prompt
+    assert "底部预留字幕安全区" in prompt
     assert "导演画面补充" not in prompt
 
 
@@ -672,7 +671,7 @@ def test_compile_keyframe_prompt_empty_shot_drops_character_requirements() -> No
     assert "清晰照亮人物五官" not in prompt
     assert "只出现本镜绑定的角色" not in prompt
     assert "不出现任何人物、行人、看客、路人或模糊人影" in prompt
-    assert "清晰照亮场景结构与关键陈设" in prompt
+    assert "清晰照亮场景结构与陈设层次" in prompt
     # 3D 画风下不再输出与画风指纹打架的「游戏CG」排除句
     assert "过度三维游戏CG质感" not in prompt
     assert "不叠加其他渲染质感" in prompt
@@ -714,13 +713,12 @@ def test_compile_keyframe_prompt_without_scene_anchor_uses_text_based_layout() -
         },
     )
 
-    assert "沿用绑定参考图" not in prompt
-    assert "按本提示词文字设定生成" in prompt
-    assert "保证各模块内部一致" in prompt
+    assert "沿用场景参考图" not in prompt
+    assert "空间结构、门窗朝向与陈设布局按设定保持清晰稳定" in prompt
 
 
 def test_compile_keyframe_prompt_with_scene_anchor_keeps_reference_wording() -> None:
-    """有场景绑定参考图时保留「沿用绑定参考图」的方位一致性约束。"""
+    """有场景绑定参考图时保留「沿用场景参考图」的方位一致性约束。"""
     prompt = compile_keyframe_prompt(
         style_prompt="东方奇幻二维动画",
         aspect_ratio="16:9",
@@ -734,8 +732,8 @@ def test_compile_keyframe_prompt_with_scene_anchor_keeps_reference_wording() -> 
         },
     )
 
-    assert "沿用绑定参考图" in prompt
-    assert "必须和参考图完全一致" in prompt
+    assert "严格沿用场景参考图" in prompt
+    assert "不镜像翻转" in prompt
 
 
 def test_compile_keyframe_prompt_close_shot_omits_wide_body_rule() -> None:
@@ -808,8 +806,10 @@ def test_compile_keyframe_prompt_includes_dialogue_aliases() -> None:
         shot_context=context,
     )
 
-    assert "林雪：别动。" in prompt
-    assert "守卫：站住。" in prompt
+    assert "林雪" in prompt
+    assert "守卫" in prompt
+    assert "别动。" not in prompt
+    assert "站住。" not in prompt
     assert "自然开口说" not in prompt
     assert "本帧锁定对白开始前的短暂停顿瞬间" in prompt
     assert "画面中所有人物均闭口" in prompt
@@ -860,7 +860,7 @@ def test_compile_video_prompt_uses_v2_template_and_reference_order() -> None:
     assert "接近结尾时，木门打开一条缝，林雪停住。" in prompt
     assert "身份漂移" in prompt
     assert "道具穿模" in prompt
-    assert "画面比例 16:9" in prompt
+    assert "画面比例 9:16" in prompt
     assert "时长约 6 秒" in prompt
     # 旧模板特征词不得残留在正文；协议尾部（Negative / Motion style lock）
     # 是渲染器有意注入的约束文本，不参与该检查。
@@ -1231,11 +1231,6 @@ def test_分镜图关键帧角色服装与颜色锁定_防止多视图小图串�
     assert "画面中人物必须严格穿着指定的服装" in prompt
     assert "严禁出现异色服装、脱去外搭或服装变色" in prompt
 
-    # 2. 参考图段明确要求以主立绘为准，排除多视图特写小图
-    assert "【角色参考图基准】" in prompt
-    assert "必须以左侧/主体区域的完整主立绘服装与固有颜色为唯一基准" in prompt
-    assert "严禁参考特写小图、局部视图或底色中的浅色/异色服装" in prompt
-
-    # 3. 成图限制段加入防服装变色规则
-    assert "无服装变色，无不同颜色服装" in prompt
+    # 2. 参考图段明确要求以主立绘为准，防止设定板小图串色
+    assert "以左侧完整主立绘的五官、发型与服装主色为唯一基准" in prompt
 

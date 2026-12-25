@@ -102,4 +102,45 @@ describe("视频合成初始化", () => {
     createObjectURLSpy.mockRestore();
     revokeSpy.mockRestore();
   });
+
+  test("test_composition_submits_allow_partial_and_crossfade_options", async () => {
+    vi.spyOn(api.chapters, "list").mockResolvedValue([chapter]);
+    vi.spyOn(api.audio, "listBGMs").mockResolvedValue([]);
+    vi.spyOn(api.composition, "getChapterComposition").mockResolvedValue(null);
+    const composeSpy = vi
+      .spyOn(api.composition, "composeChapter")
+      .mockResolvedValue({
+        id: "comp-1",
+        chapter_id: "chapter-1",
+        job_id: "job-1",
+        file_path: null,
+        duration_sec: null,
+        resolution: "1080p",
+        status: "queued",
+        error: "",
+        created_at: "",
+      });
+
+    renderCompositionPage();
+
+    const partialCheckbox = await screen.findByLabelText(/允许部分合成/);
+    fireEvent.click(partialCheckbox);
+
+    const crossfadeCheckbox = screen.getByLabelText(/启用镜头淡入淡出转场/);
+    fireEvent.click(crossfadeCheckbox);
+
+    const secondsInput = await screen.findByLabelText(/转场时长/);
+    fireEvent.change(secondsInput, { target: { value: "1.2" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "开始合成" }));
+
+    expect(composeSpy).toHaveBeenCalledWith(
+      "chapter-1",
+      expect.objectContaining({
+        allow_partial: true,
+        crossfade: true,
+        crossfade_seconds: 1.2,
+      }),
+    );
+  });
 });

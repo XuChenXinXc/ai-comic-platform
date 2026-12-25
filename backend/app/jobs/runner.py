@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from app.config import get_settings
 from app.jobs.recovery import (
@@ -19,8 +19,20 @@ from app.jobs.repository import (
     JobRepository,
     job_repository,
 )
+from app.models.tables import (
+    asset_image,
+    chapter_composition,
+    keyframe_version,
+    video_version,
+)
 from app.models.tables import job as job_table
 from app.services.utils import sanitize_error_message, utc_now
+
+_MEDIA_TARGET_TABLES = {
+    "asset_image": asset_image,
+    "keyframe": keyframe_version,
+    "video": video_version,
+}
 
 JobHandler = Callable[
     [dict[str, Any]],
@@ -55,6 +67,7 @@ class JobRunner:
         }
         self._handlers: dict[str, JobHandler] = {}
         self._futures: dict[str, Future[None]] = {}
+        self._pending_requeue: set[str] = set()
         self._lock = threading.RLock()
         self._started = False
         self._shutdown = False
@@ -95,28 +108,16 @@ class JobRunner:
         return recovered
 
     def enqueue(self, job_id: str) -> bool:
-        if self._shutdown:
-            raise RuntimeError("JobRunner 已关闭")
-        # 在 dbapi 层发 BEGIN IMMEDIATE，绕过 SQLAlchemy isolation_level 限制，
-        # 避免两个并发 enqueue 在 SQLite SHARED->RESERVED 升级路径上撞 SQLITE_BUSY。
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("JobRunner 已关闭")
         with self.repository.engine.connect() as conn:
-            try:
-                # SQLAlchemy 2.0: conn.connection.dbapi_connection 拿 dbapi 连接
-                dbapi_conn = conn.connection.dbapi_connection
-            except AttributeError:
-                # 兼容旧版本/不同 driver 包装
-                dbapi_conn = conn.connection.driver_connection
-            # 显式升级 SQLite 事务到 IMMEDIATE，写锁被立即拿到
-            dbapi_conn.execute("BEGIN IMMEDIATE")
-            # 后续 read 都在 IMMEDIATE 事务内
             record = self.repository.get(job_id, connection=conn)
             if record is None or record["status"] not in NON_TERMINAL_STATUSES:
-                dbapi_conn.execute("ROLLBACK")
                 return False
             dependency_state, dependency_error = self._dependency_state(
                 record, connection=conn
             )
-            dbapi_conn.execute("COMMIT")
         if dependency_error is not None:
             if self._fail_dependency_blocked_job(record, dependency_error):
                 self._propagate_dependency_failure(job_id, dependency_error)
@@ -130,9 +131,15 @@ class JobRunner:
                 )
             return False
         with self._lock:
+            if self._shutdown:
+                raise RuntimeError("JobRunner 已关闭")
             active = self._futures.get(job_id)
             if active is not None and not active.done():
+                # 防止快速 retry 撞上旧线程收尾窗口时丢失唤醒：记入待重排队集合，
+                # 等旧 future 退出 _forget 时自动补调度一次。
+                self._pending_requeue.add(job_id)
                 return False
+            self._pending_requeue.discard(job_id)
             kind = self._provider_kind(record)
             future = self._executors[kind].submit(self._execute, job_id)
             self._futures[job_id] = future
@@ -140,9 +147,18 @@ class JobRunner:
         return True
 
     def _forget(self, job_id: str, completed: Future[None]) -> None:
+        should_requeue = False
         with self._lock:
             if self._futures.get(job_id) is completed:
                 self._futures.pop(job_id, None)
+            if job_id in self._pending_requeue and not self._shutdown:
+                self._pending_requeue.discard(job_id)
+                should_requeue = True
+        if should_requeue:
+            try:
+                self.enqueue(job_id)
+            except RuntimeError:
+                pass
 
     def _execute(self, job_id: str) -> None:
         record = self.repository.get(job_id)
@@ -234,11 +250,13 @@ class JobRunner:
                 "interrupted",
             }
             if can_complete:
-                self.repository.complete(job_id, result or {})
-                self._enqueue_ready_dependents(job_id)
+                completed = self.repository.complete(job_id, result or {})
+                if completed.get("status") == "completed":
+                    self._enqueue_ready_dependents(job_id)
         except Exception as exc:
             error = sanitize_error_message(exc) or str(exc)
             current = self.repository.get(job_id)
+            did_fail = False
             if current is not None and current["status"] not in {
                 "completed",
                 "cancelled",
@@ -246,7 +264,11 @@ class JobRunner:
                 "failed",
             }:
                 self.repository.fail(job_id, error)
-            self._propagate_dependency_failure(job_id, error)
+                did_fail = True
+            elif current is not None and current["status"] == "failed":
+                did_fail = True
+            if did_fail:
+                self._propagate_dependency_failure(job_id, error)
 
     @staticmethod
     def _dependency_ids(record: Mapping[str, Any]) -> list[str]:
@@ -273,7 +295,8 @@ class JobRunner:
             if dependency is None:
                 return "failed", f"任务依赖不存在：{dependency_id}"
             status = str(dependency.get("status") or "")
-            if status in {"failed", "interrupted", "cancelled", "stale"}:
+            # interrupted 视为可恢复状态：保留下游 queued，等待上游重试成功后唤醒。
+            if status in {"failed", "cancelled", "stale"}:
                 return "failed", f"任务依赖未成功完成：{dependency_id}（{status}）"
             if status != "completed":
                 pending = True
@@ -287,6 +310,7 @@ class JobRunner:
         job_id = str(record.get("id") or "")
         if not job_id:
             return False
+        sanitized = sanitize_error_message(message)
         try:
             now = utc_now()
             with self.repository.engine.begin() as connection:
@@ -298,92 +322,147 @@ class JobRunner:
                     )
                     .values(
                         status="failed",
-                        error=sanitize_error_message(message),
+                        error=sanitized,
                         message="任务因依赖失败而失败",
                         finished_at=now,
                         updated_at=now,
                     )
                 )
-            if result.rowcount != 1:
-                return False
+                if result.rowcount != 1:
+                    return False
+                if record.get("job_type") == "compose_chapter":
+                    connection.execute(
+                        update(chapter_composition)
+                        .where(
+                            chapter_composition.c.job_id == job_id,
+                            chapter_composition.c.status.in_(("pending", "processing")),
+                        )
+                        .values(
+                            status="failed",
+                            error=sanitized,
+                            updated_at=now,
+                        )
+                    )
+                else:
+                    media_table = _MEDIA_TARGET_TABLES.get(
+                        str(record.get("target_type") or "")
+                    )
+                    target_id = record.get("target_id")
+                    if media_table is not None and target_id:
+                        connection.execute(
+                            update(media_table)
+                            .where(
+                                media_table.c.id == target_id,
+                                media_table.c.status.in_(NON_TERMINAL_STATUSES),
+                            )
+                            .values(status="failed", error=sanitized)
+                        )
         except Exception:
             return False
         return True
 
+    def propagate_dependency_failure(self, dependency_job_id: str, message: str) -> None:
+        """公开的依赖失败传播入口（供 JobService.cancel 等外部状态转换调用）。"""
+        self._propagate_dependency_failure(dependency_job_id, message)
+
     def _propagate_dependency_failure(self, dependency_job_id: str, message: str) -> None:
-        """失败后立即安全失败直接及间接下游，避免等到下一次重启才汇总。
+        """失败后立即安全失败直接及间接下游，避免等到下一次重启才汇总。"""
+        # 在锁外做只读扫描与内存 BFS，避免全表扫描长时间阻塞 enqueue。
+        snapshot = self.repository.list_non_terminal(include_dynamic=True)
+        pending: list[tuple[str, str]] = [(dependency_job_id, message)]
+        visited = {dependency_job_id}
+        candidates: list[tuple[dict[str, Any], str]] = []
+        while pending:
+            failed_id, failed_message = pending.pop(0)
+            for record in snapshot:
+                child_id = str(record.get("id") or "")
+                if not child_id or child_id in visited:
+                    continue
+                if failed_id not in self._dependency_ids(record):
+                    continue
+                child_message = f"任务依赖 {failed_id} 失败：{failed_message}"
+                visited.add(child_id)
+                candidates.append((record, child_message))
+                pending.append((child_id, child_message))
 
-        重构为 collect+commit 模式：
-        - Phase 1（持锁）：一次性读取所有非终态记录，在内存里按
-          ``_dependency_ids`` 关系 BFS 收集所有需要 fail 的候选列表
-          ``(record, child_message)``，**不发起任何写库事务**。
-        - Phase 2（无锁）：按候选顺序循环调用
-          ``_fail_dependency_blocked_job`` 写库；写库失败不传播该 child。
-        持锁时间从 O(写库 × N²) 降到 O(读全表 + 内存 BFS)。
-        """
-        # Phase 1: collect candidates under lock, no write transactions.
-        with self._lock:
-            # 一次性扫描，避免每轮 BFS 都触发一次全表读。
-            snapshot = self.repository.list_non_terminal()
-            pending: list[tuple[str, str]] = [(dependency_job_id, message)]
-            visited = {dependency_job_id}
-            candidates: list[tuple[dict[str, Any], str]] = []
-            while pending:
-                failed_id, failed_message = pending.pop(0)
-                for record in snapshot:
-                    child_id = str(record.get("id") or "")
-                    if not child_id or child_id in visited:
-                        continue
-                    if failed_id not in self._dependency_ids(record):
-                        continue
-                    child_message = f"任务依赖 {failed_id} 失败：{failed_message}"
-                    visited.add(child_id)
-                    candidates.append((record, child_message))
-                    pending.append((child_id, child_message))
-
-        # Phase 2: commit without holding the runner lock; per-candidate short tx.
         for record, child_message in candidates:
             self._fail_dependency_blocked_job(record, child_message)
 
     def _enqueue_ready_dependents(self, completed_job_id: str) -> None:
         """上游完成后唤醒依赖该任务的下游 Job。
-        
+
         若下游此前因上游依赖失败被级联打上 failed 标记，上游重试成功后将其重新复活为 queued。
         """
-        # Phase 1: collect candidates under lock, no write transactions.
-        with self._lock:
-            ready_ids: list[str] = []
-            revived_records: list[dict[str, Any]] = []
-            error_records: list[tuple[dict[str, Any], str]] = []
-            # 扫描所有相关任务，包括 queued 以及曾因依赖失败被标记为 failed 的任务
-            with self.repository.engine.connect() as conn:
-                from sqlalchemy import select
+        ready_ids: list[str] = []
+        revived_records: list[dict[str, Any]] = []
+        error_records: list[tuple[dict[str, Any], str]] = []
+        # 扫描所有相关任务，包括 queued 以及曾因依赖失败被标记为 failed 的任务，
+        # 必须通过 repository._decode 解码 depends_on_json / input_json。
+        with self.repository.engine.connect() as conn:
+            all_candidate_rows = conn.execute(
+                select(job_table).where(job_table.c.status.in_(("queued", "failed")))
+            ).all()
+            all_candidates = [
+                decoded
+                for row in all_candidate_rows
+                if (decoded := self.repository._decode(row)) is not None
+            ]
 
-                from app.models.tables import job
-
-                all_candidate_rows = conn.execute(
-                    select(job).where(job.c.status.in_(("queued", "failed")))
-                ).all()
-                all_candidates = [dict(row._mapping) for row in all_candidate_rows]
-
-            for record in all_candidates:
-                if completed_job_id not in self._dependency_ids(record):
-                    continue
-                dependency_state, dependency_error = self._dependency_state(record)
-                if dependency_error is not None:
-                    if record.get("status") == "queued":
-                        error_records.append((record, dependency_error))
-                elif dependency_state == "ready":
-                    err_msg = str(record.get("error") or "")
-                    if record.get("status") == "failed" and "任务依赖" in err_msg:
-                        revived_records.append(record)
-                    elif record.get("status") == "queued":
-                        ready_ids.append(str(record["id"]))
-
-        # Phase 2: commit without holding the runner lock.
+        for record in all_candidates:
+            if completed_job_id not in self._dependency_ids(record):
+                continue
+            dependency_state, dependency_error = self._dependency_state(record)
+            if dependency_error is not None:
+                if record.get("status") == "queued":
+                    error_records.append((record, dependency_error))
+            elif dependency_state == "ready":
+                err_msg = str(record.get("error") or "")
+                if record.get("status") == "failed" and err_msg.startswith("任务依赖"):
+                    revived_records.append(record)
+                elif record.get("status") == "queued":
+                    ready_ids.append(str(record["id"]))
         for record in revived_records:
             try:
                 child_id = str(record["id"])
+                if record.get("job_type") == "compose_chapter":
+                    chapter_id = record.get("chapter_id")
+                    if not chapter_id:
+                        continue
+                    with self.repository.engine.begin() as connection:
+                        other_active = connection.execute(
+                            select(chapter_composition.c.id)
+                            .where(
+                                chapter_composition.c.chapter_id == chapter_id,
+                                chapter_composition.c.job_id != child_id,
+                                chapter_composition.c.status.in_(("pending", "processing")),
+                            )
+                            .limit(1)
+                        ).first()
+                        if other_active is not None:
+                            continue
+                        connection.execute(
+                            update(chapter_composition)
+                            .where(
+                                chapter_composition.c.job_id == child_id,
+                                chapter_composition.c.status == "failed",
+                            )
+                            .values(status="pending", error="", updated_at=utc_now())
+                        )
+                else:
+                    media_table = _MEDIA_TARGET_TABLES.get(
+                        str(record.get("target_type") or "")
+                    )
+                    target_id = record.get("target_id")
+                    if media_table is not None and target_id:
+                        with self.repository.engine.begin() as connection:
+                            connection.execute(
+                                update(media_table)
+                                .where(
+                                    media_table.c.id == target_id,
+                                    media_table.c.status == "failed",
+                                )
+                                .values(status="queued", error="")
+                            )
                 # 将因依赖失败的下游重置为 queued 并入队调度
                 self.repository.requeue_for_recovery(
                     child_id,

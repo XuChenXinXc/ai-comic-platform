@@ -22,8 +22,12 @@ export class ErrorBoundary extends Component<Props, State> {
     this.state = { hasError: false, error: null };
   }
 
-  static getDerivedStateFromError(error: Error): State {
-    return { hasError: true, error };
+  static getDerivedStateFromError(error: unknown): State {
+    const normalized =
+      error instanceof Error
+        ? error
+        : new Error(typeof error === "string" && error ? error : "发生了未知渲染错误");
+    return { hasError: true, error: normalized };
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
@@ -63,7 +67,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
       return (
         <div className="flex min-h-screen items-center justify-center bg-canvas px-4">
-          <div className="w-full max-w-md rounded-card border border-black/[0.06] bg-paper p-6 shadow-apple dark:border-white/10 dark:bg-[#101010] dark:shadow-appleDark">
+          <div className="w-full max-w-md rounded-card border border-black/[0.07] bg-paper p-6 shadow-apple dark:border-white/[0.09] dark:bg-[#11141B] dark:shadow-appleDark">
             <div className="mb-4 flex items-center gap-3">
               <div className="flex h-12 w-12 items-center justify-center rounded-full bg-red-500/10">
                 <svg
@@ -105,7 +109,7 @@ export class ErrorBoundary extends Component<Props, State> {
               </Button>
             </div>
 
-            {process.env.NODE_ENV === "development" && this.state.error.stack && (
+            {import.meta.env.DEV && this.state.error.stack && (
               <details className="mt-4">
                 <summary className="cursor-pointer text-sm text-muted hover:text-ink">
                   查看详细错误信息

@@ -6,6 +6,7 @@
 import json
 import logging
 import math
+import os
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -27,7 +28,7 @@ from app.models.tables import (
     video_version,
 )
 from app.services.errors import bad_request, conflict, not_found
-from app.services.file_service import chapter_folder_name, file_service
+from app.services.file_service import chapter_folder_name, file_service, project_media_url
 from app.services.job_service import JobService
 from app.services.subtitle_service import (
     SubtitleService,
@@ -60,10 +61,14 @@ def _ffmpeg_filter_quote(value: str) -> str:
 def _ffmpeg_filter_path(value: str) -> str:
     """转义并用单引号包裹 ffmpeg filter 中的文件路径。
 
-    filtergraph 会把冒号当作参数分隔符，Windows 盘符（``C:/...``）即使包在单引号里
-    也会被拆开，导致后半段路径被当成下一个位置参数。必须额外转义冒号。
+    filtergraph 会把反斜杠、冒号（含 Windows 盘符 ``C:/...``）和单引号当作特殊语法，
+    必须先转义反斜杠，再转义冒号与单引号。
     """
-    escaped = value.replace("'", "'\\''").replace(":", "\\:")
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "'\\\\\\''")
+    )
     return f"'{escaped}'"
 
 
@@ -126,6 +131,17 @@ class CompositionService:
                 ).first()
                 if existing:
                     raise bad_request("章节已有合成任务在进行中")
+
+                bgm_id = config.get("bgm_id")
+                if bgm_id:
+                    bgm_exists = connection.execute(
+                        select(project_bgm.c.id).where(
+                            project_bgm.c.id == bgm_id,
+                            project_bgm.c.project_id == project_id,
+                        )
+                    ).first()
+                    if bgm_exists is None:
+                        raise bad_request("BGM 不存在或不属于当前项目")
 
                 # 创建 Job
                 job_id = new_id("job")
@@ -320,6 +336,7 @@ class CompositionService:
                 crossfade_enabled = bool(config.get("crossfade"))
                 crossfade_seconds = float(config.get("crossfade_seconds") or 0.5)
 
+                self._raise_if_cancelled(job_record.get("id"))
                 # 5.1 拼接视频
                 concat_video = self._concat_videos(
                     shots_data,
@@ -331,6 +348,7 @@ class CompositionService:
 
                 # 5.2 添加配音（如果启用）
                 if config.get("include_audio"):
+                    self._raise_if_cancelled(job_record.get("id"))
                     concat_video = self._add_audio(
                         concat_video,
                         shots_data,
@@ -343,6 +361,7 @@ class CompositionService:
 
                 # 5.3 添加 BGM（如果指定）
                 if config.get("bgm_id"):
+                    self._raise_if_cancelled(job_record.get("id"))
                     concat_video = self._add_bgm(
                         concat_video,
                         config["bgm_id"],
@@ -353,6 +372,7 @@ class CompositionService:
 
                 # 5.4 烧录字幕（如果启用）
                 if config.get("burn_subtitles"):
+                    self._raise_if_cancelled(job_record.get("id"))
                     concat_video = self._burn_subtitles(
                         concat_video,
                         chapter_id,
@@ -367,9 +387,11 @@ class CompositionService:
                 # 5.5 动画节奏化（可选）：抽帧到 12fps（一拍二张数感）+ 轻微颗粒，
                 # 用于降低视频 AI 味；在最终输出前处理，分辨率调整仍由 finalize 承担。
                 if config.get("anime_cadence"):
+                    self._raise_if_cancelled(job_record.get("id"))
                     concat_video = self._apply_anime_cadence(concat_video, temp_path)
 
-                # 5.6 最终输出
+                # 5.6 最终输出（替换正式成片前最后一次确认任务未被取消）
+                self._raise_if_cancelled(job_record.get("id"))
                 self._finalize_output(concat_video, output_path, config.get("resolution", "1080p"))
 
             # 6. 获取视频时长
@@ -378,7 +400,7 @@ class CompositionService:
             # 7. 更新数据库（含本次合成的 preflight 留痕与输入签名）
             with self.database.engine.begin() as connection:
                 values = {
-                    "file_path": str(output_path.relative_to(project_path)),
+                    "file_path": output_path.relative_to(project_path).as_posix(),
                     "duration_sec": duration_sec,
                     "status": "completed",
                     "preflight_json": json_dumps(preflight),
@@ -411,7 +433,7 @@ class CompositionService:
             logger.info(f"章节 {chapter_id} 合成完成：{output_path}")
 
             return {
-                "file_path": str(output_path.relative_to(project_path)),
+                "file_path": output_path.relative_to(project_path).as_posix(),
                 "duration_sec": duration_sec,
             }
 
@@ -502,17 +524,40 @@ class CompositionService:
                     ).where(
                         video_version.c.shot_id == shot_id,
                         video_version.c.is_current == 1,
+                        video_version.c.status == "completed",
                     )
                 ).first()
-                audio_record = connection.execute(
+                audio_records = connection.execute(
                     select(
                         shot_audio.c.id,
                         shot_audio.c.file_path,
                         shot_audio.c.duration_sec,
-                    ).where(
-                        shot_audio.c.shot_id == shot_id, shot_audio.c.is_current == 1
+                        shot_audio.c.dialogue_line_id,
+                        shot_audio.c.line_order,
                     )
-                ).first()
+                    .where(
+                        shot_audio.c.shot_id == shot_id,
+                        shot_audio.c.is_current == 1,
+                        shot_audio.c.status == "completed",
+                    )
+                    .order_by(shot_audio.c.line_order, shot_audio.c.created_at)
+                ).fetchall()
+                line_audio_records = [
+                    r for r in audio_records if r.dialogue_line_id is not None
+                ]
+                selected_audio_records = (
+                    line_audio_records if line_audio_records else audio_records
+                )
+                first_audio = selected_audio_records[0] if selected_audio_records else None
+                audios = [
+                    {
+                        "id": audio_row.id,
+                        "file_path": audio_row.file_path,
+                        "duration_sec": audio_row.duration_sec,
+                    }
+                    for audio_row in selected_audio_records
+                    if audio_row.file_path
+                ]
 
                 shots_data.append(
                     {
@@ -521,9 +566,10 @@ class CompositionService:
                         "duration_sec": shot_record.duration_sec,
                         "video_path": video_record.file_path if video_record else None,
                         "video_version_id": video_record.id if video_record else None,
-                        "audio_path": audio_record.file_path if audio_record else None,
-                        "audio_version_id": audio_record.id if audio_record else None,
-                        "audio_duration": audio_record.duration_sec if audio_record else None,
+                        "audio_path": first_audio.file_path if first_audio else None,
+                        "audio_version_id": first_audio.id if first_audio else None,
+                        "audio_duration": first_audio.duration_sec if first_audio else None,
+                        "audios": audios,
                     }
                 )
 
@@ -546,14 +592,31 @@ class CompositionService:
                 temp_path,
                 crossfade_seconds,
             )
+        # 校验路径并检测多段视频流参数一致性：分辨率/帧率/音轨存在性不一致时直接重编码，
+        # 避免 -c copy 产出看似成功但中段花屏或失声的损坏成片。
+        resolved_paths = [
+            file_service.resolve_project_path(project_id, item["video_path"])
+            for item in shots_data
+        ]
+        if len(resolved_paths) > 1 and all(p.is_file() for p in resolved_paths):
+            try:
+                infos = [self._get_video_stream_info(p) for p in resolved_paths]
+                signatures = {
+                    (info["width"], info["height"], info["fps"], info["has_audio"])
+                    for info in infos
+                }
+                if len(signatures) > 1:
+                    logger.info("多段分镜流参数不一致，直接走重编码拼接：%s", signatures)
+                    return self._concat_videos_with_reencode(
+                        shots_data, project_id, temp_path
+                    )
+            except Exception as probe_exc:
+                logger.debug("跳过流一致性前置探测，继续尝试流复制：%s", probe_exc)
+
         # 创建 concat 文件
         concat_file = temp_path / "concat.txt"
         with concat_file.open("w", encoding="utf-8") as f:
-            for shot in shots_data:
-                # 数据库相对路径必须经项目路径校验，防止路径穿越
-                video_full_path = file_service.resolve_project_path(
-                    project_id, shot["video_path"]
-                )
+            for video_full_path in resolved_paths:
                 # FFmpeg concat 需要绝对路径或用单引号包裹
                 f.write(f"file '{_ffconcat_escape(video_full_path.as_posix())}'\n")
 
@@ -586,6 +649,25 @@ class CompositionService:
             logger.warning("直接流复制拼接失败，尝试回退到重编码拼接：%s", err_msg)
             return self._concat_videos_with_reencode(shots_data, project_id, temp_path)
 
+    @staticmethod
+    def _run_ffmpeg_cmd(cmd: list[str], *, timeout: int, label: str) -> None:
+        try:
+            subprocess.run(
+                cmd,
+                check=True,
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        except subprocess.CalledProcessError as exc:
+            error_msg = (
+                exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else "未知错误"
+            )
+            raise bad_request(
+                f"{label}失败: {sanitize_error_message(error_msg[-300:])}"
+            ) from exc
+
     def _concat_videos_with_reencode(
         self,
         shots_data: list[dict[str, Any]],
@@ -603,8 +685,15 @@ class CompositionService:
         if len(video_paths) == 1:
             return video_paths[0]
 
-        first = self._get_video_stream_info(video_paths[0])
-        width, height, fps = first["width"], first["height"], first["fps"]
+        stream_infos = [self._get_video_stream_info(path) for path in video_paths]
+        first = stream_infos[0]
+        width = first["width"] - (first["width"] % 2)
+        height = first["height"] - (first["height"] % 2)
+        fps = first["fps"]
+        has_any_audio = any(info["has_audio"] for info in stream_infos)
+        durations = (
+            [self._get_video_duration(path) for path in video_paths] if has_any_audio else []
+        )
         output = temp_path / "concat_reencode.mp4"
 
         cmd = [settings.ffmpeg_path, "-y"]
@@ -616,38 +705,46 @@ class CompositionService:
         for i in range(len(video_paths)):
             filter_parts.append(
                 f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps}[v{i}]"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"fps={fps},format=yuv420p[v{i}]"
             )
-            concat_inputs.append(f"[v{i}]")
+            if has_any_audio:
+                if stream_infos[i]["has_audio"]:
+                    filter_parts.append(
+                        f"[{i}:a]aformat=sample_rates=44100:channel_layouts=stereo[a{i}]"
+                    )
+                else:
+                    clip_dur = max(0.1, float(durations[i]))
+                    filter_parts.append(
+                        "anullsrc=channel_layout=stereo:sample_rate=44100"
+                        f":d={clip_dur:.3f}[a{i}]"
+                    )
+                concat_inputs.append(f"[v{i}][a{i}]")
+            else:
+                concat_inputs.append(f"[v{i}]")
 
+        audio_flag = "1" if has_any_audio else "0"
+        audio_out = "[outa]" if has_any_audio else ""
         filter_parts.append(
-            f"{''.join(concat_inputs)}concat=n={len(video_paths)}:v=1:a=0[outv]"
+            f"{''.join(concat_inputs)}concat=n={len(video_paths)}:v=1:a={audio_flag}[outv]{audio_out}"
         )
+        cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[outv]"])
+        if has_any_audio:
+            cmd.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
         cmd.extend([
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            "[outv]",
             "-c:v",
             "libx264",
+            "-pix_fmt",
+            "yuv420p",
             "-preset",
             "fast",
             "-crf",
             "20",
+            "-movflags",
+            "+faststart",
             str(output),
         ])
-        try:
-            subprocess.run(
-                cmd,
-                check=True,
-                timeout=600,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as exc:
-            error_msg = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else "未知错误"
-            raise bad_request(f"重编码视频拼接失败: {error_msg[:200]}") from exc
+        self._run_ffmpeg_cmd(cmd, timeout=600, label="重编码视频拼接")
         return output
 
     @staticmethod
@@ -693,21 +790,34 @@ class CompositionService:
                 "json",
                 str(path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=30,
         )
         streams = json.loads(probe.stdout).get("streams", [])
         video = next((s for s in streams if s.get("codec_type") == "video"), {})
-        try:
-            num, den = str(video.get("r_frame_rate", "25/1")).split("/")
-            fps = max(1, round(int(num) / int(den)))
-        except (ValueError, ZeroDivisionError):
-            fps = 25
+        fps = 25
+        for rate_key in ("avg_frame_rate", "r_frame_rate"):
+            raw_rate = str(video.get(rate_key) or "").strip()
+            if "/" not in raw_rate or raw_rate == "0/0":
+                continue
+            try:
+                num, den = raw_rate.split("/", 1)
+                den_val = int(den)
+                if den_val > 0:
+                    fps = max(12, min(60, round(int(num) / den_val)))
+                    break
+            except (ValueError, ZeroDivisionError):
+                continue
+        raw_w = int(video.get("width", 1280))
+        raw_h = int(video.get("height", 720))
         return {
-            "width": int(video.get("width", 1280)),
-            "height": int(video.get("height", 720)),
+            "width": max(2, raw_w - (raw_w % 2)),
+            "height": max(2, raw_h - (raw_h % 2)),
             "fps": fps,
             "has_audio": any(
                 stream.get("codec_type") == "audio" for stream in streams
@@ -721,8 +831,7 @@ class CompositionService:
         temp_path: Path,
         crossfade_seconds: float,
     ) -> Path:
-        """用 xfade 叠化拼接分镜视频（每个转场 0.5s）。"""
-        # 数据库相对路径必须经项目路径校验，防止路径穿越
+        """用 xfade 叠化拼接分镜视频。"""
         video_paths = [
             file_service.resolve_project_path(project_id, shot["video_path"])
             for shot in shots_data
@@ -732,15 +841,16 @@ class CompositionService:
             return self._concat_videos(shots_data, project_id, temp_path)
 
         durations = [self._get_video_duration(path) for path in video_paths]
-        first = self._get_video_stream_info(video_paths[0])
+        stream_infos = [self._get_video_stream_info(path) for path in video_paths]
+        first = stream_infos[0]
         width, height, fps = first["width"], first["height"], first["fps"]
-        has_audio = all(
-            self._get_video_stream_info(path)["has_audio"] for path in video_paths
-        )
+        has_audio = any(info["has_audio"] for info in stream_infos)
         crossfade_seconds = self._effective_crossfade_seconds(
             durations,
             crossfade_seconds,
         )
+        if crossfade_seconds <= 0:
+            return self._concat_videos_with_reencode(shots_data, project_id, temp_path)
         offsets = self._crossfade_offsets(durations, crossfade_seconds)
 
         cmd = [settings.ffmpeg_path, "-y"]
@@ -750,9 +860,10 @@ class CompositionService:
         filters: list[str] = []
         for index in range(len(video_paths)):
             filters.append(
-                f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"[{index}:v]setpts=PTS-STARTPTS,"
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-                f"fps={fps},format=yuv420p[v{index}]"
+                f"fps={fps},format=yuv420p,settb=AVTB[v{index}]"
             )
         previous = "v0"
         for index in range(1, len(video_paths)):
@@ -765,10 +876,18 @@ class CompositionService:
 
         if has_audio:
             for index in range(len(video_paths)):
-                filters.append(
-                    f"[{index}:a]aformat=sample_rates=44100:"
-                    f"channel_layouts=stereo[a{index}]"
-                )
+                clip_dur = max(0.1, float(durations[index]))
+                if stream_infos[index]["has_audio"]:
+                    filters.append(
+                        f"[{index}:a]asetpts=PTS-STARTPTS,"
+                        "aformat=sample_rates=44100:channel_layouts=stereo,"
+                        f"apad,atrim=0:{clip_dur:.3f}[a{index}]"
+                    )
+                else:
+                    filters.append(
+                        "anullsrc=channel_layout=stereo:sample_rate=44100"
+                        f":d={clip_dur:.3f}[a{index}]"
+                    )
             previous = "a0"
             for index in range(1, len(video_paths)):
                 label = f"ax{index}" if index < len(video_paths) - 1 else "aout"
@@ -791,6 +910,8 @@ class CompositionService:
             [
                 "-c:v",
                 "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 "-preset",
                 "medium",
                 "-crf",
@@ -805,21 +926,7 @@ class CompositionService:
             ]
         )
 
-        try:
-            subprocess.run(
-                cmd,
-                check=True,
-                timeout=1200,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as exc:
-            error_msg = (
-                exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else "未知错误"
-            )
-            raise bad_request(f"叠化拼接失败: {error_msg[:300]}") from exc
-
+        self._run_ffmpeg_cmd(cmd, timeout=1200, label="叠化拼接")
         return temp_path / "concat.mp4"
 
     def _add_audio(
@@ -831,9 +938,7 @@ class CompositionService:
         *,
         crossfade_seconds: float | None = None,
     ) -> Path:
-        """添加配音音轨"""
-        # 时间轴必须按真实视频时长计算：xfade 会重叠缩短成片，
-        # 使用拍摄计划里的 duration_sec 会让后续配音整体前移。
+        """添加配音音轨（支持单镜多行对白，保留视频自带音轨，避免音量衰减）。"""
         video_durations: list[float] = []
         for item in shots_data:
             if item.get("video_path"):
@@ -847,32 +952,57 @@ class CompositionService:
             else:
                 video_durations.append(float(item.get("duration_sec") or 0))
         starts = self._audio_offsets(video_durations, crossfade_seconds)
-        audio_files = [
-            (
-                offset,
-                file_service.resolve_project_path(project_id, item["audio_path"]),
+        raw_audio_entries: list[tuple[float, float, str]] = []
+        for index, (offset, item, shot_dur) in enumerate(
+            zip(starts, shots_data, video_durations, strict=True)
+        ):
+            next_start = starts[index + 1] if index + 1 < len(starts) else (offset + shot_dur)
+            window_end = (
+                next_start if next_start > offset else offset + max(0.1, float(shot_dur or 6.0))
             )
-            for offset, item in zip(starts, shots_data, strict=True)
-            if item.get("audio_path")
+            per_shot_audios = item.get("audios") or (
+                [{"file_path": item["audio_path"], "duration_sec": item.get("audio_duration")}]
+                if item.get("audio_path")
+                else []
+            )
+            cursor = offset
+            for aud in per_shot_audios:
+                rel_path = aud.get("file_path")
+                if not rel_path:
+                    continue
+                if cursor < window_end:
+                    raw_audio_entries.append((cursor, window_end, str(rel_path)))
+                aud_dur = float(aud.get("duration_sec") or 0)
+                if aud_dur > 0:
+                    cursor += aud_dur
+
+        audio_files = [
+            (offset, window_end, file_service.resolve_project_path(project_id, rel_path))
+            for offset, window_end, rel_path in raw_audio_entries
         ]
 
         if not audio_files:
             return video_path
 
-        # 合并所有配音（带时间偏移）
-        concat_audio = temp_path / "concat_audio.mp3"
+        # 合并所有配音（使用无损 WAV 中转，规范化采样率并关闭 amix 自动衰减）
+        concat_audio = temp_path / "concat_audio.wav"
         filter_complex = []
-        for idx, (offset, _audio_path) in enumerate(audio_files):
-            delay_ms = int(offset * 1000)
-            filter_complex.append(f"[{idx}]adelay={delay_ms}|{delay_ms}[a{idx}]")
+        for idx, (offset, window_end, _audio_path) in enumerate(audio_files):
+            delay_ms = int(round(offset * 1000))
+            max_len = max(0.1, window_end - offset)
+            filter_complex.append(
+                f"[{idx}]atrim=0:{max_len:.3f},asetpts=PTS-STARTPTS,"
+                f"aformat=sample_rates=44100:channel_layouts=stereo,"
+                f"adelay={delay_ms}:all=1[a{idx}]"
+            )
 
         mix_inputs = "".join(f"[a{i}]" for i in range(len(audio_files)))
         filter_complex.append(
-            f"{mix_inputs}amix=inputs={len(audio_files)}[aout]"
+            f"{mix_inputs}amix=inputs={len(audio_files)}:duration=longest:normalize=0[aout]"
         )
 
         cmd = [settings.ffmpeg_path, "-y"]
-        for _, audio_path in audio_files:
+        for _, _, audio_path in audio_files:
             cmd.extend(["-i", str(audio_path)])
         cmd.extend(
             [
@@ -880,50 +1010,35 @@ class CompositionService:
                 ";".join(filter_complex),
                 "-map",
                 "[aout]",
+                "-c:a",
+                "pcm_s16le",
                 str(concat_audio),
             ]
         )
 
-        try:
-            subprocess.run(
-                cmd,
-                check=True,
-                timeout=300,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        except subprocess.CalledProcessError as exc:
-            error_msg = exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else "未知错误"
-            raise bad_request(f"音频混音失败: {error_msg[:200]}") from exc
+        self._run_ffmpeg_cmd(cmd, timeout=300, label="音频混音")
 
-        # 混合到视频
+        # 封装配音轨：启用平台 TTS 配音时默认用 TTS 音轨替换视频原生音轨，
+        # 彻底杜绝 Seedance 等原生生音视频与后期 TTS 等权 amix 造成双重人声回声。
         output = temp_path / "with_audio.mp4"
-        subprocess.run(
-            [
-                settings.ffmpeg_path,
-                "-y",
-                "-i",
-                str(video_path),
-                "-i",
-                str(concat_audio),
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                str(output),
-            ],
-            check=True,
-            timeout=600,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
+        video_duration = 0.0
+        if video_path.is_file():
+            video_duration = self._get_video_duration(video_path)
 
+        mux_cmd = [
+            settings.ffmpeg_path,
+            "-y",
+            "-i",
+            str(video_path),
+            "-i",
+            str(concat_audio),
+        ]
+        if video_duration > 0:
+            mux_cmd.extend(["-t", f"{video_duration:.3f}"])
+        mux_cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        mux_cmd.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", str(output)])
+
+        self._run_ffmpeg_cmd(mux_cmd, timeout=600, label="配音封装")
         return output
 
     @staticmethod
@@ -957,10 +1072,8 @@ class CompositionService:
         volume: float,
     ) -> Path:
         """添加 BGM 音轨"""
-        # 音量在拼入 ffmpeg filter 前必须完成类型转换与范围校验
         volume = self._coerce_bgm_volume(volume)
         with self.database.engine.connect() as connection:
-            # BGM 必须属于当前项目，防止跨项目引用其他项目的音频文件
             bgm_record = connection.execute(
                 select(project_bgm.c.file_path).where(
                     project_bgm.c.id == bgm_id,
@@ -969,43 +1082,41 @@ class CompositionService:
             ).first()
 
         if bgm_record is None:
-            # 不再静默跳过：BGM 缺失或跨项目引用都让合成任务显式失败，
-            # 错误消息不包含任何路径信息
             raise bad_request("BGM 不存在或不属于当前项目")
 
-        # 数据库相对路径必须经项目路径校验，防止路径穿越
         bgm_full_path = file_service.resolve_project_path(
             project_id, bgm_record.file_path
         )
         output = temp_path / "with_bgm.mp4"
 
-        # 获取视频时长
         video_duration = self._get_video_duration(video_path)
         has_video_audio = self._get_video_stream_info(video_path)["has_audio"]
         fade_out_start = max(0.0, video_duration - 2)
         bgm_chain = (
-            f"[0:a]afade=t=in:st=0:d=2,"
-            f"afade=t=out:st={fade_out_start}:d=2,"
+            f"[0:a]atrim=0:{video_duration:.3f},asetpts=PTS-STARTPTS,"
+            "aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"afade=t=in:st=0:d=2,"
+            f"afade=t=out:st={fade_out_start:.3f}:d=2,"
             f"volume={volume}[bgm]"
         )
         if has_video_audio:
             filter_complex = (
                 f"{bgm_chain};"
-                "[1:a][bgm]amix=inputs=2:duration=first[aout]"
+                "[1:a]asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=44100:channel_layouts=stereo[va];"
+                "[va][bgm]amix=inputs=2:duration=longest:normalize=0[aout]"
             )
             audio_map = "[aout]"
         else:
-            # 视频没有音轨时不能引用 [1:a]，直接使用 BGM 音轨。
             filter_complex = bgm_chain
             audio_map = "[bgm]"
 
-        # 混音：视频音轨 + BGM（循环并淡入淡出）
-        subprocess.run(
+        self._run_ffmpeg_cmd(
             [
                 settings.ffmpeg_path,
                 "-y",
                 "-stream_loop",
-                "-1",  # 无限循环 BGM
+                "-1",
                 "-i",
                 str(bgm_full_path),
                 "-i",
@@ -1022,13 +1133,12 @@ class CompositionService:
                 "copy",
                 "-c:a",
                 "aac",
+                "-b:a",
+                "192k",
                 str(output),
             ],
-            check=True,
             timeout=600,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            label="BGM 混音",
         )
 
         return output
@@ -1043,17 +1153,7 @@ class CompositionService:
         project_id: str = "",
         crossfade_seconds: float | None = None,
     ) -> Path:
-        """烧录字幕
-
-        Args:
-            shots_data: 参与本次合成的分镜列表（已过滤出有当前视频的分镜）。
-                提供且 project_id 非空时，字幕时间轴与视频轨/音轨保持一致：
-                只累计这些分镜的真实视频时长并应用 xfade 偏移，
-                无视频分镜的字幕不烧录。未提供时保持旧行为。
-            project_id: 项目 ID，用于把数据库相对路径解析为安全的绝对路径。
-            crossfade_seconds: 叠化时长；None 表示无叠化。
-        """
-        # 导出 SRT 文件
+        """烧录字幕"""
         shot_video_durations: Mapping[str, float] | None = None
         if shots_data is not None and project_id:
             shot_video_durations = {
@@ -1076,14 +1176,12 @@ class CompositionService:
         srt_file.write_text(srt_content, encoding="utf-8")
 
         output = temp_path / "with_subtitles.mp4"
-
-        # 字幕样式
         style = (
             "FontName=Microsoft YaHei,FontSize=24,PrimaryColour=&HFFFFFF,"
             "OutlineColour=&H000000,Outline=2"
         )
 
-        subprocess.run(
+        self._run_ffmpeg_cmd(
             [
                 settings.ffmpeg_path,
                 "-y",
@@ -1094,27 +1192,30 @@ class CompositionService:
                     f"subtitles={_ffmpeg_filter_path(srt_file.as_posix())}"
                     f":force_style={_ffmpeg_filter_quote(style)}"
                 ),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "fast",
+                "-crf",
+                "18",
                 "-c:a",
                 "copy",
+                "-movflags",
+                "+faststart",
                 str(output),
             ],
-            check=True,
             timeout=600,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            label="字幕烧录",
         )
 
         return output
 
     def _apply_anime_cadence(self, video_path: Path, temp_path: Path) -> Path:
-        """动画节奏化：抽帧到 12fps（一拍二手绘张数感）并叠加轻微均匀颗粒。
-
-        视频 AI 味的核心是全程均匀插值：把 25fps 合成结果抽到 12fps 后，
-        观感更接近手绘动画的张数节奏；颗粒进一步压掉塑料感。音轨原样保留。
-        """
+        """动画节奏化：抽帧到 12fps（一拍二手绘张数感）并叠加轻微均匀颗粒。"""
         output = temp_path / "anime_cadence.mp4"
-        subprocess.run(
+        self._run_ffmpeg_cmd(
             [
                 settings.ffmpeg_path,
                 "-y",
@@ -1126,27 +1227,25 @@ class CompositionService:
                 "12",
                 "-c:v",
                 "libx264",
+                "-pix_fmt",
+                "yuv420p",
                 "-preset",
                 "medium",
                 "-crf",
                 "18",
                 "-c:a",
                 "copy",
+                "-movflags",
+                "+faststart",
                 str(output),
             ],
-            check=True,
             timeout=600,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            label="动画节奏化处理",
         )
         return output
 
     def _finalize_output(self, video_path: Path, output_path: Path, resolution: str) -> None:
-        """最终输出（可选：调整分辨率）
-
-        使用等比缩放 + pad，保持竖屏/异形比内容不被强行拉伸变形。
-        """
+        """最终输出（按分辨率等比缩放 + 原子写入正式文件）。"""
         stream_info = self._get_video_stream_info(video_path)
         is_portrait = stream_info["height"] > stream_info["width"]
 
@@ -1154,50 +1253,77 @@ class CompositionService:
             width, height = (720, 1280) if is_portrait else (1280, 720)
         elif resolution == "4k":
             width, height = (2160, 3840) if is_portrait else (3840, 2160)
-        else:  # 1080p 或其他
+        else:
             width, height = (1080, 1920) if is_portrait else (1920, 1080)
 
-        if resolution in {"720p", "4k"}:
-            scale = (
-                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
-            )
-            subprocess.run(
-                [
-                    settings.ffmpeg_path,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-vf",
-                    scale,
-                    "-c:a",
-                    "copy",
-                    str(output_path),
-                ],
-                check=True,
-                timeout=600,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        else:
-            # 直接复制
-            subprocess.run(
-                [
-                    settings.ffmpeg_path,
-                    "-y",
-                    "-i",
-                    str(video_path),
-                    "-c",
-                    "copy",
-                    str(output_path),
-                ],
-                check=True,
-                timeout=600,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
+        temp_output = output_path.with_name(
+            f".{output_path.stem}-{new_id('tmp')}{output_path.suffix}"
+        )
+        needs_scale = resolution in {"720p", "1080p", "4k"} and (
+            stream_info["width"] != width or stream_info["height"] != height
+        )
+        try:
+            if needs_scale:
+                scale = (
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,"
+                    "format=yuv420p"
+                )
+                self._run_ffmpeg_cmd(
+                    [
+                        settings.ffmpeg_path,
+                        "-y",
+                        "-i",
+                        str(video_path),
+                        "-vf",
+                        scale,
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "18",
+                        "-c:a",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(temp_output),
+                    ],
+                    timeout=600,
+                    label="成片分辨率调整",
+                )
+            else:
+                self._run_ffmpeg_cmd(
+                    [
+                        settings.ffmpeg_path,
+                        "-y",
+                        "-i",
+                        str(video_path),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(temp_output),
+                    ],
+                    timeout=600,
+                    label="成片封装输出",
+                )
+            if temp_output.exists():
+                os.replace(temp_output, output_path)
+        finally:
+            temp_output.unlink(missing_ok=True)
+
+    def _raise_if_cancelled(self, job_id: str | None) -> None:
+        if not job_id:
+            return
+        with self.database.engine.connect() as connection:
+            status = connection.execute(
+                select(job.c.status).where(job.c.id == job_id)
+            ).scalar()
+        if status == "cancelled":
+            raise conflict("合成任务已取消")
 
     @staticmethod
     def _get_video_duration(video_path: Path) -> float:
@@ -1214,12 +1340,18 @@ class CompositionService:
                     "default=noprint_wrappers=1:nokey=1",
                     str(video_path),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=10,
             )
-            return float(result.stdout.strip())
+            duration = float(result.stdout.strip())
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError("时长无效")
+            return duration
         except subprocess.CalledProcessError as exc:
             error_msg = exc.stderr if exc.stderr else "未知错误"
             raise bad_request(f"获取视频时长失败: {error_msg[:200]}") from exc
@@ -1236,9 +1368,14 @@ class CompositionService:
                 .where(chapter_composition.c.chapter_id == chapter_id)
                 .order_by(chapter_composition.c.created_at.desc())
             ).first()
-
-        if record is None:
-            return None
+            if record is None:
+                return None
+            project_id = str(
+                connection.execute(
+                    select(chapter.c.project_id).where(chapter.c.id == chapter_id)
+                ).scalar()
+                or ""
+            )
 
         result = row_dict(record)
         if result is None:
@@ -1246,4 +1383,6 @@ class CompositionService:
         # 对外返回前统一脱敏，避免历史 error 中的绝对路径或敏感信息
         # 经 /composition/chapters/{id}/composition 接口泄露
         result["error"] = sanitize_error_message(result.get("error", ""))
+        if result.get("file_path") and project_id:
+            result["media_url"] = project_media_url(project_id, str(result["file_path"]))
         return result

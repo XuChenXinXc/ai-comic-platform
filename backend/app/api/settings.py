@@ -1,5 +1,6 @@
-﻿from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+﻿from typing import Any
+
+from fastapi import APIRouter, Depends
 
 from app.api.schemas import (
     CameraPolicySetting,
@@ -9,10 +10,19 @@ from app.api.schemas import (
     ImgbbKeyStatus,
     ProjectStorageSelectionResult,
     ProjectStorageSetting,
+    ProviderAllowPrivateHostsSetting,
+    ProviderAllowPrivateHostsUpdate,
+    ProviderPrivateAllowlistSetting,
+    ProviderPrivateAllowlistUpdate,
     SetImgbbKeyRequest,
 )
 from app.dependencies import get_setting_service
+from app.providers.base import (
+    set_provider_allow_private_hosts_override,
+    set_provider_private_allowlist_override,
+)
 from app.services.camera_library import SUPPORTED_POLICIES
+from app.services.net_guard import reset_dns_cache
 from app.services.setting_service import (
     SettingService,
     get_camera_policy,
@@ -28,26 +38,6 @@ from app.services.setting_service import (
 )
 
 router = APIRouter(prefix="/settings", tags=["settings"])
-
-
-# 这两个模型只服务本地 Provider 开关；api/schemas.py 不在本次改动范围内，
-# 因此就近定义在本路由模块，避免为单个开关扩大共享 schema 的改动面。
-class ProviderAllowPrivateHostsSetting(BaseModel):
-    enabled: bool
-    source: str
-
-
-class ProviderAllowPrivateHostsUpdate(BaseModel):
-    enabled: bool
-
-
-class ProviderPrivateAllowlistSetting(BaseModel):
-    hosts: list[str]
-    source: str
-
-
-class ProviderPrivateAllowlistUpdate(BaseModel):
-    hosts: list[str] | str
 
 
 @router.get("/project-storage", response_model=ProjectStorageSetting)
@@ -67,18 +57,20 @@ def select_project_storage(
     return service.select_project_storage()
 
 
+def _build_imgbb_key_status(service: SettingService) -> dict[str, Any]:
+    if get_imgbb_api_key_override(service.database):
+        return {"configured": True, "source": "database"}
+    if service.settings and service.settings.imgbb_api_key:
+        return {"configured": True, "source": "environment"}
+    return {"configured": False, "source": "default"}
+
+
 @router.get("/imgbb-key", response_model=ImgbbKeyStatus)
 def get_imgbb_key_status(
     service: SettingService = Depends(get_setting_service),
 ) -> dict:
     """查询 ImgBB Key 状态：从不返回明文，只返回是否配置与来源。"""
-    from app.config import settings
-
-    if get_imgbb_api_key_override(service.database):
-        return {"configured": True, "source": "database"}
-    if settings.imgbb_api_key:
-        return {"configured": True, "source": "environment"}
-    return {"configured": False, "source": "default"}
+    return _build_imgbb_key_status(service)
 
 
 @router.post("/imgbb-key", response_model=ImgbbKeyStatus)
@@ -86,9 +78,9 @@ def set_imgbb_key(
     body: SetImgbbKeyRequest,
     service: SettingService = Depends(get_setting_service),
 ) -> dict:
-    """保存 ImgBB Key（DPAPI/Keychain 加密）。空字符串表示清除。"""
+    """保存 ImgBB Key（Windows DPAPI 加密）。空字符串表示清除。"""
     set_imgbb_api_key(service.database, body.api_key.strip())
-    return get_imgbb_key_status(service=service)  # type: ignore[arg-type]
+    return _build_imgbb_key_status(service)
 
 
 @router.get("/camera-policy", response_model=CameraPolicySetting)
@@ -146,12 +138,10 @@ def save_provider_allow_private_hosts(
     body: ProviderAllowPrivateHostsUpdate,
     service: SettingService = Depends(get_setting_service),
 ) -> dict:
-    """保存开关。
-
-    生效无需重启：ProviderService 在每次解析/保存/测试前会把数据库值同步到
-    Provider 层；页面保存后紧接着的连接测试或生成请求即读到新值。
-    """
+    """保存开关并立即刷新运行时放行覆盖，无需等待下一次 Provider 解析。"""
     set_provider_allow_private_hosts(service.database, body.enabled)
+    set_provider_allow_private_hosts_override(body.enabled)
+    reset_dns_cache()
     return get_provider_allow_private_hosts_setting(service.database, service.settings)
 
 
@@ -185,7 +175,9 @@ def save_provider_private_allowlist(
     body: ProviderPrivateAllowlistUpdate,
     service: SettingService = Depends(get_setting_service),
 ) -> dict:
-    """保存显式白名单；空列表表示清空（不放行任何私网目标）。"""
+    """保存显式白名单；空列表表示清空（不放行任何私网目标），并即时生效。"""
     hosts = set_provider_private_allowlist(service.database, body.hosts)
+    set_provider_private_allowlist_override(hosts)
+    reset_dns_cache()
     return {"hosts": hosts, "source": "database"}
 

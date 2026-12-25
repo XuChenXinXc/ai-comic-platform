@@ -467,7 +467,20 @@ def test_compose_fails_when_bgm_from_other_project(
         "burn_subtitles": False,
         "bgm_id": bgm_id_b,
     }
-    record = service.compose_chapter(chapter_a, config, enqueue=False)
+    # 第一道防线：入队入口即校验 BGM 归属当前项目
+    with pytest.raises(ServiceError, match="BGM 不存在或不属于当前项目"):
+        service.compose_chapter(chapter_a, config, enqueue=False)
+
+    # 第二道防线：即使任务已入库，执行时仍会二次校验 BGM 归属并脱敏入库 error
+    record = service.compose_chapter(
+        chapter_a,
+        {
+            "resolution": "1080p",
+            "include_audio": False,
+            "burn_subtitles": False,
+        },
+        enqueue=False,
+    )
     monkeypatch.setattr(
         service,
         "_concat_videos",

@@ -15,13 +15,16 @@ import {
   X,
 } from "lucide-react";
 import { useEffect, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { useChapter } from "../hooks/use-chapter";
 import { isJobActive, useJobPolling } from "../hooks/use-job-polling";
 import { useProject } from "../hooks/use-project";
+import type { AppShellOutletContext } from "../hooks/use-shell-context";
 import { useTheme } from "../hooks/use-theme";
 import { cn, formatError } from "../lib/utils";
 import { ErrorBoundary } from "./error-boundary";
+import { SlidingNumber } from "./libraries/motion-primitives/sliding-number";
+import { GlassButton, GlassLens } from "./liquid-glass";
 import { TaskLoadingBar } from "./task-loading-bar";
 import { Select } from "./ui";
 
@@ -44,8 +47,22 @@ const productionSteps: ProductionStep[] = [
   { to: "/custom-shots", label: "自由制作", short: "自由", icon: PenLine },
 ];
 
+function resolveActiveStep(pathname: string): string | null {
+  for (const step of productionSteps) {
+    if (pathname === step.to || pathname.startsWith(`${step.to}/`)) {
+      return step.to;
+    }
+  }
+  if (pathname.startsWith("/asset-images")) return "/assets";
+  if (pathname.startsWith("/keyframes") || pathname.startsWith("/videos")) {
+    return "/shots";
+  }
+  return null;
+}
+
 export function AppShell() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { dark, toggle } = useTheme();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 桌面/移动导航只渲染其中一套：媒体查询类在 jsdom 中不生效，
@@ -74,13 +91,22 @@ export function AppShell() {
   const activeJobs = (jobsQuery.data || []).filter((job) =>
     isJobActive(job.status),
   ).length;
+  const activeStep = resolveActiveStep(location.pathname);
+
+  const handleSelectProject = (nextProjectId: string) => {
+    selectProject(nextProjectId);
+    if (!nextProjectId) return;
+    if (location.pathname.startsWith("/composition/")) {
+      navigate(`/composition/${nextProjectId}`);
+    } else if (location.pathname.startsWith("/audio/")) {
+      navigate("/writing");
+    }
+  };
 
   const stepTarget = (item: ProductionStep) => {
     let linkTo = item.to;
     let isDisabled = false;
-    // P0-2：无项目时一并 disabled。requiresChapter 必须同时有项目和章节，
-    // 否则旧逻辑在 activeProjectId 为空但 activeChapterId 残留时既不拼链接
-    // 也不 disabled，会落到裸 "/audio" 死链。
+    // 无项目时一并 disabled；requiresChapter 必须同时有项目和章节，避免落到裸 "/audio" 死链。
     if (item.requiresChapter) {
       if (activeProjectId && activeChapterId) {
         linkTo = `${item.to}/${activeProjectId}/${activeChapterId}`;
@@ -98,15 +124,9 @@ export function AppShell() {
     return { linkTo, isDisabled };
   };
 
-  const navItemClass = ({ isActive }: { isActive: boolean }) =>
-    cn(
-      "relative shrink-0 rounded-full px-3 py-2 text-[13px] font-medium text-black/55 transition hover:text-black",
-      "dark:text-white/50 dark:hover:text-white",
-      isActive && "text-black dark:text-white",
-    );
-
   const renderStep = (item: ProductionStep, mobile: boolean) => {
     const { linkTo, isDisabled } = stepTarget(item);
+    const Icon = item.icon;
     if (mobile) {
       return (
         <NavLink
@@ -124,19 +144,22 @@ export function AppShell() {
           }}
           className={({ isActive }) =>
             cn(
-              "rounded-2xl px-3 py-3 text-left text-sm font-semibold transition",
+              "inline-flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold transition",
               isDisabled
-                ? "cursor-not-allowed bg-black/5 text-black/30 dark:bg-white/10 dark:text-white/30"
+                ? "cursor-not-allowed bg-black/[0.04] text-black/30 dark:bg-white/[0.06] dark:text-white/30"
                 : isActive
-                  ? "bg-black text-white dark:bg-white dark:text-black"
-                  : "bg-black/5 text-ink hover:bg-black/10 dark:bg-white/10 dark:text-white dark:hover:bg-white/15",
+                  ? "bg-vermilion text-white shadow-sm"
+                  : "bg-black/[0.05] text-ink hover:bg-black/10 dark:bg-white/[0.08] dark:text-white dark:hover:bg-white/15",
             )
           }
         >
+          <Icon className="h-3.5 w-3.5 shrink-0" />
           {item.label}
         </NavLink>
       );
     }
+
+    const isSelected = activeStep === item.to;
     return (
       <NavLink
         key={item.to}
@@ -149,19 +172,25 @@ export function AppShell() {
         }}
         className={({ isActive }) =>
           cn(
-            navItemClass({ isActive }),
+            "relative inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[13px] font-semibold whitespace-nowrap transition-colors duration-200 select-none 2xl:px-3 [[data-glass-moving]_&]:transition-none",
+            isSelected || isActive
+              ? "text-ink dark:text-white [[data-glass-traveling]_&]:text-muted"
+              : "text-muted hover:text-ink dark:hover:text-white",
             isDisabled && "pointer-events-none opacity-40",
           )
         }
       >
-        {({ isActive }) => (
-          <>
-            {item.label}
-            {isActive ? (
-              <span className="absolute -bottom-2.5 left-1/2 h-[2px] w-5 -translate-x-1/2 rounded-full bg-vermilion" />
-            ) : null}
-          </>
-        )}
+        {isSelected ? (
+          <span
+            aria-hidden="true"
+            data-glass-highlight=""
+            className="absolute inset-0 rounded-full bg-paper shadow-sm dark:bg-[#1E2534] [[data-glass-moving]_&]:opacity-0"
+          />
+        ) : null}
+        <Icon className="relative z-20 h-3.5 w-3.5 shrink-0 opacity-80" />
+        {/* 1024px~1535px 桌面使用短文案，确保 7 步主导航完整可见无裁切；aria-label 保持完整语义 */}
+        <span className="relative z-20 2xl:hidden">{item.short}</span>
+        <span className="relative z-20 hidden 2xl:inline">{item.label}</span>
       </NavLink>
     );
   };
@@ -172,7 +201,7 @@ export function AppShell() {
         <div className="mx-auto flex h-[68px] max-w-[1440px] items-center gap-3 px-5 lg:gap-4 lg:px-8">
           <button
             type="button"
-            className="mr-1 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-black/5 bg-white/70 text-black lg:hidden dark:border-white/10 dark:bg-white/10 dark:text-white"
+            className="mr-1 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-black/10 bg-paper/80 text-ink lg:hidden dark:border-white/10 dark:bg-white/10 dark:text-white"
             aria-label="打开导航"
             onClick={() => setMobileMenuOpen((value) => !value)}
           >
@@ -181,22 +210,31 @@ export function AppShell() {
 
           <NavLink
             to="/project"
-            className="min-w-[88px] shrink-0"
+            className="flex min-w-[92px] shrink-0 items-center gap-2.5"
             onClick={() => setMobileMenuOpen(false)}
           >
-            <span className="text-[21px] font-semibold tracking-[-0.035em]">
+            <span
+              aria-hidden="true"
+              className="flex h-7 w-7 items-center justify-center rounded-xl bg-vermilion text-xs font-bold text-white shadow-sm"
+            >
+              漫
+            </span>
+            <span className="text-[19px] font-semibold tracking-[-0.035em] text-ink">
               漫制局
             </span>
           </NavLink>
 
           {isDesktop ? (
             <nav
-              className="nav-scroll hidden min-w-0 flex-1 overflow-x-auto lg:flex"
+              className="nav-scroll hidden min-w-0 flex-1 overflow-x-auto py-1 lg:flex"
               aria-label="生产步骤导航"
             >
-              {/* mx-auto：内容放得下时居中，放不下时左对齐且可横向滚动，
-                  避免 justify-center 溢出后左侧不可达（点击被 Logo 遮挡）。 */}
-              <div className="mx-auto flex items-center gap-1">
+              {/* 00 liquid-glass 底座：液态折射滑块承托 7 步主导航 */}
+              <div
+                data-glass-host=""
+                className="relative isolate mx-auto inline-flex items-center gap-0.5 rounded-full border border-black/[0.06] bg-black/[0.045] p-1 dark:border-white/[0.08] dark:bg-white/[0.07]"
+              >
+                <GlassLens value={activeStep} orientation="horizontal" />
                 {productionSteps.map((item) => renderStep(item, false))}
               </div>
             </nav>
@@ -207,8 +245,8 @@ export function AppShell() {
               <Select
                 aria-label="选择项目"
                 value={activeProjectId}
-                onChange={(event) => selectProject(event.target.value)}
-                className="h-10 max-w-[200px] rounded-full border-black/10 bg-white/70 text-[13px] shadow-sm hover:border-black/25 dark:border-white/15 dark:bg-white/10 dark:text-white"
+                onChange={(event) => handleSelectProject(event.target.value)}
+                className="h-9 max-w-[152px] rounded-full border-black/10 bg-paper/85 text-[13px] shadow-sm hover:border-vermilion/35 2xl:max-w-[188px] dark:border-white/12 dark:bg-white/[0.07] dark:text-white"
               >
                 {!projects.length ? <option value="">尚无项目</option> : null}
                 {projects.map((project) => (
@@ -217,14 +255,16 @@ export function AppShell() {
                   </option>
                 ))}
               </Select>
-              <button
-                type="button"
-                className="pill inline-flex h-10 items-center gap-1.5 rounded-full border border-black/10 bg-white px-3 text-[13px] font-medium shadow-sm hover:bg-black hover:text-white dark:border-white/15 dark:bg-white/10 dark:hover:bg-white dark:hover:text-black"
+              <GlassButton
+                size="sm"
+                material="clear"
+                pull={false}
+                className="h-9 px-3.5 text-[13px] font-semibold"
                 onClick={() => navigate("/project?create=1")}
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-3.5 w-3.5" />
                 新建
-              </button>
+              </GlassButton>
             </div>
 
             <NavLink
@@ -234,12 +274,18 @@ export function AppShell() {
                   ? `任务中心，${activeJobs} 个任务进行中`
                   : "任务中心"
               }
-              className="pill relative hidden h-10 items-center gap-2 rounded-full border border-black/10 bg-white px-4 text-[13px] font-medium shadow-sm hover:bg-black hover:text-white md:inline-flex dark:border-white/15 dark:bg-white/10 dark:hover:bg-white dark:hover:text-black"
+              className={({ isActive }) =>
+                cn(
+                  "pill relative hidden h-9 items-center gap-2 rounded-full border border-black/10 bg-paper/90 px-3.5 text-[13px] font-semibold text-ink shadow-sm hover:border-vermilion/40 hover:text-vermilion md:inline-flex dark:border-white/12 dark:bg-white/[0.07] dark:text-white dark:hover:border-vermilion/50",
+                  isActive &&
+                    "border-vermilion/40 bg-vermilion text-white hover:text-white dark:border-vermilion/60 dark:bg-vermilion",
+                )
+              }
             >
               任务中心
               {activeJobs ? (
-                <span className="badge-pop inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 text-[11px] font-semibold text-white">
-                  {activeJobs}
+                <span className="badge-pop inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1.5 font-mono text-[11px] font-semibold text-white">
+                  <SlidingNumber value={activeJobs} />
                 </span>
               ) : null}
             </NavLink>
@@ -250,13 +296,14 @@ export function AppShell() {
               title="接口配置"
               className={({ isActive }) =>
                 cn(
-                  "pill hidden h-10 w-10 items-center justify-center rounded-full border border-black/10 bg-white shadow-sm hover:bg-black hover:text-white xl:inline-flex xl:w-auto xl:gap-2 xl:px-3 dark:border-white/15 dark:bg-white/10 dark:hover:bg-white dark:hover:text-black",
-                  isActive && "bg-black text-white dark:bg-white dark:text-black",
+                  "pill hidden h-9 w-9 items-center justify-center rounded-full border border-black/10 bg-paper/90 text-ink shadow-sm hover:border-vermilion/40 hover:text-vermilion lg:inline-flex 2xl:w-auto 2xl:gap-1.5 2xl:px-3 dark:border-white/12 dark:bg-white/[0.07] dark:text-white",
+                  isActive &&
+                    "border-vermilion/40 bg-vermilion text-white hover:text-white dark:border-vermilion/60 dark:bg-vermilion",
                 )
               }
             >
               <Settings2 className="h-4 w-4" />
-              <span className="hidden text-[13px] font-medium xl:inline">
+              <span className="hidden text-[13px] font-medium 2xl:inline">
                 接口配置
               </span>
             </NavLink>
@@ -267,37 +314,38 @@ export function AppShell() {
               title="平台设置"
               className={({ isActive }) =>
                 cn(
-                  "pill hidden h-10 w-10 items-center justify-center rounded-full border border-black/10 bg-white shadow-sm hover:bg-black hover:text-white xl:inline-flex xl:w-auto xl:gap-2 xl:px-3 dark:border-white/15 dark:bg-white/10 dark:hover:bg-white dark:hover:text-black",
-                  isActive && "bg-black text-white dark:bg-white dark:text-black",
+                  "pill hidden h-9 w-9 items-center justify-center rounded-full border border-black/10 bg-paper/90 text-ink shadow-sm hover:border-vermilion/40 hover:text-vermilion lg:inline-flex 2xl:w-auto 2xl:gap-1.5 2xl:px-3 dark:border-white/12 dark:bg-white/[0.07] dark:text-white",
+                  isActive &&
+                    "border-vermilion/40 bg-vermilion text-white hover:text-white dark:border-vermilion/60 dark:bg-vermilion",
                 )
               }
             >
               <FolderCog className="h-4 w-4" />
-              <span className="hidden text-[13px] font-medium xl:inline">
+              <span className="hidden text-[13px] font-medium 2xl:inline">
                 平台设置
               </span>
             </NavLink>
 
             <button
               type="button"
-              className="pill inline-flex h-10 w-10 items-center justify-center rounded-full border border-black/10 bg-white shadow-sm hover:bg-black hover:text-white dark:border-white/15 dark:bg-white/10 dark:hover:bg-white dark:hover:text-black"
+              className="pill inline-flex h-9 w-9 items-center justify-center rounded-full border border-black/10 bg-paper/90 text-ink shadow-sm hover:border-vermilion/40 hover:text-vermilion dark:border-white/12 dark:bg-white/[0.07] dark:text-white"
               aria-label="切换明暗主题"
               onClick={toggle}
             >
-              {dark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
         </div>
 
         {mobileMenuOpen ? (
-          <div className="border-t border-black/5 px-5 py-4 lg:hidden dark:border-white/10">
+          <div className="border-t border-black/[0.06] px-5 py-4 lg:hidden dark:border-white/10">
             <div className="grid grid-cols-1 gap-2">
               <div className="flex items-center gap-2">
                 <Select
                   aria-label="选择项目"
                   value={activeProjectId}
-                  onChange={(event) => selectProject(event.target.value)}
-                  className="h-10 flex-1 rounded-full border-black/10 bg-white/70 text-[13px] shadow-sm dark:border-white/15 dark:bg-white/10 dark:text-white"
+                  onChange={(event) => handleSelectProject(event.target.value)}
+                  className="h-10 flex-1 rounded-full border-black/10 bg-paper/85 text-[13px] shadow-sm dark:border-white/15 dark:bg-white/10 dark:text-white"
                 >
                   {!projects.length ? <option value="">尚无项目</option> : null}
                   {projects.map((project) => (
@@ -308,7 +356,7 @@ export function AppShell() {
                 </Select>
                 <button
                   type="button"
-                  className="rounded-full border border-black/10 px-3 py-2.5 text-[13px] font-medium dark:border-white/15"
+                  className="rounded-full border border-black/10 px-3.5 py-2.5 text-[13px] font-semibold dark:border-white/15"
                   onClick={() => {
                     setMobileMenuOpen(false);
                     navigate("/project?create=1");
@@ -319,7 +367,7 @@ export function AppShell() {
               </div>
             </div>
             {activeProject ? (
-              <p className="mt-3 truncate text-xs text-muted">
+              <p className="mt-3 truncate font-mono text-xs text-muted">
                 小说修订 R{activeProject.source_revision}
               </p>
             ) : null}
@@ -333,7 +381,7 @@ export function AppShell() {
         {!isDesktop ? (
           <div className="lg:hidden">
             <nav
-              className="nav-scroll flex items-center gap-1 overflow-x-auto px-4 py-2"
+              className="nav-scroll flex items-center gap-1.5 overflow-x-auto px-4 py-2"
               aria-label="生产步骤导航"
             >
               {productionSteps.map((item) => renderStep(item, true))}
@@ -341,21 +389,21 @@ export function AppShell() {
             <div className="grid grid-cols-3 gap-2 px-4 pb-3">
               <NavLink
                 to="/jobs"
-                className="rounded-2xl border border-black/10 px-3 py-2.5 text-center text-[13px] font-medium dark:border-white/15"
+                className="rounded-full border border-black/10 px-3 py-2 text-center text-xs font-semibold dark:border-white/15"
                 onClick={() => setMobileMenuOpen(false)}
               >
                 任务中心
               </NavLink>
               <NavLink
                 to="/providers"
-                className="rounded-2xl border border-black/10 px-3 py-2.5 text-center text-[13px] font-medium dark:border-white/15"
+                className="rounded-full border border-black/10 px-3 py-2 text-center text-xs font-semibold dark:border-white/15"
                 onClick={() => setMobileMenuOpen(false)}
               >
                 接口配置
               </NavLink>
               <NavLink
                 to="/settings"
-                className="rounded-2xl border border-black/10 px-3 py-2.5 text-center text-[13px] font-medium dark:border-white/15"
+                className="rounded-full border border-black/10 px-3 py-2 text-center text-xs font-semibold dark:border-white/15"
                 onClick={() => setMobileMenuOpen(false)}
               >
                 平台设置
@@ -368,12 +416,15 @@ export function AppShell() {
       <main className="min-w-0">
         <div className="mx-auto w-full max-w-[1440px] px-5 py-6 lg:px-8 lg:py-8">
           <TaskLoadingBar jobs={jobsQuery.data || []} />
-          <ErrorBoundary moduleName="当前页面">
-            <Outlet />
+          <ErrorBoundary key={location.pathname} moduleName="当前页面">
+            <Outlet
+              context={
+                { hasGlobalBorderBeam: activeJobs > 0 } satisfies AppShellOutletContext
+              }
+            />
           </ErrorBoundary>
         </div>
       </main>
     </div>
   );
 }
-

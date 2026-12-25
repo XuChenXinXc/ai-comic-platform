@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import subprocess
 import tempfile
 import threading
@@ -25,8 +26,11 @@ from app.schemas import (
     ProviderPollResult,
     ProviderSubmission,
     ScreenplayOutput,
+    ShotBeatPlanOutput,
     ShotExtractionOutput,
     ShotImagePromptOutput,
+    ShotReviewPatchOutput,
+    ShotStagingOutput,
     ShotVideoPromptOptimizeOutput,
     ShotVideoPromptOutput,
     StoryReviewOutput,
@@ -76,6 +80,9 @@ def _resolve_workspace_path(value: str, *, label: str) -> Path:
 
 
 class MockTextProvider:
+    supports_staged_extraction = True
+    supports_review_patch = True
+
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
 
@@ -243,6 +250,111 @@ class MockTextProvider:
                 "consistency_keywords": ["固定轮廓", "固定配色", "固定服装"],
                 "composition": "居中全身，纯净背景",
             }
+        if schema is ShotBeatPlanOutput:
+            coverage_refs = self._extract_prompt_coverage_refs(user_prompt)
+            source_scene = self._extract_prompt_scene(user_prompt)
+            scene_no = int((source_scene or {}).get("scene_no") or 1)
+            scene_name = str((source_scene or {}).get("scene_name") or "主要场景")
+            source_action = str(
+                (source_scene or {}).get("action") or "主角向前走两步并停下观察。"
+            )
+            source_dialogue = (
+                source_scene.get("dialogue", [])
+                if isinstance(source_scene, dict)
+                and isinstance(source_scene.get("dialogue"), list)
+                else []
+            )
+            source_narration = "\n".join(
+                str(item).strip()
+                for item in ((source_scene or {}).get("narration") or [])
+                if str(item).strip()
+            )
+            transition = str(
+                (source_scene or {}).get("transition_to_next") or "视线转向画外"
+            ).strip()
+            return {
+                "shots": [
+                    {
+                        "shot_no": 1,
+                        "scene_no": scene_no,
+                        "scene_name": scene_name,
+                        "coverage_refs": coverage_refs,
+                        "dialogue_refs": [],
+                        "dialogue": source_dialogue,
+                        "narration": source_narration,
+                        "start_state": "主角站在入口",
+                        "action": source_action,
+                        "end_state": "主角停在画面中央",
+                        "next_hook": transition,
+                        "transition_from_prev": "scene_change",
+                        "duration_sec": 6,
+                    }
+                ]
+            }
+        if schema is ShotStagingOutput:
+            catalog = self._extract_prompt_catalog(user_prompt)
+            beats = self._extract_prompt_beats(user_prompt)
+            char_names = [
+                str(item["name"])
+                for item in catalog
+                if item.get("asset_type") == "character" and item.get("name")
+            ]
+            prop_names = [
+                str(item["name"])
+                for item in catalog
+                if item.get("asset_type") == "prop" and item.get("name")
+            ]
+            declared_props = self._extract_prompt_declared_props(user_prompt)
+            stagings: list[dict[str, Any]] = []
+            for idx, beat in enumerate(beats or [{"shot_no": 1, "action": ""}], start=1):
+                shot_no = int(beat.get("shot_no") or idx)
+                action_text = str(beat.get("action") or "")
+                start_text = str(beat.get("start_state") or "")
+                visible_text = f"{start_text} {action_text}"
+                matched_chars = [
+                    name for name in char_names if name in visible_text
+                ] or (char_names[:1] if char_names else ["主角"])
+                matched_props = [
+                    name for name in prop_names if name in visible_text
+                ]
+                if idx == 1:
+                    for name in declared_props:
+                        if name in prop_names and name not in matched_props:
+                            matched_props.append(name)
+                stagings.append(
+                    {
+                        "shot_no": shot_no,
+                        "character_names": matched_chars,
+                        "off_screen_characters": [],
+                        "positions": [
+                            {"character": name, "position": "画面左侧"}
+                            for name in matched_chars
+                        ],
+                        "expressions": [
+                            {"character": name, "expression": "谨慎"}
+                            for name in matched_chars
+                        ],
+                        "prop_names": matched_props,
+                        "missing_assets": [],
+                        "shot_type": "中景",
+                        "camera_angle": "平视",
+                        "camera_move": "缓慢推进",
+                    }
+                )
+            return {"stagings": stagings}
+        if schema is ShotReviewPatchOutput:
+            ref_match = re.search(r"shot:\d+", user_prompt)
+            target_ref = ref_match.group(0) if ref_match else "shot:1"
+            return {
+                "patches": [
+                    {
+                        "shot_ref": target_ref,
+                        "changed_fields": ["next_hook"],
+                        "reason": "按复核意见收敛局部衔接描述",
+                        "next_hook": "承接下一镜",
+                    }
+                ]
+            }
         if schema is ShotExtractionOutput:
             catalog: list[dict[str, Any]] = []
             source_dialogue: list[dict[str, Any]] = []
@@ -394,9 +506,15 @@ class MockTextProvider:
                 "negative_prompt": "新增人物，服装漂移，肢体变形，镜头抖动",
             }
         if schema is ShotVideoPromptOptimizeOutput:
+            # 保留原始提示词中的 @ImageN 引用，与真实优化协议保持一致
+            original_section = user_prompt.split("当前视频提示词：", 1)[-1]
+            ref_tokens = list(dict.fromkeys(re.findall(r"@Image\d+", original_section)))
+            ref_prefix = (
+                f"以{'、'.join(ref_tokens)}为视觉基准，" if ref_tokens else ""
+            )
             return {
                 "prompt": (
-                    "主角先向前走，随后停下观察，接近结尾时视线转向画外。"
+                    f"{ref_prefix}主角先向前走，随后停下观察，接近结尾时视线转向画外。"
                     "机位固定，画面变化由人物动作推动。"
                 ),
             }
@@ -408,7 +526,132 @@ class MockTextProvider:
                 "style_violation": False,
                 "issues": [],
             }
+        if schema.__name__ == "ShotQualityFixOutput":
+            return {
+                "duration_sec": 6,
+                "action": "主角稳定站立并完成关键动作。",
+                "start_state": "主角站在画面中央。",
+                "end_state": "主角停稳并望向画外。",
+                "video_prompt": "0-3秒主角完成主要动作；3-6秒停顿稳定。",
+            }
         return self._generic_model_payload(schema)
+
+    @staticmethod
+    def _extract_prompt_coverage_items(user_prompt: str) -> list[dict[str, Any]]:
+        for marker in (
+            "本场剧情覆盖节拍（权威原文，每项至少由一个分镜的 coverage_refs 引用）：\n",
+            "本场剧情覆盖节拍（每项都必须由至少一个分镜的 coverage_refs 引用）：\n",
+        ):
+            if marker in user_prompt:
+                tail = user_prompt.split(marker, 1)[1]
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+                    if isinstance(parsed, list):
+                        return [item for item in parsed if isinstance(item, dict)]
+                except json.JSONDecodeError:
+                    return []
+        return []
+
+    @classmethod
+    def _extract_prompt_coverage_refs(cls, user_prompt: str) -> list[str]:
+        return [
+            str(item.get("ref"))
+            for item in cls._extract_prompt_coverage_items(user_prompt)
+            if item.get("ref")
+        ]
+
+    @staticmethod
+    def _extract_prompt_catalog(user_prompt: str) -> list[dict[str, Any]]:
+        for marker in (
+            "本场可用素材目录（不含数据库 ID，只按名称选择）：\n",
+            "本场可用素材目录：\n",
+        ):
+            if marker in user_prompt:
+                tail = user_prompt.split(marker, 1)[1]
+                try:
+                    parsed, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+                    if isinstance(parsed, list):
+                        return [item for item in parsed if isinstance(item, dict)]
+                except json.JSONDecodeError:
+                    return []
+        return []
+
+    @classmethod
+    def _extract_prompt_scene(cls, user_prompt: str) -> dict[str, Any] | None:
+        marker = "来源内容：\n"
+        if marker in user_prompt:
+            tail = user_prompt.rsplit(marker, 1)[1]
+            try:
+                parsed, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+                if isinstance(parsed, dict):
+                    scene = parsed.get("scene")
+                    if isinstance(scene, dict):
+                        return scene
+            except json.JSONDecodeError:
+                return None
+        meta_marker = "本场元信息：\n"
+        if meta_marker not in user_prompt:
+            return None
+        tail = user_prompt.split(meta_marker, 1)[1]
+        try:
+            meta, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(meta, dict):
+            return None
+        coverage_items = cls._extract_prompt_coverage_items(user_prompt)
+        actions = [
+            str(item.get("text") or "").strip()
+            for item in coverage_items
+            if item.get("kind") == "action" and str(item.get("text") or "").strip()
+        ]
+        dialogues: list[dict[str, str]] = []
+        for item in coverage_items:
+            if item.get("kind") != "dialogue":
+                continue
+            text = str(item.get("text") or "").strip()
+            if "：" in text:
+                sp, line = text.split("：", 1)
+                dialogues.append({"speaker": sp.strip(), "text": line.strip()})
+        narrations = [
+            str(item.get("text") or "").strip()
+            for item in coverage_items
+            if item.get("kind") == "narration" and str(item.get("text") or "").strip()
+        ]
+        return {
+            **meta,
+            "action": "".join(actions),
+            "dialogue": dialogues,
+            "narration": narrations,
+        }
+
+    @staticmethod
+    def _extract_prompt_declared_props(user_prompt: str) -> list[str]:
+        marker = "剧本本场声明关键道具："
+        if marker not in user_prompt:
+            return []
+        tail = user_prompt.split(marker, 1)[1]
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+            if isinstance(parsed, list):
+                return [str(item).strip() for item in parsed if str(item).strip()]
+        except json.JSONDecodeError:
+            return []
+        return []
+
+    @staticmethod
+    def _extract_prompt_beats(user_prompt: str) -> list[dict[str, Any]]:
+        marker = "【已冻结的本场逐镜剧情骨架（只读，禁止改写剧情）】\n"
+        if marker not in user_prompt:
+            return []
+        tail = user_prompt.split(marker, 1)[1]
+        try:
+            parsed, _ = json.JSONDecoder().raw_decode(tail.lstrip())
+            if isinstance(parsed, list):
+                return [item for item in parsed if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            return []
+        return []
 
     def _generic_model_payload(self, schema: type[BaseModel]) -> dict[str, Any]:
         return {
@@ -537,7 +780,9 @@ class MockVideoProvider:
         input_image: dict[str, Any],
         duration_sec: float,
         params: dict[str, Any],
+        audio_files: list[Path] | None = None,
     ) -> ProviderSubmission:
+        del audio_files
         if duration_sec <= 0:
             raise ProviderError("视频时长必须大于 0")
         if duration_sec > _MAX_MOCK_VIDEO_DURATION_SEC:
@@ -710,60 +955,14 @@ class MockTTSProvider:
         在真实场景中，这里会调用 TTS API 生成语音。
         Mock 实现返回一个极小的静音 MP3 文件。
         """
-        await asyncio.sleep(0.1)  # 模拟网络延迟
+        if not str(text or "").strip():
+            raise ProviderError("文本内容为空")
+        await asyncio.sleep(0.05)  # 模拟网络延迟
 
-        # 生成一个简单的静音 MP3（44 字节的最小 MP3 文件）
-        # 这只是一个占位符，实际使用时应该生成真实的音频
-        silent_mp3 = bytes(
-            [
-                0xFF,
-                0xFB,
-                0x90,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00,
-            ]
-        )
-
-        return silent_mp3
+        # 生成 4 帧合法 MPEG-1 Layer III 128kbps 44.1kHz 静音帧（每帧 417 字节），
+        # 确保可被 ffprobe/ffmpeg 正确解析为有效音频流。
+        silent_frame = bytes([0xFF, 0xFB, 0x90, 0x00]) + bytes(413)
+        return silent_frame * 4
 
     def supports_voice(self, voice_id: str) -> bool:
         """Mock provider 支持任意音色"""

@@ -257,3 +257,198 @@ def test_concurrent_enqueue_of_same_job_never_raises_and_executes_once(
 
     assert errors == []
     assert call_count == 1
+
+
+def test_dependent_job_wakes_up_and_completes_after_upstream(tmp_path: Path) -> None:
+    """上游完成后 _enqueue_ready_dependents 正确解码 depends_on_json 并唤醒下游。"""
+    database, repository = _repository(tmp_path)
+    runner = JobRunner(repository, {"text": 1, "image": 1, "video": 1})
+    order: list[str] = []
+
+    def handler(record: dict[str, Any]) -> dict[str, Any]:
+        order.append(str(record["input_data"].get("step") or ""))
+        return {"step": record["input_data"].get("step")}
+
+    runner.register_handler("analyze_novel", handler)
+    upstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            input_data={"step": "upstream"},
+        )
+    )
+    downstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            depends_on=[upstream["id"]],
+            input_data={"step": "downstream"},
+        )
+    )
+    try:
+        # 下游先尝试入队，应因依赖未完成保持 queued
+        assert runner.enqueue(downstream["id"]) is False
+        assert runner.enqueue(upstream["id"]) is True
+        completed_down = _wait_for_status(repository, downstream["id"], "completed")
+        assert completed_down["result_data"] == {"step": "downstream"}
+        assert order == ["upstream", "downstream"]
+    finally:
+        runner.shutdown()
+        database.dispose()
+
+
+def test_interrupted_upstream_keeps_downstream_queued_and_wakes_on_retry(
+    tmp_path: Path,
+) -> None:
+    """上游 interrupted 时下游保持 queued，上游重试完成后自动唤醒下游。"""
+    from app.jobs.recovery import recover_jobs
+
+    database, repository = _repository(tmp_path)
+    runner = JobRunner(repository, {"text": 1, "image": 1, "video": 1})
+    attempts = {"upstream": 0}
+
+    def handler(record: dict[str, Any]) -> dict[str, Any]:
+        step = str(record["input_data"].get("step") or "")
+        if step == "upstream":
+            attempts["upstream"] += 1
+            if attempts["upstream"] == 1:
+                return {"status": "interrupted", "error": "模拟服务重启中断"}
+        return {"step": step}
+
+    runner.register_handler("analyze_novel", handler)
+    upstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            input_data={"step": "upstream"},
+        )
+    )
+    downstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            depends_on=[upstream["id"]],
+            input_data={"step": "downstream"},
+        )
+    )
+    try:
+        runner.enqueue(upstream["id"])
+        _wait_for_status(repository, upstream["id"], "interrupted")
+        assert repository.require(downstream["id"])["status"] == "queued"
+        assert runner.enqueue(downstream["id"]) is False
+        assert repository.require(downstream["id"])["status"] == "queued"
+        # 启动恢复也不得把依赖 interrupted 上游的下游直接标 failed
+        recover_jobs(repository)
+        assert repository.require(downstream["id"])["status"] == "queued"
+
+        # 重试上游成功后自动唤醒下游
+        repository.retry(upstream["id"])
+        runner.enqueue(upstream["id"])
+        completed_down = _wait_for_status(repository, downstream["id"], "completed")
+        assert completed_down["result_data"] == {"step": "downstream"}
+    finally:
+        runner.shutdown()
+        database.dispose()
+
+
+def test_cancel_and_recover_composition_job_unlocks_chapter_composition(
+    tmp_path: Path,
+) -> None:
+    """取消或恢复中断合成任务后，chapter_composition 状态释放，允许再次发起合成。"""
+    from sqlalchemy import select, update
+
+    from app.jobs.recovery import recover_jobs
+    from app.models.tables import chapter, chapter_composition
+    from app.services.composition_service import CompositionService
+    from app.services.job_service import JobService
+
+    database, repository = _repository(tmp_path)
+    now = utc_now()
+    chapter_id = "chapter-comp-1"
+    with database.engine.begin() as conn:
+        conn.execute(
+            insert(chapter).values(
+                id=chapter_id,
+                project_id="project-1",
+                chapter_no=1,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    runner = JobRunner(repository, {"text": 1, "image": 1, "video": 1})
+    jobs = JobService(database, repository=repository, runner=runner)
+    composition = CompositionService(database, jobs)
+    try:
+        first = composition.compose_chapter(chapter_id, {"resolution": "1080p"}, enqueue=False)
+        jobs.cancel(first["job_id"])
+        with database.engine.connect() as conn:
+            first_row = conn.execute(
+                select(chapter_composition.c.status).where(
+                    chapter_composition.c.id == first["id"]
+                )
+            ).scalar_one()
+        assert first_row == "failed"
+
+        # 取消后可以重新发起合成
+        second = composition.compose_chapter(chapter_id, {"resolution": "1080p"}, enqueue=False)
+        with database.engine.begin() as conn:
+            conn.execute(
+                update(job_table := __import__("app.models.tables", fromlist=["job"]).job)
+                .where(job_table.c.id == second["job_id"])
+                .values(status="running")
+            )
+        recover_jobs(repository)
+        with database.engine.connect() as conn:
+            second_row = conn.execute(
+                select(chapter_composition.c.status).where(
+                    chapter_composition.c.id == second["id"]
+                )
+            ).scalar_one()
+        assert repository.require(second["job_id"])["status"] == "interrupted"
+        assert second_row == "failed"
+
+        third = composition.compose_chapter(chapter_id, {"resolution": "1080p"}, enqueue=False)
+        assert third["status"] == "pending"
+    finally:
+        runner.shutdown()
+        database.dispose()
+
+
+def test_cancelled_complete_race_does_not_wake_dependents(tmp_path: Path) -> None:
+    """complete() 返回 cancelled（并发取消竞态）时，不应唤醒下游依赖任务。"""
+    database, repository = _repository(tmp_path)
+    runner = JobRunner(repository, {"text": 1, "image": 1, "video": 1})
+    called: list[str] = []
+
+    def handler(record: dict[str, Any]) -> dict[str, Any]:
+        called.append(str(record["input_data"].get("step") or ""))
+        if record["input_data"].get("step") == "upstream":
+            # 在返回结果并完成前并发取消，模拟竞态
+            repository.cancel(record["id"])
+        return {"ok": True}
+
+    runner.register_handler("analyze_novel", handler)
+    upstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            input_data={"step": "upstream"},
+        )
+    )
+    downstream = repository.create_job(
+        JobCreate(
+            project_id="project-1",
+            job_type="analyze_novel",
+            depends_on=[upstream["id"]],
+            input_data={"step": "downstream"},
+        )
+    )
+    try:
+        runner.enqueue(upstream["id"])
+        _wait_for_status(repository, upstream["id"], "cancelled")
+        time.sleep(0.05)
+        assert repository.require(downstream["id"])["status"] == "queued"
+        assert called == ["upstream"]
+    finally:
+        runner.shutdown()
+        database.dispose()

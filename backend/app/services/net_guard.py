@@ -17,6 +17,8 @@ import threading
 import time
 from urllib.parse import urlparse
 
+from urllib3.util import parse_url as _urllib3_parse_url
+
 # 拒绝原因码。
 NO_HOST = "no_host"
 LOCAL_HOSTNAME = "local_hostname"
@@ -38,8 +40,8 @@ _RESERVED_TEST_SUFFIXES = (".test", ".example", ".invalid")
 _NUMERIC_HOSTNAME = re.compile(r"^[0-9.]+$")
 
 # DNS 预检结果缓存：inspect_target_host 在每次 Provider 构造时都会被调用，
-# 同步 getaddrinfo 会阻塞 Job worker；用短 TTL 有界缓存吸收重复解析。
-_DNS_CACHE_TTL_SEC = 60.0
+# 同步 getaddrinfo 会阻塞 Job worker；使用极短 TTL 吸收瞬间并发同时缩小 DNS 重绑定窗口。
+_DNS_CACHE_TTL_SEC = 5.0
 _DNS_CACHE_MAX_ENTRIES = 512
 _dns_cache: dict[str, tuple[float, tuple[str, ...] | None]] = {}
 _dns_cache_lock = threading.Lock()
@@ -66,15 +68,40 @@ def _ip_literal(hostname: str) -> _IPAddress | None:
     return ipaddress.ip_address(struct.unpack("!I", packed)[0])
 
 
+_IPV6_TRANSITION_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+    ipaddress.IPv6Network("::/96"),
+    ipaddress.IPv6Network("::ffff:0:0/96"),
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),
+)
+
+
+def _embedded_ipv4_candidates(address: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    embedded: list[ipaddress.IPv4Address] = []
+    if address.ipv4_mapped is not None:
+        embedded.append(address.ipv4_mapped)
+    if address.sixtofour is not None:
+        embedded.append(address.sixtofour)
+    if address.teredo is not None:
+        embedded.extend(address.teredo)
+    if any(address in network for network in _IPV6_TRANSITION_NETWORKS) and int(address) > 1:
+        embedded.append(ipaddress.IPv4Address(int(address) & 0xFFFFFFFF))
+    return embedded
+
+
 def _is_blocked_address(address: _IPAddress) -> bool:
-    return not address.is_global or address.is_unspecified or address.is_multicast
+    if not address.is_global or address.is_unspecified or address.is_multicast:
+        return True
+    if isinstance(address, ipaddress.IPv6Address):
+        for candidate in _embedded_ipv4_candidates(address):
+            if _is_blocked_address(candidate):
+                return True
+    return False
 
 
 def _resolve_hostname(hostname: str) -> tuple[str, ...] | None:
-    """带 TTL 的进程内 DNS 解析缓存；``None`` 表示解析失败（放行交给网络层）。
-
-    缓存只用于性能优化：满额时整体清空，保证内存有界，不引入淘汰复杂度。
-    """
+    """带 TTL 的进程内 DNS 解析缓存；``None`` 表示解析失败（不缓存，交网络层）。"""
     now = time.monotonic()
     with _dns_cache_lock:
         cached = _dns_cache.get(hostname)
@@ -83,9 +110,8 @@ def _resolve_hostname(hostname: str) -> tuple[str, ...] | None:
     try:
         addrinfo = socket.getaddrinfo(hostname, None)
     except (socket.gaierror, OSError):
-        addresses: tuple[str, ...] | None = None
-    else:
-        addresses = tuple(str(entry[4][0]) for entry in addrinfo)
+        return None
+    addresses = tuple(str(entry[4][0]) for entry in addrinfo)
     with _dns_cache_lock:
         if len(_dns_cache) >= _DNS_CACHE_MAX_ENTRIES and hostname not in _dns_cache:
             _dns_cache.clear()
@@ -115,8 +141,17 @@ def inspect_target_host(
     ``allow_reserved_test_hosts=True`` 仅在测试上下文中使用：跳过 RFC 2606
     保留域名的 DNS 预检，避免测试环境的假解析或解析超时；生产默认同样预检。
     """
-    hostname = (urlparse(str(url)).hostname or "").strip("[]").lower().rstrip(".")
-    if not hostname:
+    raw_url = str(url)
+    # 拒绝反斜杠与控制字符：urlparse 不将 `\` 视作路径分隔符，而 urllib3 会规范化为 `/`
+    # 并执行 `..` 路径归约，存在解析器差异导致的 SSRF 绕过风险。
+    if "\\" in raw_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
+        return (NO_HOST, "")
+    try:
+        hostname = (urlparse(raw_url).hostname or "").strip("[]").lower().rstrip(".")
+        urllib3_host = (_urllib3_parse_url(raw_url).host or "").strip("[]").lower().rstrip(".")
+    except Exception:  # noqa: BLE001 — 包含 urllib3 LocationParseError 与 ValueError
+        return (NO_HOST, "")
+    if not hostname or hostname != urllib3_host:
         return (NO_HOST, "")
 
     if hostname in _LOCAL_HOSTNAMES or hostname.endswith(_LOCAL_HOSTNAME_SUFFIXES):

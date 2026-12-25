@@ -7,7 +7,8 @@ import { api, mediaUrl, queryKeys } from "../api/client";
 import { MediaVersions } from "../components/media-versions";
 import { ErrorState, LoadingState } from "../components/status";
 import { Button, Modal, Textarea } from "../components/ui";
-import { formatError, parseJson } from "../lib/utils";
+import { useInViewOnce } from "../hooks/use-in-view-once";
+import { formatError, makeDownloadName, parseJson } from "../lib/utils";
 import type { Asset, MediaVersion } from "../types/api";
 
 const visualProfileFields: Record<Asset["asset_type"], string[]> = {
@@ -47,7 +48,9 @@ function hasVisualValue(value: unknown): boolean {
 }
 
 function canGenerateAssetImage(asset: Asset): boolean {
-  if (hasVisualValue(asset.prompt)) return true;
+  if (hasVisualValue(asset.prompt) || hasVisualValue(asset.prompt_override)) {
+    return true;
+  }
   const profile = asset.profile ?? parseJson<Record<string, unknown>>(asset.profile_json, {});
   // 未知素材类型时回退为空数组，避免整张卡片渲染崩溃。
   const fields = visualProfileFields[asset.asset_type] ?? [];
@@ -57,11 +60,13 @@ function canGenerateAssetImage(asset: Asset): boolean {
 export function AssetImagePanel({ asset }: { asset: Asset }) {
   const queryClient = useQueryClient();
   const fileRef = useRef<HTMLInputElement>(null);
+  const { ref: panelRef, inView } = useInViewOnce<HTMLDivElement>();
   const [editingPrompt, setEditingPrompt] = useState(false);
   const canGenerate = canGenerateAssetImage(asset);
   const query = useQuery({
     queryKey: queryKeys.assetImages(asset.id),
     queryFn: () => api.assets.images.list(asset.id),
+    enabled: inView,
   });
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: queryKeys.assetImages(asset.id) });
@@ -93,7 +98,7 @@ export function AssetImagePanel({ asset }: { asset: Asset }) {
     promptMutation.mutate(next, {
       onSuccess: () => {
         setEditingPrompt(false);
-        if (next) invalidate();
+        void invalidate();
       },
     });
   };
@@ -135,7 +140,10 @@ export function AssetImagePanel({ asset }: { asset: Asset }) {
   });
 
   return (
-    <div className="border-t border-black/[0.06] bg-canvas/70 p-5 dark:border-white/10 dark:bg-white/[0.03]">
+    <div
+      ref={panelRef}
+      className="border-t border-black/[0.06] bg-canvas/70 p-5 dark:border-white/10 dark:bg-white/[0.03]"
+    >
       <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <div>
           <p className="text-xs font-bold uppercase tracking-[0.14em] text-muted">
@@ -237,7 +245,10 @@ export function AssetImagePanel({ asset }: { asset: Asset }) {
             if (!url) return;
             const anchor = document.createElement("a");
             anchor.href = url;
-            anchor.download = `${asset.name}-v${version.version_no}.png`;
+            anchor.download = makeDownloadName(
+              `${asset.name}-v${version.version_no}`,
+              "png",
+            );
             anchor.click();
           }}
         />
@@ -271,18 +282,25 @@ function PromptOverrideModal({
   onSave: (value: string) => void;
 }) {
   const [value, setValue] = useState(initial);
+  const wasOpenRef = useRef(false);
   useEffect(() => {
-    if (open) setValue(initial);
+    if (open && !wasOpenRef.current) {
+      setValue(initial);
+    }
+    wasOpenRef.current = open;
   }, [open, initial]);
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      closable={!busy}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
       title={title}
       description="保存后，下次生成新版本将直接使用该提示词，不再按模板自动编译；清空并保存可恢复自动编译。"
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" disabled={busy} onClick={onClose}>
             取消
           </Button>
           <Button variant="primary" busy={busy} onClick={() => onSave(value)}>

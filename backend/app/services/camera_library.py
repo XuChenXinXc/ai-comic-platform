@@ -198,8 +198,8 @@ _STATIC_PRESETS = (
         "static",
         "基础固定类",
         "俯视桌面定镜",
-        "45° 俯视定镜，拍摄 [摆满书本的桌面 / 棋盘布局]，物品摆放整齐，桌面居于画面中央，视角无倾斜",
-        "45° 俯视定镜，拍摄 [摆满书本的桌面 / 棋盘布局]，物品摆放整齐，桌面居于画面中央，视角无倾斜",
+        "高斜角俯视定镜，拍摄 [摆满书本的桌面 / 棋盘布局]，物品摆放整齐，桌面居于画面中央，视角无倾斜",
+        "高斜角俯视定镜，拍摄 [摆满书本的桌面 / 棋盘布局]，物品摆放整齐，桌面居于画面中央，视角无倾斜",
         "桌面互动场景",
         "image",
         static=True,
@@ -249,8 +249,8 @@ _DYNAMIC_PRESETS = (
         "dynamic",
         "动态运动类",
         "缓慢推镜",
-        "缓慢推镜，从全景逐步聚焦到 [主角坚定的面部]，推进匀速，终点落幅居中",
-        "缓慢推镜，从全景逐步聚焦到 [主角坚定的面部]，推进匀速，终点落幅居中",
+        "缓慢推镜，从全景逐步聚焦到 [主角坚定的面部]，推进连贯自然，终点落幅居中",
+        "缓慢推镜，从全景逐步聚焦到 [主角坚定的面部]，推进连贯自然，终点落幅居中",
         "人物决心表态",
         "video",
         triggers=("决心", "坚定", "发誓", "表态", "决意", "下定"),
@@ -282,8 +282,8 @@ _DYNAMIC_PRESETS = (
         "dynamic",
         "动态运动类",
         "缓慢拉镜",
-        "缓慢拉镜，从 [主角特写] 拉至 [被废墟包围的城市全景]，拉镜匀速，画面边缘无拉伸变形",
-        "缓慢拉镜，从 [主角特写] 拉至 [被废墟包围的城市全景]，拉镜匀速，画面边缘无拉伸变形",
+        "缓慢拉镜，从 [主角特写] 拉至 [被废墟包围的城市全景]，拉镜连贯自然，画面边缘无拉伸变形",
+        "缓慢拉镜，从 [主角特写] 拉至 [被废墟包围的城市全景]，拉镜连贯自然，画面边缘无拉伸变形",
         "场景规模展现",
         "video",
         triggers=("规模", "广阔", "全景展现", "孤身", "渺小", "废墟"),
@@ -315,8 +315,8 @@ _DYNAMIC_PRESETS = (
         "dynamic",
         "动态运动类",
         "垂直摇镜",
-        "从上到下垂直摇镜，从 [角色的头发] 摇至 [沾满泥土的鞋子]，摇动匀速连贯，上下构图完整",
-        "从上到下垂直摇镜，从 [角色的头发] 摇至 [沾满泥土的鞋子]，摇动匀速连贯，上下构图完整",
+        "从上到下垂直摇镜，从 [角色的头发] 摇至 [沾满泥土的鞋子]，摇动连贯自然，上下构图完整",
+        "从上到下垂直摇镜，从 [角色的头发] 摇至 [沾满泥土的鞋子]，摇动连贯自然，上下构图完整",
         "角色全身展示",
         "video",
         triggers=("打量", "上下", "全身"),
@@ -326,8 +326,8 @@ _DYNAMIC_PRESETS = (
         "dynamic",
         "动态运动类",
         "环形摇镜",
-        "360° 环形摇镜，围绕 [中间的主角 + 四周的队友] 旋转，旋转匀速，人物始终清晰入画，团队站位完整",
-        "360° 环形摇镜，围绕 [中间的主角 + 四周的队友] 旋转，旋转匀速，人物始终清晰入画，团队站位完整",
+        "环形一周摇镜，围绕 [中间的主角 + 四周的队友] 环绕运镜，运镜连贯流畅，人物始终清晰入画，团队站位完整",
+        "环形一周摇镜，围绕 [中间的主角 + 四周的队友] 环绕运镜，运镜连贯流畅，人物始终清晰入画，团队站位完整",
         "团队登场",
         "video",
         triggers=("团队", "集结", "合围", "众人", "围住"),
@@ -414,8 +414,8 @@ _DYNAMIC_PRESETS = (
         "dynamic",
         "动态运动类",
         "定点跟镜",
-        "定点跟镜，镜头固定，跟随 [旋转跳舞的角色] 转动，人物始终在画面中心",
-        "定点跟镜，镜头固定，跟随 [旋转跳舞的角色] 转动，人物始终在画面中心",
+        "定点跟镜，机位定点，跟随 [旋转跳舞的角色] 转动，人物始终在画面中心",
+        "定点跟镜，机位定点，跟随 [旋转跳舞的角色] 转动，人物始终在画面中心",
         "舞蹈 / 仪式场景",
         "video",
         triggers=("跳舞", "舞蹈", "旋转", "起舞"),
@@ -465,22 +465,24 @@ _POV_PRESETS = (
         "pov",
         "视角切换类",
         "高空俯视镜头",
-        "90° 高空俯视镜头，清晰呈现 [战场的阵营分布 / 迷宫的路线]，人物如棋子般排列，全局布局完整",
-        "90° 高空俯视镜头，清晰呈现 [战场的阵营分布 / 迷宫的路线]，人物如棋子般排列，全局布局完整",
+        "垂直高空俯视镜头，清晰呈现 [战场的阵营分布 / 迷宫的路线]，人物如棋子般排列，全局布局完整",
+        "垂直高空俯视镜头，清晰呈现 [战场的阵营分布 / 迷宫的路线]，人物如棋子般排列，全局布局完整",
         "战场 / 迷宫布局",
         "both",
         triggers=("阵营", "布局", "俯瞰", "路线"),
+        static=True,
     ),
     _p(
         "pov-5",
         "pov",
         "视角切换类",
         "斜角俯视镜头",
-        "30° 斜角俯视镜头，拍摄 [教室的座位分布 / 角色的互动]，斜角构图稳定，画面有动感",
-        "30° 斜角俯视镜头，拍摄 [教室的座位分布 / 角色的互动]，斜角构图稳定，画面有动感",
+        "微斜俯视镜头，拍摄 [教室的座位分布 / 角色的互动]，斜角构图稳定，画面有动感",
+        "微斜俯视镜头，拍摄 [教室的座位分布 / 角色的互动]，斜角构图稳定，画面有动感",
         "教室日常",
         "both",
         triggers=("教室", "座位"),
+        static=True,
     ),
     _p(
         "pov-6",
@@ -492,6 +494,7 @@ _POV_PRESETS = (
         "反派登场",
         "both",
         triggers=("反派", "登场", "压迫", "居高临下"),
+        static=True,
     ),
     _p(
         "pov-7",
@@ -503,6 +506,7 @@ _POV_PRESETS = (
         "角色平等对话",
         "both",
         triggers=("对视", "对话", "平等"),
+        static=True,
     ),
     _p(
         "pov-8",
@@ -514,6 +518,7 @@ _POV_PRESETS = (
         "角色对决",
         "both",
         triggers=("对决", "对峙", "两侧", "侧身"),
+        static=True,
     ),
     _p(
         "pov-9",
@@ -525,6 +530,7 @@ _POV_PRESETS = (
         "夸张喜剧场景",
         "both",
         triggers=("夸张", "派对", "搞笑", "喜剧"),
+        static=True,
     ),
     _p(
         "pov-10",
@@ -536,6 +542,7 @@ _POV_PRESETS = (
         "暗中观察场景",
         "both",
         triggers=("远处", "窥视", "暗中", "观察", "尾随"),
+        static=True,
     ),
     _p(
         "pov-11",
@@ -547,6 +554,7 @@ _POV_PRESETS = (
         "微观细节展示",
         "both",
         triggers=("花瓣", "纹理", "破洞", "露珠"),
+        static=True,
     ),
     _p(
         "pov-12",
@@ -558,6 +566,7 @@ _POV_PRESETS = (
         "全局时间流逝",
         "both",
         triggers=("俯瞰", "昼夜", "时间流逝", "全局"),
+        static=True,
     ),
 )
 
@@ -686,8 +695,8 @@ EMOTIONAL_CAMERA_PRESETS: tuple[CameraPreset, ...] = (
         "dynamic",
         "动态运动类",
         "慢推式微表情定格",
-        "镜头缓慢匀速向人物面部推进，全程对焦人物眼部与唇周，捕捉从平静隐忍到眼尾泛红、唇角微颤的情绪递进",
-        "镜头缓慢匀速向人物面部推进，全程对焦人物眼部与唇周，捕捉从平静隐忍到眼尾泛红、唇角微颤的情绪递进",
+        "镜头缓慢连贯地向人物面部推进，全程对焦人物眼部与唇周，捕捉从平静隐忍到眼尾泛红、唇角微颤的情绪递进",
+        "镜头缓慢连贯地向人物面部推进，全程对焦人物眼部与唇周，捕捉从平静隐忍到眼尾泛红、唇角微颤的情绪递进",
         "深层情感表白、隐忍委屈、内心痛苦觉醒",
         "video",
         triggers=("委屈", "隐忍", "泪水", "哽咽", "动摇", "痛楚"),
@@ -833,6 +842,12 @@ def find_preset(camera_move: Any) -> CameraPreset | None:
     text = str(camera_move or "").strip()
     if not text:
         return None
+    # 先做完整精确匹配，避免「跟镜（战斗）」剥括号后被前面的「跟镜」截胡。
+    for preset in ALL_CAMERA_PRESETS:
+        if preset.category not in _DECISION_CATEGORIES:
+            continue
+        if text == preset.name:
+            return preset
     normalized = _PAREN_RE.sub("", text).strip()
     for preset in ALL_CAMERA_PRESETS:
         if preset.category not in _DECISION_CATEGORIES:
@@ -841,9 +856,12 @@ def find_preset(camera_move: Any) -> CameraPreset | None:
             normalized and preset.name.replace("（", "").replace("）", "") == normalized
         ):
             return preset
-    for preset in ALL_CAMERA_PRESETS:
-        if preset.category not in _DECISION_CATEGORIES:
-            continue
+    # 包含匹配按名称长度降序，防止短预设名抢先匹配长预设名。
+    for preset in sorted(
+        (item for item in ALL_CAMERA_PRESETS if item.category in _DECISION_CATEGORIES),
+        key=lambda item: len(item.name),
+        reverse=True,
+    ):
         if preset.name and preset.name in text:
             return preset
     return None
@@ -915,7 +933,9 @@ def camera_decision_diagnostics(
     motivation = _text(camera_motivation)
     issues: list[CameraSuggestion] = []
 
-    if is_static_camera(camera_move) or (preset is not None and preset.is_static):
+    if (preset is not None and preset.is_static) or (
+        preset is None and is_static_camera(camera_move)
+    ):
         # 漏加方向：固定机位 + 命中动态运镜触发表
         if policy == POLICY_CONSERVATIVE:
             return []

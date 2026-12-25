@@ -9,23 +9,38 @@ echo.
 where pwsh.exe >nul 2>&1
 if errorlevel 1 goto use_windows_powershell
 
-echo [1/3] Building with PowerShell 7...
-pwsh.exe -NoLogo -NoProfile -File "%~dp0build.ps1"
+echo [1/4] Stopping existing platform processes with PowerShell 7...
+pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop.ps1"
+if errorlevel 1 goto stop_failed
+echo.
+echo [2/4] Building with PowerShell 7...
+pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1"
 if errorlevel 1 goto build_failed
 echo.
-echo [2/3] Starting platform with PowerShell 7...
-pwsh.exe -NoLogo -NoProfile -File "%~dp0restart.ps1" %*
+echo [3/4] Starting platform with PowerShell 7...
+pwsh.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0restart.ps1" %*
 goto startup_finished
 
 :use_windows_powershell
 echo PowerShell 7 not found, falling back to Windows PowerShell 5.1...
-echo [1/3] Building with Windows PowerShell 5.1...
-powershell.exe -NoLogo -NoProfile -File "%~dp0build.ps1"
+echo [1/4] Stopping existing platform processes with Windows PowerShell 5.1...
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0stop.ps1"
+if errorlevel 1 goto stop_failed
+echo.
+echo [2/4] Building with Windows PowerShell 5.1...
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0build.ps1"
 if errorlevel 1 goto build_failed
 echo.
-echo [2/3] Starting platform with Windows PowerShell 5.1...
-powershell.exe -NoLogo -NoProfile -File "%~dp0restart.ps1" %*
+echo [3/4] Starting platform with Windows PowerShell 5.1...
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0restart.ps1" %*
 goto startup_finished
+
+:stop_failed
+set "STOP_EXIT_CODE=%ERRORLEVEL%"
+echo.
+echo [ERROR] Failed to stop existing platform processes with exit code %STOP_EXIT_CODE%.
+if not "!AI_COMIC_NO_PAUSE!"=="1" pause
+exit /b %STOP_EXIT_CODE%
 
 :build_failed
 set "BUILD_EXIT_CODE=%ERRORLEVEL%"
@@ -46,7 +61,7 @@ if not "%PLATFORM_EXIT_CODE%"=="0" (
     if not "!AI_COMIC_NO_PAUSE!"=="1" pause
 ) else (
     echo.
-    echo [3/3] Platform built and started. See the green URL above for access.
+    echo [4/4] Platform built and started. See the green URL above for access.
     echo To stop the platform, run .\stop.ps1
     if not "!AI_COMIC_NO_PAUSE!"=="1" (
         echo.

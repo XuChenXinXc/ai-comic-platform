@@ -9,6 +9,21 @@
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>漫制局 · Local production desk</title>
+    <script>
+      (function () {
+        try {
+          var stored = window.localStorage.getItem("manzhiju-theme");
+          var isDark =
+            stored === "dark" ||
+            (stored !== "light" &&
+              window.matchMedia &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          var root = document.documentElement;
+          root.classList.toggle("dark", isDark);
+          root.dataset.theme = isDark ? "dark" : "light";
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

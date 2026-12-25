@@ -17,15 +17,25 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@animate-ui/react": "^2.5.2",
     "@tanstack/react-query": "^5.66.8",
+    "@ui-sdk/core": "^0.1.0-beta.13",
+    "@ui-sdk/react": "^0.1.0-beta.13",
+    "border-beam": "^1.4.1",
+    "bot-avatars": "^0.2.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.468.0",
+    "motion": "^15.0.3",
+    "radix-ui": "^1.9.1",
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "react-router": "8.3.0",
+    "react-use-measure": "^2.1.7",
     "sonner": "^1.7.4",
-    "tailwind-merge": "^2.6.0"
+    "tailwind-merge": "^2.6.0",
+    "thinking-orbs": "^0.3.2",
+    "voice-glow": "^0.5.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.19.0",

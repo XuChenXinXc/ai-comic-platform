@@ -1,15 +1,27 @@
 import json
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from app.schemas import (
     MAX_SHOT_DURATION_SEC,
     MIN_SHOT_DURATION_SEC,
-    ScreenplayDialogue,
     ShotTransitionFromPrev,
 )
+from app.services.constants import TTS_MAX_TEXT_LENGTH
 from app.services.provider_service import ProviderService
+
+NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+TrimmedName = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)
+]
 
 AssetType = Literal["character", "scene", "prop"]
 ContentStatus = Literal["draft", "ready", "confirmed", "failed"]
@@ -77,11 +89,11 @@ def _validate_public_params(value: dict[str, Any] | None) -> dict[str, Any] | No
 
 
 class ApiModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class ProjectCreate(ApiModel):
-    name: str = Field(min_length=1, max_length=200)
+    name: TrimmedName
     source_text: str = Field(default="", max_length=_MAX_SOURCE_TEXT_LENGTH)
     # 统一画风：留空时由后端读取平台设置（platform_setting.default_style_prompt）回填；
     # 画风文本不写死在代码里，只作为数据库数据存在。
@@ -91,7 +103,7 @@ class ProjectCreate(ApiModel):
     aspect_ratio: str = "16:9"
     image_size: str = "1920x1080"
     video_size: str = "16:9"
-    default_duration_sec: float = Field(default=6, gt=0)
+    default_duration_sec: float = Field(default=6, gt=0, le=60)
     default_text_provider_id: str | None = None
     default_image_provider_id: str | None = None
     default_video_provider_id: str | None = None
@@ -99,18 +111,36 @@ class ProjectCreate(ApiModel):
 
 
 class ProjectUpdate(ApiModel):
-    name: str | None = Field(default=None, min_length=1, max_length=200)
+    name: TrimmedName | None = None
     source_text: str | None = Field(default=None, max_length=_MAX_SOURCE_TEXT_LENGTH)
     style_prompt: str | None = Field(default=None, max_length=_MAX_STYLE_PROMPT_LENGTH)
     visual_bible: dict[str, Any] | None = None
     aspect_ratio: str | None = None
     image_size: str | None = None
     video_size: str | None = None
-    default_duration_sec: float | None = Field(default=None, gt=0)
+    default_duration_sec: float | None = Field(default=None, gt=0, le=60)
     default_text_provider_id: str | None = None
     default_image_provider_id: str | None = None
     default_video_provider_id: str | None = None
     is_free_create: bool | None = None
+
+
+class ProviderAllowPrivateHostsSetting(ApiModel):
+    enabled: bool
+    source: str
+
+
+class ProviderAllowPrivateHostsUpdate(ApiModel):
+    enabled: bool
+
+
+class ProviderPrivateAllowlistSetting(ApiModel):
+    hosts: list[str]
+    source: str
+
+
+class ProviderPrivateAllowlistUpdate(ApiModel):
+    hosts: list[str] | str
 
 
 class ProjectStorageSetting(ApiModel):
@@ -180,6 +210,10 @@ class ScreenplaySceneGenerateRequest(GenerateRequest):
     instructions: str = ""
 
 
+class ScreenplaySceneByPathGenerateRequest(GenerateRequest):
+    instructions: str = ""
+
+
 class AssetExtractRequest(GenerateRequest):
     asset_types: list[AssetType] = Field(default_factory=lambda: ["character", "scene", "prop"])
 
@@ -194,9 +228,10 @@ class AssetExtractRequest(GenerateRequest):
 
 class AssetCreate(ApiModel):
     asset_type: AssetType
-    name: str = Field(min_length=1, max_length=200)
+    name: TrimmedName
     profile: dict[str, Any] = Field(default_factory=dict)
     prompt: str = ""
+    prompt_override: str = ""
     negative_prompt: str = ""
     consistency_keywords: list[str] = Field(default_factory=list)
     composition: str = ""
@@ -205,7 +240,7 @@ class AssetCreate(ApiModel):
 
 
 class AssetUpdate(ApiModel):
-    name: str | None = Field(default=None, min_length=1, max_length=200)
+    name: TrimmedName | None = None
     profile: dict[str, Any] | None = None
     prompt: str | None = None
     prompt_override: str | None = None
@@ -425,7 +460,7 @@ class ShotSplitPart(ApiModel):
     start_state: str = ""
     end_state: str = ""
     frame_description: str = ""
-    dialogue: list[ScreenplayDialogue] | None = None
+    dialogue: list[ShotDialogueInput] | None = None
     narration: str | None = None
     duration_sec: float | None = Field(
         default=None,
@@ -464,12 +499,19 @@ class ShotMergeRequest(ApiModel):
         return self
 
 
+class ShotVideoPromptGenerateRequest(GenerateRequest):
+    """单分镜视频提示词生成请求：支持 optimize / source 显式模式。"""
+
+    mode: Literal["optimize", "source"] | None = None
+
+
 class ShotPromptBatchRequest(GenerateRequest):
     ids: list[str] | None = None
     prompt_types: list[Literal["image", "video"]] = Field(
         default_factory=lambda: ["image", "video"]
     )
     only_missing: bool = False
+    mode: Literal["optimize", "source"] | None = None
 
     @model_validator(mode="after")
     def validate_prompt_types(self) -> "ShotPromptBatchRequest":
@@ -549,8 +591,8 @@ class ProviderCreate(ApiModel):
     api_key: str = Field(default="", max_length=2000)
     model: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
-    timeout_sec: int = Field(default=120, ge=1)
-    max_retries: int = Field(default=2, ge=0)
+    timeout_sec: int = Field(default=120, ge=1, le=1800)
+    max_retries: int = Field(default=2, ge=0, le=10)
     enabled: bool = True
     is_default: bool = False
 
@@ -565,8 +607,8 @@ class ProviderUpdate(ApiModel):
     api_key: str | None = Field(default=None, max_length=2000)
     model: str | None = None
     params: dict[str, Any] | None = None
-    timeout_sec: int | None = Field(default=None, ge=1)
-    max_retries: int | None = Field(default=None, ge=0)
+    timeout_sec: int | None = Field(default=None, ge=1, le=1800)
+    max_retries: int | None = Field(default=None, ge=0, le=10)
     enabled: bool | None = None
     is_default: bool | None = None
 
@@ -575,14 +617,14 @@ class ProviderUpdate(ApiModel):
 
 class ChapterCreate(ApiModel):
     title: str = Field(default="", max_length=200)
-    source_text: str = ""
+    source_text: str = Field(default="", max_length=_MAX_SOURCE_TEXT_LENGTH)
     chapter_no: int | None = Field(default=None, ge=1)
     status: ContentStatus = "draft"
 
 
 class ChapterUpdate(ApiModel):
     title: str | None = Field(default=None, max_length=200)
-    source_text: str | None = None
+    source_text: str | None = Field(default=None, max_length=_MAX_SOURCE_TEXT_LENGTH)
     chapter_no: int | None = Field(default=None, ge=1)
     status: ContentStatus | None = None
 
@@ -603,31 +645,46 @@ class ChapterReorderRequest(ApiModel):
 class ShotAudioGenerateRequest(ApiModel):
     """分镜配音生成请求"""
 
-    dialogue_text: str = Field(min_length=1)
-    voice_id: str = Field(min_length=1)
+    dialogue_text: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=1,
+            max_length=TTS_MAX_TEXT_LENGTH,
+        ),
+    ]
+    voice_id: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
+    ]
     tts_provider_id: str | None = None
+    dialogue_line_id: str | None = Field(default=None, max_length=200)
+    speaker_name: str = Field(default="", max_length=200)
+    line_order: int = Field(default=0, ge=0)
 
 
 class AudioConfigUpdate(ApiModel):
     """项目音频配置更新请求。
 
-    字段均可选；数值范围、Provider 类型与音色映射在服务层统一校验，
-    这里只约束字段名与基础类型，非法字段直接 422 而不是被静默忽略。
+    字段均可选；音量边界在这里及数据库约束保持一致为 [0, 1]，
+    Provider 类型与音色映射在服务层统一校验，非法请求直接 422。
     """
 
     tts_provider_id: str | None = None
-    bgm_volume: float | None = None
-    dialogue_volume: float | None = None
-    sound_effect_volume: float | None = None
+    bgm_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    dialogue_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    sound_effect_volume: float | None = Field(default=None, ge=0.0, le=1.0)
     voice_mapping: dict[str, str] | None = None
 
 
 class SubtitleItem(ApiModel):
     """字幕项"""
 
-    text: str = Field(min_length=1)
-    start_time: float = Field(ge=0)
-    end_time: float = Field(gt=0)
+    text: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
+    start_time: float = Field(ge=0, le=86400)
+    end_time: float = Field(gt=0, le=86400)
     style_preset: SubtitleStylePreset = "default"
     # 行级绑定（可选）：有值时 save_subtitles 按行 upsert，不触碰其他行。
     dialogue_line_id: str | None = None
@@ -645,7 +702,7 @@ class SubtitleItem(ApiModel):
 class SubtitleSaveRequest(ApiModel):
     """保存字幕请求"""
 
-    subtitles: list[SubtitleItem] = Field(min_length=0)
+    subtitles: list[SubtitleItem] = Field(min_length=0, max_length=500)
 
 
 class ChapterComposeRequest(ApiModel):
@@ -656,6 +713,7 @@ class ChapterComposeRequest(ApiModel):
     burn_subtitles: bool = True
     bgm_id: str | None = None
     bgm_volume: float = Field(default=0.3, ge=0, le=1)
+    allow_partial: bool = False
     crossfade: bool = False
     crossfade_seconds: float = Field(default=0.5, ge=0.1, le=5)
     # 动画节奏化：抽帧到 12fps 模拟一拍二手绘张数感，并叠加轻微颗粒，

@@ -1,12 +1,22 @@
 import { useNavigate } from "react-router";
 import { useProject } from "../hooks/use-project";
-import { EmptyState, LoadingState } from "./status";
+import { formatError } from "../lib/utils";
+import { EmptyState, ErrorState, LoadingState } from "./status";
 import { Button } from "./ui";
 
 export function ProjectRequired({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
-  const { activeProject, isLoading } = useProject();
+  const { activeProject, isLoading, error, refetch } = useProject();
   if (isLoading) return <LoadingState label="正在读取项目…" />;
+  if (error) {
+    return (
+      <ErrorState
+        title="项目列表加载失败"
+        message={formatError(error)}
+        onRetry={refetch}
+      />
+    );
+  }
   if (!activeProject) {
     return (
       <EmptyState

@@ -366,6 +366,8 @@ describe("自由制作分镜位时长校验统一", () => {
     expect(isSlotDurationValid(-Infinity)).toBe(false);
     expect(isSlotDurationValid(4)).toBe(false);
     expect(isSlotDurationValid(0)).toBe(false);
+    expect(isSlotDurationValid(15)).toBe(true);
+    expect(isSlotDurationValid(16)).toBe(false);
   });
 });
 
@@ -413,5 +415,13 @@ describe("自由项目迁移单飞", () => {
     await third;
     // 重新执行时创建接口再次被调用（各自独立执行）
     expect(freeBootstrapMocks.projectsCreate).toHaveBeenCalledTimes(2);
+  });
+
+  test("test_free_shot_slot_payload_sets_expected_slot_numbers", () => {
+    expect(freeShotSlotPayload(3)).toMatchObject({
+      shot_no: 3,
+      shot_order: 3,
+      source_ref: "manual",
+    });
   });
 });

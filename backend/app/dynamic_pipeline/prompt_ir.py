@@ -106,6 +106,11 @@ class VisualStyleSpec(PipelineModel):
         if self.depth_of_field.enabled is True and forbidden & {
             "无景深",
             "no depth of field",
+            "景深",
+            "浅景深",
+            "depth of field",
+            "shallow depth of field",
+            "bokeh",
         }:
             raise ValueError("forbidden_styles 禁用景深时 depth_of_field.enabled 必须为 False")
         if self.lighting.cinematic_glow is True and forbidden & {"电影光", "cinematic"}:

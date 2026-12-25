@@ -95,6 +95,15 @@ _ASSET_FACT_ONLY_CONSTRAINT = (
 )
 
 _ACTIVE_JOB_STATUSES = {"queued", "running", "waiting_provider", "downloading"}
+_COLOR_VARIANT_TOKENS = (
+    "黑色",
+    "暗色",
+    "金色",
+    "青色",
+    "银白",
+    "白色",
+    "红色",
+)
 _NAME_VARIANT_TOKENS = (
     "已熄灭",
     "熄灭",
@@ -103,13 +112,7 @@ _NAME_VARIANT_TOKENS = (
     "残破",
     "破损",
     "陈旧",
-    "黑色",
-    "暗色",
-    "金色",
-    "青色",
-    "银白",
-    "白色",
-    "红色",
+    *_COLOR_VARIANT_TOKENS,
     "夜色",
     "夜景",
     "雪夜",
@@ -225,18 +228,17 @@ class AssetService:
         elif "的" in right_text and "的" not in left_text:
             if right_text.split("的")[-1] == left_text:
                 return True
-        # 较长名称以较短名称为后缀，如「万灯阁第七层」与「第七层」
-        # （仅限非角色素材，避免「林海」误匹配「陈林海」）
+        # 仅对非角色素材保留状态变体匹配：
+        # 1) 移除裸 2 字后缀匹配，避免「玉佩」吞并「青龙玉佩」；
+        # 2) 若双侧各自明确带有不同颜色词（「黑色令牌」vs「白色令牌」），不视为同一对象。
         if asset_type != "character":
-            shorter, longer = sorted((left_text, right_text), key=len)
-            if len(shorter) >= 2 and longer.endswith(shorter):
-                return True
-        # 「万灯阁命灯」与「万灯阁黑色命灯」这类非角色状态变体
-        if asset_type != "character":
-            left_core = cls._variant_name_core(left_text, asset_type)
-            right_core = cls._variant_name_core(right_text, asset_type)
-            if left_core and right_core and left_core == right_core:
-                return True
+            left_colors = {tok for tok in _COLOR_VARIANT_TOKENS if tok in left_text}
+            right_colors = {tok for tok in _COLOR_VARIANT_TOKENS if tok in right_text}
+            if not (left_colors and right_colors and left_colors != right_colors):
+                left_core = cls._variant_name_core(left_text, asset_type)
+                right_core = cls._variant_name_core(right_text, asset_type)
+                if left_core and right_core and left_core == right_core:
+                    return True
         return False
 
     @classmethod
@@ -334,15 +336,29 @@ class AssetService:
             statement = statement.where(asset.c.asset_type == asset_type)
         statement = statement.order_by(asset.c.asset_type, asset.c.name)
         with self.database.engine.connect() as connection:
+            raw_rows = [dict(row._mapping) for row in connection.execute(statement)]
+            asset_ids = [str(row["id"]) for row in raw_rows if row.get("id")]
+            current_images: dict[str, dict[str, Any]] = {}
+            if asset_ids:
+                for img_row in connection.execute(
+                    select(asset_image).where(
+                        asset_image.c.asset_id.in_(asset_ids),
+                        asset_image.c.is_current.is_(True),
+                    )
+                ):
+                    img_dict = dict(img_row._mapping)
+                    if img_dict.get("file_path"):
+                        img_dict["file_url"] = project_media_url(project_id, img_dict["file_path"])
+                        img_dict["media_url"] = img_dict["file_url"]
+                    img_dict["is_current"] = bool(img_dict["is_current"])
+                    current_images.setdefault(str(img_dict["asset_id"]), img_dict)
             records = []
-            for row in connection.execute(statement):
-                record = self._decode(dict(row._mapping))
+            for raw in raw_rows:
+                record = self._decode(raw)
                 # 素材库属于整本小说，跨章节共用，不再用已废弃的 project.source_signature 判旧
                 record["is_stale"] = False
                 record["compiled_prompt"] = self._compiled_prompt(current_project, record)
-                record["current_image"] = self._representative_image(
-                    connection, record, project_id
-                )
+                record["current_image"] = current_images.get(str(record["id"]))
                 records.append(record)
         return records
 
@@ -372,6 +388,9 @@ class AssetService:
         prompt: str,
         negative_prompt: str,
         prompt_override: str = "",
+        name: str = "",
+        consistency_keywords: list[str] | None = None,
+        composition: str = "",
     ) -> str:
         return asset_signature(
             profile,
@@ -380,29 +399,47 @@ class AssetService:
             project_record["style_prompt"],
             prompt_override,
             visual_bible=parse_visual_bible(project_record),
+            name=name,
+            consistency_keywords=consistency_keywords,
+            composition=composition,
         )
 
     def create(self, project_id: str, values: dict[str, Any]) -> dict[str, Any]:
         current_project = self._project(project_id)
         now = utc_now()
+        cleaned_name = str(values.get("name") or "").strip()
+        if not cleaned_name:
+            raise bad_request("素材名称不能为空")
+        profile = values.get("profile") if isinstance(values.get("profile"), dict) else {}
+        consistency = (
+            values.get("consistency_keywords")
+            if isinstance(values.get("consistency_keywords"), list)
+            else []
+        )
+        prompt_override = str(values.get("prompt_override") or "")
         record = {
             "id": new_id("asset"),
             "project_id": project_id,
             "asset_type": values["asset_type"],
-            "name": values["name"].strip(),
-            "profile_json": json_dumps(values.get("profile", {})),
-            "prompt": values.get("prompt", ""),
-            "negative_prompt": values.get("negative_prompt", ""),
-            "consistency_json": json_dumps(values.get("consistency_keywords", [])),
-            "composition": values.get("composition", ""),
-            "importance": values.get("importance", "normal"),
-            "status": values.get("status", "draft"),
+            "name": cleaned_name,
+            "profile_json": json_dumps(profile),
+            "prompt": str(values.get("prompt") or ""),
+            "prompt_override": prompt_override,
+            "negative_prompt": str(values.get("negative_prompt") or ""),
+            "consistency_json": json_dumps(consistency),
+            "composition": str(values.get("composition") or ""),
+            "importance": values.get("importance") or "normal",
+            "status": values.get("status") or "draft",
             "source_signature": current_project["source_signature"],
             "own_signature": self._signature(
                 current_project,
-                profile=values.get("profile", {}),
-                prompt=values.get("prompt", ""),
-                negative_prompt=values.get("negative_prompt", ""),
+                profile=profile,
+                prompt=str(values.get("prompt") or ""),
+                negative_prompt=str(values.get("negative_prompt") or ""),
+                prompt_override=prompt_override,
+                name=cleaned_name,
+                consistency_keywords=consistency,
+                composition=str(values.get("composition") or ""),
             ),
             "revision": 1,
             "created_at": now,
@@ -412,7 +449,10 @@ class AssetService:
             with self.database.engine.begin() as connection:
                 connection.execute(insert(asset).values(**record))
         except IntegrityError as exc:
-            raise conflict("同类型同名素材已存在") from exc
+            detail = str(getattr(exc, "orig", exc)).lower()
+            if "unique" in detail:
+                raise conflict("同类型同名素材已存在") from exc
+            raise bad_request("素材字段不满足完整性约束") from exc
         return self.get(record["id"])
 
     def update(self, asset_id: str, values: dict[str, Any]) -> dict[str, Any]:
@@ -423,7 +463,22 @@ class AssetService:
             "profile": "profile_json",
             "consistency_keywords": "consistency_json",
         }
+        text_nullable_fields = {"prompt", "prompt_override", "negative_prompt", "composition"}
         for key, value in values.items():
+            if key in {"name", "importance", "status"}:
+                if value is None:
+                    continue
+                if key == "name":
+                    cleaned_name = str(value).strip()
+                    if not cleaned_name:
+                        raise bad_request("素材名称不能为空")
+                    value = cleaned_name
+            elif key in text_nullable_fields:
+                value = "" if value is None else str(value)
+            elif key == "profile":
+                value = {} if value is None else value
+            elif key == "consistency_keywords":
+                value = [] if value is None else value
             target = field_map.get(key, key)
             changes[target] = (
                 json_dumps(value) if target in {"profile_json", "consistency_json"} else value
@@ -438,8 +493,21 @@ class AssetService:
             "composition",
             "importance",
         }
+        # 结构化语义字段更新且未显式传入新 prompt_override 时，清掉陈旧覆盖，
+        # 避免生图继续发送旧手工覆盖文本而忽略刚更新的设定或重新生成的提示词。
+        non_override_semantic = semantic_fields - {"prompt_override"}
+        if (
+            "prompt_override" not in values
+            and non_override_semantic.intersection(changes)
+            and (current.get("prompt_override") or "")
+        ):
+            changes["prompt_override"] = ""
         if semantic_fields.intersection(changes):
             profile = json_loads(changes.get("profile_json", json_dumps(current["profile"])), {})
+            consistency = json_loads(
+                changes.get("consistency_json", json_dumps(current["consistency_keywords"])),
+                [],
+            )
             changes["own_signature"] = self._signature(
                 current_project,
                 profile=profile,
@@ -448,13 +516,17 @@ class AssetService:
                 prompt_override=changes.get(
                     "prompt_override", current.get("prompt_override") or ""
                 ),
+                name=changes.get("name", current["name"]),
+                consistency_keywords=consistency,
+                composition=changes.get("composition", current["composition"]),
             )
             changes["revision"] = current["revision"] + 1
             if "status" not in changes:
                 changes["status"] = "ready"
         if not changes:
             return current
-        changes["updated_at"] = utc_now()
+        now = utc_now()
+        changes["updated_at"] = now
         try:
             with self.database.engine.begin() as connection:
                 result = connection.execute(
@@ -463,8 +535,50 @@ class AssetService:
                 if result.rowcount != 1:
                     # 前置 get 之后素材被并发删除/修改：明确报 404，不静默成功
                     raise not_found("素材")
+                new_name = changes.get("name")
+                if new_name and new_name != current["name"]:
+                    alias_token = json_dumps(new_name)
+                    other_rows = connection.execute(
+                        select(asset).where(
+                            asset.c.project_id == current["project_id"],
+                            asset.c.asset_type == current["asset_type"],
+                            asset.c.id != asset_id,
+                            asset.c.profile_json.contains(alias_token, autoescape=True),
+                        )
+                    ).all()
+                    for other_row in other_rows:
+                        other = dict(other_row._mapping)
+                        other_profile = json_loads(other["profile_json"], {})
+                        other_aliases = other_profile.get("aliases")
+                        if not isinstance(other_aliases, list) or new_name not in other_aliases:
+                            continue
+                        other_profile["aliases"] = [a for a in other_aliases if a != new_name]
+                        connection.execute(
+                            update(asset)
+                            .where(asset.c.id == other["id"])
+                            .values(
+                                profile_json=json_dumps(other_profile),
+                                own_signature=self._signature(
+                                    current_project,
+                                    profile=other_profile,
+                                    prompt=other["prompt"],
+                                    negative_prompt=other["negative_prompt"],
+                                    prompt_override=other.get("prompt_override") or "",
+                                    name=other["name"],
+                                    consistency_keywords=json_loads(
+                                        other["consistency_json"], []
+                                    ),
+                                    composition=other["composition"],
+                                ),
+                                revision=other["revision"] + 1,
+                                updated_at=now,
+                            )
+                        )
         except IntegrityError as exc:
-            raise conflict("同类型同名素材已存在") from exc
+            detail = str(getattr(exc, "orig", exc)).lower()
+            if "unique" in detail:
+                raise conflict("同类型同名素材已存在") from exc
+            raise bad_request("素材字段不满足完整性约束") from exc
         return self.get(asset_id)
 
     @staticmethod
@@ -523,11 +637,13 @@ class AssetService:
             bindings = decoded["reference_bindings"]
             positions = decoded["positions"]
             expressions = decoded["expressions"]
+            dialogue = decoded["dialogue"]
             characters = characters if isinstance(characters, list) else []
             props = props if isinstance(props, list) else []
             bindings = bindings if isinstance(bindings, list) else []
             positions = positions if isinstance(positions, list) else []
             expressions = expressions if isinstance(expressions, list) else []
+            dialogue = dialogue if isinstance(dialogue, list) else []
             changes: dict[str, Any] = {}
             if target_id is None:
                 remapped_characters = [item for item in characters if item not in source_ids]
@@ -546,6 +662,7 @@ class AssetService:
                 scene_asset_id = None if row.scene_asset_id in source_ids else row.scene_asset_id
                 remapped_positions = positions
                 remapped_expressions = expressions
+                remapped_dialogue = dialogue
             else:
                 remapped_characters = list(
                     dict.fromkeys(target_id if item in source_ids else item for item in characters)
@@ -554,7 +671,21 @@ class AssetService:
                     dict.fromkeys(target_id if item in source_ids else item for item in props)
                 )
                 remapped_bindings = []
-                for binding in bindings:
+                seen_binding_keys: set[tuple[str, str]] = set()
+                # 优先保留原本就绑定 target_id 的条目，再把指向 source 的绑定去重重映射。
+                ordered_bindings = sorted(
+                    bindings,
+                    key=lambda b: (
+                        1
+                        if isinstance(b, dict)
+                        and (
+                            b.get("asset_id") in source_ids
+                            or b.get("asset_image_id") in image_ids
+                        )
+                        else 0
+                    ),
+                )
+                for binding in ordered_bindings:
                     if not isinstance(binding, dict):
                         remapped_bindings.append(binding)
                         continue
@@ -564,6 +695,14 @@ class AssetService:
                         or remapped.get("asset_image_id") in image_ids
                     ):
                         remapped["asset_id"] = target_id
+                    dedup_key = (
+                        str(remapped.get("role") or ""),
+                        str(remapped.get("asset_id") or ""),
+                    )
+                    if dedup_key[1] and dedup_key in seen_binding_keys:
+                        continue
+                    if dedup_key[1]:
+                        seen_binding_keys.add(dedup_key)
                     remapped_bindings.append(remapped)
                 scene_asset_id = (
                     target_id if row.scene_asset_id in source_ids else row.scene_asset_id
@@ -592,6 +731,18 @@ class AssetService:
                         remapped_expressions.append(item_copy)
                     else:
                         remapped_expressions.append(item)
+                remapped_dialogue = []
+                for item in dialogue:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("speaker") in source_names
+                        and target_name
+                    ):
+                        item_copy = dict(item)
+                        item_copy["speaker"] = target_name
+                        remapped_dialogue.append(item_copy)
+                    else:
+                        remapped_dialogue.append(item)
             if scene_asset_id != row.scene_asset_id:
                 changes["scene_asset_id"] = scene_asset_id
             if remapped_characters != characters:
@@ -604,6 +755,8 @@ class AssetService:
                 changes["positions_json"] = json_dumps(remapped_positions)
             if remapped_expressions != expressions:
                 changes["expressions_json"] = json_dumps(remapped_expressions)
+            if remapped_dialogue != dialogue:
+                changes["dialogue_json"] = json_dumps(remapped_dialogue)
             if changes:
                 decoded["scene_asset_id"] = scene_asset_id
                 decoded["character_ids"] = remapped_characters
@@ -611,6 +764,7 @@ class AssetService:
                 decoded["reference_bindings"] = remapped_bindings
                 decoded["positions"] = remapped_positions
                 decoded["expressions"] = remapped_expressions
+                decoded["dialogue"] = remapped_dialogue
                 semantic = {
                     name: decoded[name]
                     for name in SHOT_SIGNATURE_FIELDS
@@ -624,6 +778,33 @@ class AssetService:
     def delete(self, asset_id: str) -> None:
         current = self.get(asset_id)
         with self.database.engine.begin() as connection:
+            # 场景族唯一锚点保护：同族仍有其他场景且没有其他锚点时阻止直接删除，
+            # 避免整个场景族变为 0 锚点导致生图全部 409。
+            if current["asset_type"] == "scene":
+                profile = current.get("profile") or {}
+                family = str(profile.get("scene_family") or "").strip()
+                if family and bool(profile.get("family_anchor")):
+                    sibling_rows = connection.execute(
+                        select(asset.c.id, asset.c.profile_json).where(
+                            asset.c.project_id == current["project_id"],
+                            asset.c.asset_type == "scene",
+                            asset.c.id != asset_id,
+                        )
+                    ).all()
+                    siblings_in_family = [
+                        json_loads(row.profile_json, {})
+                        for row in sibling_rows
+                        if str(
+                            (json_loads(row.profile_json, {}) or {}).get("scene_family") or ""
+                        ).strip()
+                        == family
+                    ]
+                    if siblings_in_family and not any(
+                        bool(p.get("family_anchor")) for p in siblings_in_family
+                    ):
+                        raise conflict(
+                            f"该场景是场景族「{family}」的唯一锚点，请先为同族其他场景设置锚点后再删除"
+                        )
             image_rows = connection.execute(
                 select(asset_image.c.id, asset_image.c.file_path).where(
                     asset_image.c.asset_id == asset_id
@@ -676,6 +857,14 @@ class AssetService:
         importance = target["importance"]
         for source in sources:
             merged_profile = self._merge_profile(merged_profile, source["profile"])
+            # 将被合并源素材的主名并入目标 aliases，避免剧本/分镜中旧名称失配。
+            source_name = str(source.get("name") or "").strip()
+            if source_name and source_name != target["name"]:
+                aliases = merged_profile.get("aliases")
+                alias_list = list(aliases) if isinstance(aliases, list) else []
+                if source_name not in alias_list:
+                    alias_list.append(source_name)
+                merged_profile["aliases"] = alias_list
             consistency.extend(source["consistency_keywords"])
             prompt_parts.append(source["prompt"])
             negative_parts.append(source["negative_prompt"])
@@ -758,6 +947,7 @@ class AssetService:
                 .values(
                     profile_json=json_dumps(merged_profile),
                     prompt=prompt,
+                    prompt_override="",
                     negative_prompt=negative_prompt,
                     consistency_json=json_dumps(consistency),
                     importance=importance,
@@ -767,7 +957,10 @@ class AssetService:
                         profile=merged_profile,
                         prompt=prompt,
                         negative_prompt=negative_prompt,
-                        prompt_override=target.get("prompt_override") or "",
+                        prompt_override="",
+                        name=target["name"],
+                        consistency_keywords=consistency,
+                        composition=target.get("composition") or "",
                     ),
                     revision=target["revision"] + 1,
                     updated_at=now,
@@ -1376,7 +1569,16 @@ class AssetService:
             f"{json_dumps(existing_catalog)}"
         )
         analysis_data = self._analysis_content(chapter_id)
-        if analysis_data:
+        if analysis_data and screenplay_data:
+            user_prompt += (
+                "\n\n【小说正文分析参考（辅助背景；角色与场景规范名称以本集剧本事实为准，"
+                "不得按此处的粗粒度地点重复创建已拆分的父场景）】：\n"
+                f"- 参考角色线索：{json_dumps(analysis_data.get('main_characters') or [])}\n"
+                "- 粗粒度地点参考（仅作宏观理解）："
+                f"{json_dumps(analysis_data.get('locations') or [])}\n"
+                f"- 参考关键道具线索：{json_dumps(analysis_data.get('key_props') or [])}"
+            )
+        elif analysis_data:
             user_prompt += (
                 "\n\n【小说正文分析确立的核心资产基准（权威依据，提取的角色、场景与道具必须以此为准，统一规范名称）】：\n"
                 f"- 核心角色清单：{json_dumps(analysis_data.get('main_characters') or [])}\n"
@@ -1394,25 +1596,14 @@ class AssetService:
                 "\n\n【本集剧本事实（权威依据，提取的角色与场景必须覆盖剧本实际出场对象）】：\n"
                 f"{json_dumps(_asset_screenplay_context(screenplay_data))}\n"
                 "提取规则：\n"
-                "1. 剧本中登场的所有角色必须全部提取（包括角色名、身份、服装特征）；\n"
-                "2. 场景素材名称必须与剧本场次名严格一致（或将剧本场次名列入 aliases）；\n"
+                "1. 剧本中登场的所有角色必须全部提取"
+                "（仅写人物本体外貌与常态服装，禁写剧情背景/临时武器/一次性情绪）；\n"
+                "2. 场景素材 `name` 必须与剧本场次名逐字一致；\n"
                 "3. 原文正文仅作为视觉细节与外貌描写的补充参考，"
                 "不得提取剧本中已删减的无关角色或地点；\n"
-                "4. 物品素材（props）：提取剧本各场次出场或正文中涉及的具有视觉一致性、"
-                "跨镜头动作交互、破冰信物或设计方案等核心物品。"
+                "4. 物品素材（props）：优先提取剧本各场次 `props` 声明"
+                "及正文中需保持跨镜头一致的核心道具。"
             )
-        else:
-            screenplay_scene_names = self._screenplay_scene_names(chapter_id)
-            if screenplay_scene_names:
-                # 剧本先生成、素材后提取的顺序：把剧本场次名喂给素材模型，
-                # 场景素材的 name 优先逐字采用剧本场次名（或至少收入 aliases），
-                # 与剧本生成阶段复用素材名互为反向锚定，避免分镜按名称绑定失败。
-                user_prompt += (
-                    "\n\n本集已生成剧本的场次名（提取场景素材时：正文地点若与本集剧本"
-                    "场次一致，`name` 必须逐字采用剧本场次名，或至少把剧本场次名收进"
-                    " `aliases`，保证后续分镜按名称绑定场景素材）：\n"
-                    f"{json_dumps(screenplay_scene_names)}"
-                )
 
         async def _generate(prompt: str) -> dict[str, Any]:
             gen_params = text_task_params(
@@ -1511,7 +1702,9 @@ class AssetService:
                             ))
                         if audit["missing_assets"]:
                             if not allow_missing:
-                                names = "、".join(x["suggested_name"] for x in audit["missing_assets"])
+                                names = "、".join(
+                                    x["suggested_name"] for x in audit["missing_assets"]
+                                )
                                 raise bad_request(f"素材覆盖审计失败：自动补建后仍缺少 {names}")
                             catalog = self._existing_catalog(current_project["id"], connection)
                             # 缺项时先撤销候选，再在事务外请求补建；不长时间持有写锁。
@@ -1661,11 +1854,12 @@ class AssetService:
             expected_items = missing_by_type.get(asset_type, [])
             for extracted in payload[key]:
                 extracted = dict(extracted)
-                if not any(
-                    normalize_label(str(item["suggested_name"]))
-                    == normalize_label(str(extracted.get("name") or ""))
+                extracted_name = str(extracted.get("name") or "")
+                matched_expected = any(
+                    names_match(str(item["suggested_name"]), extracted_name, asset_type)
                     for item in expected_items
-                ):
+                )
+                if not matched_expected:
                     if expected_items:
                         raise bad_request(
                             f"补素材返回的{asset_type}名称「{extracted.get('name') or ''}」"
@@ -1877,32 +2071,69 @@ class AssetService:
             return asset_id
 
     async def handle_prompt(self, job: dict[str, Any]) -> dict[str, Any]:
+        from app.dynamic_pipeline.visual_anchor import compile_visual_bible, parse_visual_bible
+        from app.dynamic_pipeline.visual_validator import validate_visual_prompt
+
         current = self.get(job["target_id"])
         current_project = self._project(current["project_id"])
         input_data = json_loads(job.get("input_json"), {})
         provider, config = self.providers.resolve(kind="text", provider_id=job.get("provider_id"))
+        base_user_prompt = (
+            f"项目统一画风：{current_project['style_prompt']}\n"
+            f"{visual_bible_brief(current_project)}"
+            f"{_ASSET_FACT_ONLY_CONSTRAINT}\n"
+            f"素材类型：{current['asset_type']}\n"
+            f"素材名称：{current['name']}\n"
+            f"素材资料：{json_dumps(current['profile'])}"
+        )
+        task_params = text_task_params(
+            AssetPromptOutput,
+            config["params"],
+            input_data.get("params", {}),
+        )
         output = await provider.generate_json(
             system_prompt=load_prompt("asset_prompt"),
-            user_prompt=(
-                f"项目统一画风：{current_project['style_prompt']}\n"
-                f"{visual_bible_brief(current_project)}"
-                f"{_ASSET_FACT_ONLY_CONSTRAINT}\n"
-                f"素材类型：{current['asset_type']}\n"
-                f"素材名称：{current['name']}\n"
-                f"素材资料：{json_dumps(current['profile'])}"
-            ),
+            user_prompt=base_user_prompt,
             schema=AssetPromptOutput,
-            params=text_task_params(
-                AssetPromptOutput,
-                config["params"],
-                input_data.get("params", {}),
-            ),
+            params=task_params,
         )
         generated = output.model_dump(mode="json")
+        # 画风越权自检：资产提示词同样禁止越权写画法/渲染词，检出阻断项自动重写一次
+        style_spec = compile_visual_bible(
+            current_project.get("style_prompt") or "",
+            parse_visual_bible(current_project),
+        )
+        validator_style = {
+            "style_prompt": str(current_project.get("style_prompt") or ""),
+            **style_spec.model_dump(),
+        }
+        violations = [
+            item
+            for item in validate_visual_prompt(
+                generated.get("prompt") or "",
+                style=validator_style,
+                path=f"asset:{current['id']}",
+            )
+            if item.get("level") == "blocking"
+        ]
+        if violations:
+            violation_notes = "；".join(str(item.get("message") or "") for item in violations)
+            repaired = await provider.generate_json(
+                system_prompt=load_prompt("asset_prompt"),
+                user_prompt=(
+                    base_user_prompt
+                    + "\n\n【上一版提示词存在画风越权，请去除以下渲染/画法词后重写】\n"
+                    + violation_notes
+                ),
+                schema=AssetPromptOutput,
+                params=task_params,
+            )
+            generated = repaired.model_dump(mode="json")
         updated = self.update(
             current["id"],
             {
                 "prompt": generated["prompt"],
+                "prompt_override": "",
                 "negative_prompt": generated["negative_prompt"],
                 "consistency_keywords": generated["consistency_keywords"],
                 "composition": generated["composition"],

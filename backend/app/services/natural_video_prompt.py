@@ -626,7 +626,7 @@ def _negative_line(
         str(negative_prompt or "").strip(),
     ).rstrip("。")
     extra = extra.strip(" ，、；;")
-    if not extra:
+    if not extra and not dynamic_rules:
         return base
     covered = (
         "人物变形",
@@ -897,21 +897,25 @@ def render_natural_video_prompt(
                 _ensure_sentence_end(f"第{index}句，{speaker}说：“{text}”")
                 for index, (speaker, text) in enumerate(valid_entries, start=1)
             )
+            # 「其余角色保持聆听」只在多角色镜头成立：单人镜头写入这句是模板冗余，
+            # 反而可能诱导模型在画面里补出第二个倾听者。
+            others_line = "，其余角色保持专注聆听与神态反应" if len(characters) > 1 else ""
+            if audio_driven:
+                # Provider 收到本镜配音音频，口型由音频驱动，可以要求自然配合。
+                tail_lines.append(f"说话人开口时口型与配音自然配合{others_line}。")
+            else:
+                # 无音频输入时模型只能凭空表演说话：要求嘴部动作克制、幅度轻微，
+                # 避免夸张口型与后期配音严重错位；对白由后期配音与字幕呈现。
+                tail_lines.append(
+                    "说话人嘴部只做轻微启合、口型幅度克制（对白由后期配音与字幕呈现）"
+                    f"{others_line}。"
+                )
         else:
-            tail_lines.append("本镜没有画内对白，人物全程不开口。")
-        # 「其余角色保持聆听」只在多角色镜头成立：单人镜头写入这句是模板冗余，
-        # 反而可能诱导模型在画面里补出第二个倾听者。
-        others_line = "，其余角色保持专注聆听与神态反应" if len(characters) > 1 else ""
-        if audio_driven:
-            # Provider 收到本镜配音音频，口型由音频驱动，可以要求自然配合。
-            tail_lines.append(f"说话人开口时口型与配音自然配合{others_line}。")
-        else:
-            # 无音频输入时模型只能凭空表演说话：要求嘴部动作克制、幅度轻微，
-            # 避免夸张口型与后期配音严重错位；对白由后期配音与字幕呈现。
-            tail_lines.append(
-                "说话人嘴部只做轻微启合、口型幅度克制（对白由后期配音与字幕呈现）"
-                f"{others_line}。"
+            no_dialogue = "本镜没有画内对白，人物全程不开口"
+            no_dialogue += (
+                "；旁白与画外音由后期合成，画面人物保持闭口。" if voice_over else "。"
             )
+            tail_lines.append(no_dialogue)
     else:
         no_dialogue = "本镜没有画内对白，人物全程不开口"
         no_dialogue += (
@@ -931,6 +935,16 @@ def render_natural_video_prompt(
         tail_lines.append(
             "；".join(f"{item.token} 作为画面参考" for item in extra_tokens) + "。"
         )
+    # 人物服装/外观文字兜底锚点：防止单图或长镜视频中人物换装换发色
+    character_costumes = shot_context.get("character_costumes")
+    if isinstance(character_costumes, Mapping) and character_costumes:
+        costume_hints = [
+            f"{char_name}（{str(desc).strip()}）"
+            for char_name, desc in character_costumes.items()
+            if str(char_name).strip() and str(desc or "").strip()
+        ]
+        if costume_hints:
+            tail_lines.append(f"人物外貌与着装始终沿用：{'；'.join(costume_hints)}。")
     # 光影稳定句按画风媒介分支：二维绘画 / 半写实电影感 / 三维渲染 / 真人写实
     # 各有对应措辞；unknown 媒介不注入任何预置光影表达。
     medium = style_medium_of(style_spec)
@@ -968,7 +982,10 @@ def render_natural_video_prompt(
             "摇曳",
             "烛光",
             "故障灯",
-            "跳动",
+            "火苗跳动",
+            "烛火跳动",
+            "光影跳动",
+            "灯光跳动",
         )
     )
     if medium in {"2d", "3d", "photoreal"}:
@@ -1024,7 +1041,7 @@ def validate_prompt_references(
     found_tokens = [f"@Image{number}" for number in found]
     known = {token.token for token in tokens}
     # token 列表内同一编号出现两次 = 同一编号指向多个素材
-    seen: dict[str, str] = {}
+    seen: dict[str, tuple[str, str]] = {}
     for token in tokens:
         if token.token in seen and seen[token.token] != (token.role, token.label):
             issues.append(

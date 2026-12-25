@@ -64,16 +64,20 @@ async def generate_shot_audio(
         body.dialogue_text,
         body.voice_id,
         tts_provider_id=body.tts_provider_id,
+        dialogue_line_id=body.dialogue_line_id,
+        speaker_name=body.speaker_name,
+        line_order=body.line_order,
     )
 
 
 @router.get("/shots/{shot_id}/audio")
 def get_shot_audio(
     shot_id: str,
+    dialogue_line_id: str | None = None,
     service: AudioService = Depends(get_audio_service),
 ) -> dict[str, Any] | None:
-    """获取分镜当前配音"""
-    return service.get_shot_audio(shot_id)
+    """获取分镜当前配音（可按 dialogue_line_id 指定行槽）"""
+    return service.get_shot_audio(shot_id, dialogue_line_id=dialogue_line_id)
 
 
 @router.get("/shots/{shot_id}/audio/versions")
@@ -122,8 +126,16 @@ async def upload_bgm(
     service: AudioService = Depends(get_audio_service),
 ) -> dict[str, Any]:
     """上传 BGM 文件"""
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        raise bad_request("BGM 名称不能为空")
+    if len(cleaned_name) > 200:
+        raise bad_request("BGM 名称长度不能超过 200 个字符")
+
     # 有界读取：多读 1 字节即可判定超限，避免先把整个文件读进内存再检查大小。
     file_data = await file.read(MAX_BGM_SIZE + 1)
+    if not file_data:
+        raise bad_request("BGM 文件不能为空")
     if len(file_data) > MAX_BGM_SIZE:
         # 与 media 上传一致使用 413，避免同类超限在不同接口返回不同状态码。
         raise ServiceError(
@@ -135,9 +147,9 @@ async def upload_bgm(
     if file.content_type and not file.content_type.startswith("audio/"):
         raise bad_request(f"不支持的文件类型：{file.content_type}")
 
-    # mood_tags 必须是合法 JSON 数组：解析失败时显式报错，不再静默回退为空列表。
+    # mood_tags 必须是合法 JSON 字符串数组：解析失败或包含非字符串元素时显式报错。
     if not mood_tags.strip():
-        mood_tags_list: list[Any] = []
+        mood_tags_list: list[str] = []
     else:
         try:
             parsed_tags = json.loads(mood_tags)
@@ -145,9 +157,21 @@ async def upload_bgm(
             raise bad_request("mood_tags 必须是合法的 JSON 数组字符串") from exc
         if not isinstance(parsed_tags, list):
             raise bad_request("mood_tags 必须是 JSON 数组")
-        mood_tags_list = parsed_tags
+        if len(parsed_tags) > 20:
+            raise bad_request("mood_tags 最多支持 20 个标签")
+        mood_tags_list = []
+        for item in parsed_tags:
+            if not isinstance(item, str) or not item.strip():
+                raise bad_request("mood_tags 的每个元素必须是非空字符串")
+            mood_tags_list.append(item.strip()[:50])
 
-    return await service.save_bgm(project_id, name, file_data, mood_tags_list)
+    return await service.save_bgm(
+        project_id,
+        cleaned_name,
+        file_data,
+        mood_tags_list,
+        filename=file.filename or "",
+    )
 
 
 @router.delete("/bgm/{bgm_id}")

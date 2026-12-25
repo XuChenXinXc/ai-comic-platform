@@ -1,12 +1,11 @@
 import type { Config } from "tailwindcss";
 
 /**
- * 设计令牌（苹果官网风格，以 preview.html 为基准）。
- * 旧令牌名（canvas/ink/sidebar/vermilion/paper/line/muted）保留，
- * 值映射为新设计色板，并通过 CSS 变量支持明暗主题切换。
+ * 设计令牌（ai-workbench 配方：冷净素面工作区 + 浅钴蓝焦点 + 液态玻璃底座）。
+ * 同步响应 `.dark` 与 `[data-theme="dark"]`，兼顾现有页面与 liquid-glass / libraries-dev 暗黑规范。
  */
 export default {
-  darkMode: "class",
+  darkMode: ["variant", ["&:is(.dark *)", "&:is([data-theme='dark'] *)"]],
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
@@ -19,8 +18,8 @@ export default {
         line: "rgb(var(--c-line) / <alpha-value>)",
         muted: "rgb(var(--c-muted) / <alpha-value>)",
         brand: {
-          DEFAULT: "#0071e3",
-          hover: "#0077ed",
+          DEFAULT: "#1e50a2",
+          hover: "#18428a",
         },
         card: "rgb(var(--c-card) / <alpha-value>)",
         cardDark: "rgb(var(--c-card-dark) / <alpha-value>)",
@@ -37,18 +36,26 @@ export default {
           "Arial",
           "sans-serif",
         ],
+        mono: [
+          "ui-monospace",
+          "SFMono-Regular",
+          "JetBrains Mono",
+          "Menlo",
+          "Consolas",
+          "monospace",
+        ],
       },
       boxShadow: {
-        panel: "0 16px 44px rgba(0, 0, 0, 0.08)",
-        apple: "0 18px 60px rgba(0, 0, 0, 0.08)",
-        appleDark: "0 22px 80px rgba(0, 0, 0, 0.32)",
-        cta: "0 10px 30px rgba(0, 113, 227, 0.25)",
-        card: "0 2px 10px rgba(0, 0, 0, 0.04)",
+        panel: "0 14px 38px rgba(15, 23, 42, 0.06)",
+        apple: "0 14px 44px rgba(15, 23, 42, 0.055)",
+        appleDark: "0 20px 64px rgba(0, 0, 0, 0.36)",
+        cta: "0 8px 24px rgba(30, 80, 162, 0.24)",
+        card: "0 2px 10px rgba(15, 23, 42, 0.04)",
       },
       borderRadius: {
         card: "20px",
-        sheet: "28px",
-        field: "16px",
+        sheet: "26px",
+        field: "14px",
       },
     },
   },

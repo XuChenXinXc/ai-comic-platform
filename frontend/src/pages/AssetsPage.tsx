@@ -12,10 +12,11 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { api, mediaUrl, queryKeys } from "../api/client";
 import { AssetImagePanel } from "./AssetImagesPage";
-import { ChapterRequired } from "../components/chapter-required";
 import { ChapterSelector } from "../components/chapter-selector";
+import { ConfirmModal } from "../components/confirm-modal";
 import { ImagePreview } from "../components/image-preview";
 import { JsonEditor } from "../components/json-editor";
+import { SlidingNumber } from "../components/libraries/motion-primitives/sliding-number";
 import { ProjectRequired } from "../components/project-required";
 import {
   EmptyState,
@@ -38,6 +39,7 @@ import {
 } from "../components/ui";
 import { useChapter } from "../hooks/use-chapter";
 import { useProject } from "../hooks/use-project";
+import { notifyBatchResult } from "../lib/batch-toast";
 import { formatError, parseJson } from "../lib/utils";
 import type { Asset, AssetType } from "../types/api";
 
@@ -91,9 +93,15 @@ export function AssetsPage() {
   const [type, setType] = useState<AssetType>("character");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<Asset | "new" | null>(null);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "merge"; count: number }
+    | { kind: "delete"; asset: Asset }
+    | null
+  >(null);
   const [form, setForm] = useState<Partial<Asset>>(
     blankAsset(activeProjectId, "character"),
   );
+  const [consistencyText, setConsistencyText] = useState("");
   const [profileValid, setProfileValid] = useState(true);
 
   const query = useQuery({
@@ -106,10 +114,26 @@ export function AssetsPage() {
     () => allAssets.filter((asset) => asset.asset_type === type),
     [allAssets, type],
   );
+  const assetStats = useMemo(
+    () => ({
+      total: allAssets.length,
+      imaged: allAssets.filter(
+        (asset) => asset.current_image?.status === "completed",
+      ).length,
+      core: allAssets.filter((asset) => asset.importance === "core").length,
+      stale: allAssets.filter((asset) => Boolean(asset.is_stale)).length,
+    }),
+    [allAssets],
+  );
 
   useEffect(() => {
     setSelected(new Set());
   }, [activeProjectId, type]);
+
+  useEffect(() => {
+    setEditing(null);
+    setConfirmAction(null);
+  }, [activeProjectId]);
 
   const invalidate = () =>
     queryClient.invalidateQueries({
@@ -149,33 +173,29 @@ export function AssetsPage() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.jobs(activeProjectId),
       });
-      const failures = result.preflight_failures ?? [];
-      if (failures.length) {
-        const description = failures
-          .map(({ target_id, error }) => {
-            const asset = allAssets.find((item) => item.id === target_id);
-            return `素材 ${asset?.name ?? target_id}：${error}`;
-          })
-          .join("；");
-        toast.warning(
-          `已入队 ${result.jobs.length} 个素材图片任务，跳过 ${failures.length} 项`,
-          { description },
-        );
-        return;
-      }
-      toast.success(`已入队 ${result.jobs.length} 个素材图片任务`);
+      notifyBatchResult(result, "素材图片", {
+        formatFailure: ({ target_id, error }) => {
+          const asset = allAssets.find((item) => item.id === target_id);
+          return `素材 ${asset?.name ?? target_id}：${error}`;
+        },
+      });
     },
     onError: (error) => toast.error(formatError(error)),
   });
 
   const saveMutation = useMutation({
-    mutationFn: () =>
-      editing === "new"
-        ? api.assets.create(activeProjectId, form)
-        : api.assets.update((editing as Asset).id, form),
-    onSuccess: async () => {
+    mutationFn: (vars: {
+      mode: "new" | "edit";
+      assetId?: string;
+      projectId: string;
+      body: Partial<Asset>;
+    }) =>
+      vars.mode === "new"
+        ? api.assets.create(vars.projectId, vars.body)
+        : api.assets.update(vars.assetId!, vars.body),
+    onSuccess: async (_, vars) => {
       await invalidate();
-      toast.success(editing === "new" ? "素材已添加" : "素材已保存");
+      toast.success(vars.mode === "new" ? "素材已添加" : "素材已保存");
       setEditing(null);
     },
     onError: (error) => toast.error(formatError(error)),
@@ -191,7 +211,7 @@ export function AssetsPage() {
   });
 
   const mergeMutation = useMutation({
-    mutationFn: () => api.assets.merge(activeProjectId, [...selected]),
+    mutationFn: (ids: string[]) => api.assets.merge(activeProjectId, ids),
     onSuccess: async () => {
       setSelected(new Set());
       await invalidate();
@@ -202,25 +222,27 @@ export function AssetsPage() {
 
   const openNew = () => {
     setForm(blankAsset(activeProjectId, type));
+    setConsistencyText("");
     setProfileValid(true);
     setEditing("new");
   };
   const openEdit = (asset: Asset) => {
+    const keywords = parseJson<string[]>(
+      asset.consistency_keywords ?? asset.consistency_json,
+      [],
+    );
     setForm({
       ...asset,
       profile_json: parseJson(asset.profile ?? asset.profile_json, {}),
-      consistency_json: parseJson(
-        asset.consistency_keywords ?? asset.consistency_json,
-        [],
-      ),
+      consistency_json: keywords,
     });
+    setConsistencyText(keywords.join("\n"));
     setProfileValid(true);
     setEditing(asset);
   };
 
   return (
     <ProjectRequired>
-      <ChapterRequired>
       <div>
         <PageHeader
           eyebrow="Step 03 / Asset library"
@@ -237,6 +259,12 @@ export function AssetsPage() {
                 busy={
                   taskMutation.isPending &&
                   taskMutation.variables?.action === "extractCurrent"
+                }
+                disabled={!activeChapterId}
+                title={
+                  activeChapterId
+                    ? undefined
+                    : "请先在剧本或项目管理中创建章节后再提取素材"
                 }
                 onClick={() =>
                   taskMutation.mutate({ action: "extractCurrent" })
@@ -260,6 +288,43 @@ export function AssetsPage() {
           }
         />
 
+        {/* ai-workbench 资产质量概览：与下方分类 Tabs 职责分离，不重复切换行 */}
+        <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+            <p className="text-xs font-medium text-muted">资产总数</p>
+            <div className="mt-1 font-mono text-2xl font-semibold text-ink">
+              <SlidingNumber value={assetStats.total} />
+            </div>
+          </div>
+          <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+            <p className="text-xs font-medium text-muted">已生成参考图</p>
+            <div className="mt-1 flex items-baseline gap-1 font-mono text-2xl font-semibold text-vermilion">
+              <SlidingNumber value={assetStats.imaged} />
+              <span className="text-xs font-medium text-muted">
+                / {assetStats.total}
+              </span>
+            </div>
+          </div>
+          <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+            <p className="text-xs font-medium text-muted">核心设定</p>
+            <div className="mt-1 font-mono text-2xl font-semibold text-ink">
+              <SlidingNumber value={assetStats.core} />
+            </div>
+          </div>
+          <div className="rounded-2xl border border-black/[0.07] bg-paper/90 px-4 py-3 dark:border-white/[0.09] dark:bg-[#11141B]">
+            <p className="text-xs font-medium text-muted">待核对更新</p>
+            <div
+              className={`mt-1 font-mono text-2xl font-semibold ${
+                assetStats.stale > 0
+                  ? "text-amber-600 dark:text-amber-400"
+                  : "text-emerald-600 dark:text-emerald-400"
+              }`}
+            >
+              <SlidingNumber value={assetStats.stale} />
+            </div>
+          </div>
+        </div>
+
         <div className="mb-5 flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
           <Tabs
             value={type}
@@ -275,15 +340,9 @@ export function AssetsPage() {
               <Button
                 size="sm"
                 busy={mergeMutation.isPending}
-                onClick={() => {
-                  if (
-                    window.confirm(
-                      `确认合并所选 ${selected.size} 个${labels[type].name}吗？将保留第一项为主记录。`,
-                    )
-                  ) {
-                    mergeMutation.mutate();
-                  }
-                }}
+                onClick={() =>
+                  setConfirmAction({ kind: "merge", count: selected.size })
+                }
               >
                 <Merge className="h-4 w-4" />
                 合并所选
@@ -295,6 +354,12 @@ export function AssetsPage() {
               busy={
                 taskMutation.isPending &&
                 taskMutation.variables?.action === "extractAll"
+              }
+              disabled={!activeChapterId}
+              title={
+                activeChapterId
+                  ? undefined
+                  : "请先在剧本或项目管理中创建章节后再提取素材"
               }
               onClick={() => taskMutation.mutate({ action: "extractAll" })}
             >
@@ -321,6 +386,12 @@ export function AssetsPage() {
                 <Button
                   variant="primary"
                   busy={taskMutation.isPending}
+                  disabled={!activeChapterId}
+                  title={
+                    activeChapterId
+                      ? undefined
+                      : "请先在剧本或项目管理中创建章节后再提取素材"
+                  }
                   onClick={() =>
                     taskMutation.mutate({ action: "extractCurrent" })
                   }
@@ -433,7 +504,10 @@ export function AssetsPage() {
 
         <Modal
           open={Boolean(editing)}
-          onClose={() => setEditing(null)}
+          closable={!saveMutation.isPending}
+          onClose={() => {
+            if (!saveMutation.isPending) setEditing(null);
+          }}
           title={editing === "new" ? `新增${labels[type].single}` : "编辑素材"}
           description="保存档案和视觉细节后，最终提示词会自动按固定模板更新。"
           wide
@@ -443,32 +517,42 @@ export function AssetsPage() {
                 <Button
                   variant="danger"
                   className="mr-auto"
+                  disabled={saveMutation.isPending}
                   busy={
                     deleteMutation.isPending &&
                     deleteMutation.variables === editing.id
                   }
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        `确认删除“${editing.name}”吗？其历史媒体版本也会一并删除。`,
-                      )
-                    ) {
-                      deleteMutation.mutate(editing.id, {
-                        onSuccess: () => setEditing(null),
-                      });
-                    }
-                  }}
+                  onClick={() =>
+                    setConfirmAction({ kind: "delete", asset: editing })
+                  }
                 >
                   <Trash2 className="h-4 w-4" />
                   删除
                 </Button>
               ) : null}
-              <Button onClick={() => setEditing(null)}>取消</Button>
+              <Button
+                disabled={saveMutation.isPending}
+                onClick={() => setEditing(null)}
+              >
+                取消
+              </Button>
               <Button
                 variant="primary"
                 busy={saveMutation.isPending}
                 disabled={!form.name?.trim() || !profileValid}
-                onClick={() => saveMutation.mutate()}
+                onClick={() => {
+                  if (!editing) return;
+                  const keywords = consistencyText
+                    .split("\n")
+                    .map((item) => item.trim())
+                    .filter(Boolean);
+                  saveMutation.mutate({
+                    mode: editing === "new" ? "new" : "edit",
+                    assetId: editing === "new" ? undefined : editing.id,
+                    projectId: activeProjectId,
+                    body: { ...form, consistency_json: keywords },
+                  });
+                }}
               >
                 保存素材
               </Button>
@@ -508,6 +592,66 @@ export function AssetsPage() {
                   </Select>
                 </div>
               </div>
+              {form.asset_type === "scene" ? (
+                <div className="rounded-2xl border border-black/[0.06] bg-paper/60 p-4 space-y-3 dark:border-white/10 dark:bg-white/[0.04]">
+                  <div>
+                    <Label htmlFor="asset-scene-family">场景族名称（scene_family）</Label>
+                    <Input
+                      id="asset-scene-family"
+                      placeholder="同一建筑群/院落填相同族名，如：苏府建筑群"
+                      value={
+                        typeof parseJson<Record<string, unknown>>(form.profile_json, {})
+                          .scene_family === "string"
+                          ? String(
+                              parseJson<Record<string, unknown>>(form.profile_json, {})
+                                .scene_family,
+                            )
+                          : ""
+                      }
+                      onChange={(event) => {
+                        const value = event.target.value;
+                        setForm((current) => {
+                          const profile = {
+                            ...parseJson<Record<string, unknown>>(current.profile_json, {}),
+                          };
+                          if (value.trim()) {
+                            profile.scene_family = value;
+                          } else {
+                            delete profile.scene_family;
+                            delete profile.family_anchor;
+                          }
+                          return { ...current, profile_json: profile };
+                        });
+                      }}
+                    />
+                  </div>
+                  <label className="flex items-center gap-2 text-xs text-muted cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-vermilion"
+                      checked={Boolean(
+                        parseJson<Record<string, unknown>>(form.profile_json, {})
+                          .family_anchor,
+                      )}
+                      onChange={(event) => {
+                        const checked = event.target.checked;
+                        setForm((current) => {
+                          const profile = {
+                            ...parseJson<Record<string, unknown>>(current.profile_json, {}),
+                          };
+                          if (checked) {
+                            profile.family_anchor = true;
+                          } else {
+                            delete profile.family_anchor;
+                          }
+                          return { ...current, profile_json: profile };
+                        });
+                      }}
+                    />
+                    <span>设为族锚点场景（family_anchor，同族其他空间生图将参考本场景）</span>
+                  </label>
+                </div>
+              ) : null}
               <JsonEditor
                 label="素材档案"
                 value={parseJson(form.profile_json, {})}
@@ -557,16 +701,8 @@ export function AssetsPage() {
                 <Textarea
                   id="asset-consistency"
                   rows={4}
-                  value={parseJson<string[]>(form.consistency_json, []).join("\n")}
-                  onChange={(event) =>
-                    setForm((current) => ({
-                      ...current,
-                      consistency_json: event.target.value
-                        .split("\n")
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                    }))
-                  }
+                  value={consistencyText}
+                  onChange={(event) => setConsistencyText(event.target.value)}
                 />
               </div>
               <div>
@@ -586,15 +722,55 @@ export function AssetsPage() {
             </div>
           </div>
         </Modal>
+
+        <ConfirmModal
+          open={confirmAction !== null}
+          onClose={() => setConfirmAction(null)}
+          onConfirm={() => {
+            const action = confirmAction;
+            if (!action) return;
+            if (action.kind === "merge") {
+              mergeMutation.mutate([...selected], {
+                onSuccess: () => setConfirmAction(null),
+              });
+            } else {
+              deleteMutation.mutate(action.asset.id, {
+                onSuccess: () => {
+                  setConfirmAction(null);
+                  setEditing(null);
+                },
+              });
+            }
+          }}
+          title={confirmAction?.kind === "merge" ? "合并所选素材" : "删除素材"}
+          description={
+            confirmAction?.kind === "merge"
+              ? `确认合并所选 ${confirmAction.count} 个${labels[type].name}吗？将保留第一项为主记录。`
+              : confirmAction?.kind === "delete"
+                ? `确认删除“${confirmAction.asset.name}”吗？其历史媒体版本也会一并删除。`
+                : undefined
+          }
+          confirmText={confirmAction?.kind === "merge" ? "确认合并" : "确认删除"}
+          confirmVariant={confirmAction?.kind === "delete" ? "danger" : "primary"}
+          busy={mergeMutation.isPending || deleteMutation.isPending}
+        >
+          <p className="text-sm text-muted">
+            {confirmAction?.kind === "merge"
+              ? "其余选中记录的关联引用与资料将并入主记录。"
+              : "此操作不可撤销。"}
+          </p>
+        </ConfirmModal>
       </div>
-      </ChapterRequired>
     </ProjectRequired>
   );
 }
 
 /** 场景族信息提示：锚点场景与族成员生成时的参考关系。 */
 function SceneFamilyHint({ asset }: { asset: Asset }) {
-  const profile = parseJson<Record<string, unknown>>(asset.profile_json, {});
+  const profile = parseJson<Record<string, unknown>>(
+    asset.profile ?? asset.profile_json,
+    {},
+  );
   const family = typeof profile.scene_family === "string" ? profile.scene_family.trim() : "";
   if (!family) return null;
   const isAnchor = Boolean(profile.family_anchor);

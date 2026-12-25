@@ -344,9 +344,9 @@ def test_mock_provider_full_workflow_returns_current_media_and_zip(
     assert image_batch.status_code == 202
     _wait_batch(api_client, image_batch.json())
     template_markers = {
-        "character": "分块拼接式专业角色设定面板",
-        "scene": "分块拼接式专业场景设定面板",
-        "prop": "分块拼接式专业道具设定面板",
+        "character": "3:2横向纯净专业角色设定板排版",
+        "scene": "横向宽幅专业场景参考排版",
+        "prop": "3:2横向纯净专业道具参考图排版",
     }
     storage_folders = {
         "character": "角色/",
@@ -390,7 +390,8 @@ def test_mock_provider_full_workflow_returns_current_media_and_zip(
     assert keyframes[0]["is_current"] is True
     assert keyframes[0]["is_stale"] is False
     assert "【参考】" in keyframes[0]["prompt_snapshot"]
-    assert "negative prompt:" in keyframes[0]["prompt_snapshot"]
+    assert "negative prompt:" not in keyframes[0]["prompt_snapshot"]
+    assert keyframes[0]["negative_prompt_snapshot"]
     assert keyframes[0]["prompt_snapshot"] == current_shots[0]["compiled_image_prompt"]
     assert keyframes[0]["file_path"].startswith("第01章-第一章/分镜图/")
 

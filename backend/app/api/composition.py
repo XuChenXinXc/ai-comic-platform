@@ -15,10 +15,13 @@ router = APIRouter(prefix="/composition", tags=["composition"])
 @router.post("/shots/{shot_id}/subtitles/generate")
 def generate_subtitle(
     shot_id: str,
+    dialogue_line_id: str | None = None,
     service: SubtitleService = Depends(get_subtitle_service),
 ) -> list[dict[str, Any]]:
     """根据配音自动生成字幕时间轴"""
-    return service.generate_subtitle_from_audio(shot_id)
+    return service.generate_subtitle_from_audio(
+        shot_id, dialogue_line_id=dialogue_line_id
+    )
 
 
 @router.post("/shots/{shot_id}/subtitles")
@@ -28,7 +31,10 @@ def save_subtitles(
     service: SubtitleService = Depends(get_subtitle_service),
 ) -> list[dict[str, Any]]:
     """保存分镜字幕"""
-    return service.save_subtitles(shot_id, body.subtitles)
+    return service.save_subtitles(
+        shot_id,
+        [item.model_dump() for item in body.subtitles],
+    )
 
 
 @router.get("/shots/{shot_id}/subtitles")
@@ -58,7 +64,9 @@ def export_chapter_srt(
     return Response(
         content=srt_content,
         media_type="text/plain; charset=utf-8",
-        headers={"Content-Disposition": f"attachment; filename=chapter-{chapter_id}.srt"},
+        headers={
+            "Content-Disposition": f'attachment; filename="chapter-{chapter_id}.srt"'
+        },
     )
 
 
